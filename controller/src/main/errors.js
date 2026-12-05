@@ -10,6 +10,7 @@ function apiError(r, what) {
     invalid_config: '被控端拒絕這份設定（格式不正確）',
     unknown_version: '被控端程式不認得這個 OpenCode 版本，請更新客戶的被控端程式',
     unauthorized: '這次協助已結束（客戶按了斷開，或連線逾時）',
+    forbidden: '被控端拒絕：只接受經過 RustDesk 隧道的連線',
     not_found: '客戶的被控端程式版本不相符',
     method_not_allowed: '客戶的被控端程式版本不相符',
     busy: '這台電腦正在接受其他客服的協助，請稍後再試',

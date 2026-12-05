@@ -39,6 +39,7 @@ function load() {
     SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(intptr_t hWnd)'),
     BringWindowToTop: user32.func('bool __stdcall BringWindowToTop(intptr_t hWnd)'),
     SetFocus: user32.func('intptr_t __stdcall SetFocus(intptr_t hWnd)'),
+    SetLayeredWindowAttributes: user32.func('bool __stdcall SetLayeredWindowAttributes(intptr_t hWnd, uint32_t key, uint8_t alpha, uint32_t flags)'),
     EnableWindow: user32.func('bool __stdcall EnableWindow(intptr_t hWnd, bool enable)'),
     IsWindowEnabled: user32.func('bool __stdcall IsWindowEnabled(intptr_t hWnd)'),
     CreateRectRgn: gdi32.func('intptr_t __stdcall CreateRectRgn(int x1, int y1, int x2, int y2)'),
@@ -52,7 +53,7 @@ const C = {
   WS_CHILD: 0x40000000, WS_POPUP: 0x80000000, WS_CAPTION: 0x00C00000, WS_THICKFRAME: 0x00040000,
   WS_MINIMIZEBOX: 0x00020000, WS_MAXIMIZEBOX: 0x00010000, WS_SYSMENU: 0x00080000,
   WS_CLIPSIBLINGS: 0x04000000, WS_CLIPCHILDREN: 0x02000000, WS_VISIBLE: 0x10000000,
-  WS_EX_APPWINDOW: 0x00040000, WS_EX_TOOLWINDOW: 0x00000080, WS_EX_TOPMOST: 0x00000008, WS_EX_NOACTIVATE: 0x08000000,
+  WS_EX_APPWINDOW: 0x00040000, WS_EX_LAYERED: 0x00080000, WS_EX_TRANSPARENT: 0x00000020, LWA_ALPHA: 0x2, WS_EX_TOOLWINDOW: 0x00000080, WS_EX_TOPMOST: 0x00000008, WS_EX_NOACTIVATE: 0x08000000,
   SW_HIDE: 0, SW_SHOWNORMAL: 1, SW_SHOWNOACTIVATE: 4, SW_SHOW: 5, SW_MINIMIZE: 6, SW_SHOWNA: 8, SW_RESTORE: 9, SW_MAXIMIZE: 3,
   SWP_NOSIZE: 0x1, SWP_NOMOVE: 0x2, SWP_NOZORDER: 0x4, SWP_NOACTIVATE: 0x10, SWP_FRAMECHANGED: 0x20,
   SWP_SHOWWINDOW: 0x40, SWP_HIDEWINDOW: 0x80, SWP_NOOWNERZORDER: 0x200, SWP_ASYNCWINDOWPOS: 0x4000,
@@ -141,6 +142,7 @@ function focus(hwnd) {
   try { a.SetFocus(hwnd); } catch (_) {}
 }
 
+function setOpaqueLayered(hwnd) { return load().SetLayeredWindowAttributes(hwnd, 0, 255, C.LWA_ALPHA); }
 function enable(hwnd, on) { const a = load(); return a && hwnd ? a.EnableWindow(hwnd, !!on) : false; }
 function isEnabled(hwnd) { const a = load(); return !!(a && hwnd && a.IsWindowEnabled(hwnd)); }
 function isIconic(hwnd) { return !!load().IsIconic(hwnd); }
@@ -155,5 +157,5 @@ function hwndFromBuffer(buf) {
 module.exports = {
   C, available, listWindows, info, isWindow, show, hide, isVisible, close, rect, dpiScale,
   getStyle, getExStyle, setStyle, setExStyle, setPos, clipTop, setParent, getParent, setOwner,
-  clientToScreen, focus, enable, isEnabled, isIconic, isZoomed, hwndFromBuffer
+  clientToScreen, setOpaqueLayered, focus, enable, isEnabled, isIconic, isZoomed, hwndFromBuffer
 };

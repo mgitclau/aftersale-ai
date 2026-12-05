@@ -449,7 +449,7 @@ class Connection extends EventEmitter {
     const rd = this.ctx.rustdesk;
     if (rd && !this.ctx.direct) {
       if (this.remote.hwnd) await rd.closeRemote(this.remote.hwnd);
-      try { rd.closeFileTransfer(this.rid); } catch (_) {}
+      try { await rd.closeFileTransfer(this.rid); } catch (_) {}
       await rd.closeTunnels(this.ctx.otherTunnels(this));
     }
     this.remote = { hwnd: 0, state: 'none', error: null };

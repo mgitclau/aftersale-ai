@@ -295,9 +295,7 @@ function remoteHTML(rid) {
     const r = k.remote || {};
     if (r.state === 'embedded') {
       body = `<div class="screen-wrap native" id="screenWrap" title="雙擊放大畫面" data-dbl="enlarge"></div>`;
-      foot = S.settings.embedMode === 'owned'
-        ? `<span>RustDesk ${esc(S.manifest.rustdesk || '')} · 等比縮放</span><span>可以直接操作；點「放大畫面」用大視窗</span><span class="dock">RustDesk 視窗貼合在此（相容模式）</span>`
-        : `<span>RustDesk ${esc(S.manifest.rustdesk || '')} · 等比縮放</span><span>預覽中，點「放大畫面」或雙擊畫面直接操作</span><span class="dock">RustDesk 視窗貼合在此</span>`;
+      foot = `<span>RustDesk ${esc(S.manifest.rustdesk || '')} · 等比縮放</span><span>預覽中，點「放大畫面」或雙擊畫面直接操作</span><span class="dock">RustDesk 視窗貼合在此</span>`;
     } else {
       let inner;
       if (r.state === 'opening') inner = `<b>正在開啟遠端畫面…</b><span>RustDesk 正在連線到客戶電腦</span>`;
@@ -624,7 +622,7 @@ function settingsHTML() {
    <div class="toggle-row"><div>檔案傳輸<small>客服可以和客戶電腦互傳檔案</small></div><label class="sw"><input type="checkbox" ${rd.fileTransfer !== false ? 'checked' : ''} data-change="fileTransfer"><i></i></label></div>
    <div class="toggle-row"><div>剪貼簿同步<small>關閉，避免讀到客戶的私人內容（客戶端程式強制）</small></div><label class="sw dis"><input type="checkbox" disabled><i></i></label></div>
    <div class="toggle-row"><div>錄影<small>關閉（客戶端程式強制）</small></div><label class="sw dis"><input type="checkbox" disabled><i></i></label></div>
-   <div class="toggle-row"><div>遠端畫面<small>貼合在工作臺右側；有問題時可改成獨立視窗</small></div><select data-change="embedMode" style="border:1px solid #33465f;background:#0f1724;border-radius:7px;padding:4px 8px"><option value="child" ${!['owned', 'separate'].includes(s.embedMode) ? 'selected' : ''}>貼合在工作臺</option><option value="owned" ${s.embedMode === 'owned' ? 'selected' : ''}>貼合（相容模式）</option><option value="separate" ${s.embedMode === 'separate' ? 'selected' : ''}>獨立視窗</option></select></div>
+   <div class="toggle-row"><div>遠端畫面<small>貼合在工作臺右側；有問題時可改成獨立視窗</small></div><select data-change="embedMode" style="border:1px solid #33465f;background:#0f1724;border-radius:7px;padding:4px 8px"><option value="owned" ${s.embedMode !== 'separate' ? 'selected' : ''}>貼合在工作臺</option><option value="separate" ${s.embedMode === 'separate' ? 'selected' : ''}>獨立視窗</option></select></div>
    <div class="toggle-row"><div>客服顯示名稱<small>連線時顯示在客戶畫面上</small></div><input id="staffName" value="${esc(s.staffName)}" placeholder="例如 技術支援 01" maxlength="24" data-change="staffName" style="border:1px solid #33465f;background:#0f1724;border-radius:7px;padding:5px 8px;width:170px"></div>
    <div class="toggle-row"><div>介面語言</div><select style="border:1px solid #33465f;background:#0f1724;border-radius:7px;padding:4px 8px"><option>繁體中文（預設）</option><option disabled>English（即將推出）</option></select></div>
    <p class="hint" style="margin:10px 0 0">控制端 ${esc(S.version)} · RustDesk ${esc(S.manifest.rustdesk || '')}${S.rustdeskOk ? '' : '（開發模式：沒有 RustDesk）'}</p></div></div>

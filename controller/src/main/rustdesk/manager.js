@@ -101,21 +101,29 @@ class RustDeskManager {
     }
   }
 
-  closeFileTransfer(id) {
-    for (const w of this.windows('files', id)) w32.close(w.hwnd);
+  // WM_CLOSE closes the tabs, then RustDesk shows the empty window again: hide it (VM-verified).
+  async closeFileTransfer(id) {
+    const wins = this.windows('files', id);
+    for (const w of wins) w32.close(w.hwnd);
+    if (!wins.length) return;
+    await new Promise(r => setTimeout(r, 700));
+    for (const w of wins) if (w32.isWindow(w.hwnd) && w32.isVisible(w.hwnd)) w32.hide(w.hwnd);
   }
 
   // ---------- embedding the remote-desktop window ----------
-  // mode 'child': WS_CHILD of our window (moves/minimises with it, clipped to its client area).
-  // mode 'owned': borderless top-level window owned by ours, following the area in screen coordinates
-  //               (compatibility fallback; stays interactive because a disabled top-level window eats clicks).
+  // mode 'owned' (default, verified in the VM): borderless top-level window owned by ours, kept over the
+  //   遠端螢幕 area in screen coordinates (owned windows stay above their owner and hide with it when minimised).
+  //   Preview = WS_EX_LAYERED|WS_EX_TRANSPARENT (opaque, but mouse clicks fall through to our page, so the
+  //   double-click → 放大畫面 works); 放大畫面 removes WS_EX_TRANSPARENT so mouse and keyboard reach RustDesk.
+  // mode 'child': WS_CHILD of our window. Placed correctly but NOT rendered on Windows 11 ARM64 (Chromium's
+  //   DirectComposition output covers foreign child windows) — kept only for experiments (AS_EMBED_MODE=child).
   attach(hwnd, parentHwnd, mode) {
     if (this.embeds.has(hwnd)) return true;
     const C = w32.C;
-    const m = mode === 'owned' ? 'owned' : 'child';
+    const m = mode === 'child' ? 'child' : 'owned';
     const style = w32.getStyle(hwnd);
     const ex = w32.getExStyle(hwnd);
-    this.embeds.set(hwnd, { style, ex, parent: parentHwnd, enabled: true, mode: m });
+    this.embeds.set(hwnd, { style, ex, parent: parentHwnd, enabled: null, mode: m });
     if (w32.isZoomed(hwnd) || w32.isIconic(hwnd)) w32.show(hwnd, C.SW_RESTORE);
     w32.hide(hwnd);
     const frame = C.WS_CAPTION | C.WS_THICKFRAME | C.WS_MINIMIZEBOX | C.WS_MAXIMIZEBOX | C.WS_SYSMENU;
@@ -125,7 +133,8 @@ class RustDeskManager {
       w32.setParent(hwnd, parentHwnd);
     } else {
       w32.setStyle(hwnd, (style | C.WS_POPUP) & ~(C.WS_CHILD | frame));
-      w32.setExStyle(hwnd, (ex | C.WS_EX_TOOLWINDOW) & ~(C.WS_EX_APPWINDOW | C.WS_EX_TOPMOST));
+      w32.setExStyle(hwnd, (ex | C.WS_EX_TOOLWINDOW | C.WS_EX_LAYERED) & ~(C.WS_EX_APPWINDOW | C.WS_EX_TOPMOST));
+      w32.setOpaqueLayered(hwnd);
       w32.setOwner(hwnd, parentHwnd);
     }
     w32.setPos(hwnd, 0, 0, 10, 10, C.SWP_NOACTIVATE | C.SWP_FRAMECHANGED | C.SWP_NOZORDER);
@@ -161,9 +170,13 @@ class RustDeskManager {
       w32.clipTop(hwnd, w, h, strip);
       e.lastKey = key;
     }
-    const interactive = e.mode === 'owned' || !!(opts && opts.interactive);
+    const interactive = !!(opts && opts.interactive);
     if (e.enabled !== interactive) {
-      w32.enable(hwnd, interactive);
+      if (e.mode === 'child') w32.enable(hwnd, interactive); // disabled child windows pass clicks to the parent
+      else {
+        const ex = w32.getExStyle(hwnd);
+        w32.setExStyle(hwnd, interactive ? (ex & ~C.WS_EX_TRANSPARENT) : (ex | C.WS_EX_TRANSPARENT));
+      }
       e.enabled = interactive;
     }
     return true;

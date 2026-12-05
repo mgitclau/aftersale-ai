@@ -135,7 +135,7 @@ function ctxFor() {
     app, store, rustdesk: direct ? null : rustdesk, direct, win, log,
     controllerVersion: app.getVersion(),
     staffName, agentConfig, serverConfig, targetVersion,
-    embedMode: () => (['separate', 'owned'].includes(store.settings.embedMode) ? store.settings.embedMode : 'child'),
+    embedMode: () => process.env.AS_EMBED_MODE || (store.settings.embedMode === 'separate' ? 'separate' : 'owned'),
     parentHwnd, toPhysical, relayout,
     hwndInUse: (hwnd, self) => Array.from(conns.values()).some(c => c !== self && c.remote && c.remote.hwnd === hwnd),
     usedPorts: () => Array.from(conns.values()).map(c => c.port).filter(Boolean),
@@ -217,15 +217,28 @@ function contextMenu(wc, params) {
 }
 
 // ---------- window ----------
+// The Demo v5 layout needs ~1200×700 CSS px. On smaller screens (e.g. the 800×600 test VM, 1366×768 laptops)
+// scale the page instead of letting the window grow past the screen. Native views follow the zoom.
+function fitZoom() {
+  if (!win || win.isDestroyed()) return;
+  const wa = screen.getDisplayMatching(win.getBounds()).workAreaSize;
+  const z = Math.max(0.6, Math.min(1, (wa.width - 16) / 1220, (wa.height - 40) / 720));
+  win.setMinimumSize(Math.round(1200 * z), Math.round(700 * z));
+  if (Math.abs(win.webContents.getZoomFactor() - z) > 0.01) win.webContents.setZoomFactor(z);
+}
+
 function createWindow() {
   win = new BrowserWindow({
-    width: 1440, height: 900, minWidth: 1200, minHeight: 700, show: false,
+    width: 1440, height: 900, minWidth: 720, minHeight: 480, show: false,
     title: '售後 AI 控制中心', backgroundColor: '#0c111b',
     icon: path.join(ROOT, 'assets', 'icon.png'),
     webPreferences: { preload: path.join(__dirname, '..', 'preload', 'preload.js'), contextIsolation: true, sandbox: true, nodeIntegration: false, spellcheck: false }
   });
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
-  win.once('ready-to-show', () => { win.maximize(); win.show(); });
+  win.once('ready-to-show', () => { fitZoom(); win.maximize(); win.show(); });
+  win.webContents.on('did-finish-load', () => fitZoom());
+  screen.on('display-metrics-changed', () => { fitZoom(); relayout(); });
+  win.on('moved', () => fitZoom());
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.webContents.on('will-navigate', e => e.preventDefault());
   win.webContents.on('context-menu', (e, p) => contextMenu(win.webContents, p));
@@ -296,7 +309,7 @@ function registerIpc() {
       if (typeof p.rustdesk.fileTransfer === 'boolean') s.rustdesk.fileTransfer = p.rustdesk.fileTransfer;
     }
     if (typeof p.uiLanguage === 'string') s.uiLanguage = p.uiLanguage;
-    if (['child', 'owned', 'separate'].includes(p.embedMode)) s.embedMode = p.embedMode;
+    if (['owned', 'separate'].includes(p.embedMode)) s.embedMode = p.embedMode;
     store.saveSettings();
     const pub = store.publicSettings();
     send('settings', { settings: pub, targetVersion: targetVersion() });

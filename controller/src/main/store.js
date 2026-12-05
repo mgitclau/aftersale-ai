@@ -16,7 +16,7 @@ const DEFAULT_SETTINGS = () => ({
   targetVersion: null,
   rustdesk: { mode: 'builtin', custom: { host: '', relay: '', key: '' }, fileTransfer: true },
   uiLanguage: 'zh-Hant',
-  embedMode: 'child'
+  embedMode: 'owned'
 });
 
 class Store {
