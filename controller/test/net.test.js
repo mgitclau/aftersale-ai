@@ -46,13 +46,19 @@ test('input validation before any request', async () => {
 
 test('free port search skips ports somebody listens on', async () => {
   const srv = http.createServer((q, s) => { s.setHeader('content-type', 'application/json'); s.end(JSON.stringify({ product: 'aftersale-controlled', path: q.url })); });
-  await new Promise(r => srv.listen(0, '127.0.0.1', r));
-  const busy = srv.address().port;
-  assert.strictEqual(await isPortFree(busy), false);
-  const p = await findFreePort(busy, [], busy);
-  assert.notStrictEqual(p, busy);
-  const r = await call(busy, 'GET', '/info', { token: 't' });
-  assert.strictEqual(r.status, 200);
-  assert.strictEqual(r.json.path, '/__as/v1/info');
-  srv.close();
+  try {
+    // Use our real search range (ephemeral ports may be reserved by Hyper-V on CI runners).
+    const first = await findFreePort(47400, []);
+    await new Promise((r, j) => { srv.once('error', j); srv.listen(first, '127.0.0.1', r); });
+    assert.strictEqual(await isPortFree(first), false);
+    const p = await findFreePort(first, [], first);
+    assert.notStrictEqual(p, first);
+    const excluded = await findFreePort(first, [p]);
+    assert.ok(excluded !== first && excluded !== p);
+    const r = await call(first, 'GET', '/info', { token: 't' });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.json.path, '/__as/v1/info');
+  } finally {
+    srv.close();
+  }
 });
