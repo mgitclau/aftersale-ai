@@ -216,6 +216,9 @@ class RustDeskManager {
 
   focus(hwnd) { w32.focus(hwnd); }
 
+  // Still there? (RustDesk destroys the window when its process restarts, e.g. after the customer pressed 斷開.)
+  windowAlive(hwnd) { return !!hwnd && w32.isWindow(hwnd); }
+
   detachAll() {
     for (const hwnd of Array.from(this.embeds.keys())) this.detach(hwnd);
   }

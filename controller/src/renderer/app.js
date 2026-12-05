@@ -272,6 +272,8 @@ async function copyTpl(id, fromPop) {
   const t = S.templates.find(x => x.id === id); if (!t) return;
   const r = await window.as.invoke('templates:use', id);
   if (r && r.usage) S.usage = r.usage;
+  const used = el('used-' + id); // templates page: refresh the card's 已使用 N 次 at once (BUG-7)
+  if (used) used.textContent = `已使用 ${S.usage[id] || 0} 次`;
   if (fromPop) { S.tplOpen = false; repaintTplBar(); }
   const chip = el('chip-' + id);
   if (chip) { chip.classList.add('copied'); chip.textContent = '✓ 已複製'; setTimeout(() => { const c2 = el('chip-' + id); if (c2) { c2.classList.remove('copied'); c2.textContent = t.title; } }, 1400); }
@@ -550,7 +552,7 @@ function templatesHTML() {
   const list = S.templates.filter(t => S.tplFilter === '全部' || (S.tplFilter === '常用' ? t.star : t.cat === S.tplFilter));
   return `<div class="section-intro"><h2>提示詞模板 <span class="hint" style="font-size:14px">${S.templates.length} / ${S.maxTpl}</span></h2><p>AI 怎麼做事主要靠提示詞控制，不改 Agent 本身。打星號的模板會出現在工作臺對話區下方，點一下就複製。<br>固定規則（例如「先用命令、再用畫面」）寫在系統設定的「Agent 規則」裡，每次自動帶上，不用放進模板。</p></div>
  <div class="toolbar"><div class="filters">${['全部', '常用', ...S.cats].map(f => `<button class="${S.tplFilter === f ? 'on' : ''}" data-act="tplFilter" data-arg="${f}">${f}</button>`).join('')}</div><button class="btn primary" style="margin-left:auto" ${S.templates.length >= S.maxTpl ? 'disabled title="最多 ' + S.maxTpl + ' 個模板"' : ''} data-act="editTpl">＋ 新增模板</button></div>
- <div class="tgrid">${list.map(t => `<div class="card tcard"><div class="tt"><b>${esc(t.title)}</b><span class="cat">${esc(t.cat)}</span><button class="star ${t.star ? 'on' : ''}" title="${t.star ? '從常用移除' : '設為常用'}" data-act="toggleStar" data-arg="${t.id}">★</button></div><p>${esc(t.text)}</p><div class="ta"><button class="btn small primary" data-act="copyTpl" data-arg="${t.id}">複製</button><button class="btn small" data-act="editTpl" data-arg="${t.id}">編輯</button><span class="used">已使用 ${S.usage[t.id] || 0} 次</span></div></div>`).join('')}</div>`;
+ <div class="tgrid">${list.map(t => `<div class="card tcard"><div class="tt"><b>${esc(t.title)}</b><span class="cat">${esc(t.cat)}</span><button class="star ${t.star ? 'on' : ''}" title="${t.star ? '從常用移除' : '設為常用'}" data-act="toggleStar" data-arg="${t.id}">★</button></div><p>${esc(t.text)}</p><div class="ta"><button class="btn small primary" data-act="copyTpl" data-arg="${t.id}">複製</button><button class="btn small" data-act="editTpl" data-arg="${t.id}">編輯</button><span class="used" id="used-${t.id}">已使用 ${S.usage[t.id] || 0} 次</span></div></div>`).join('')}</div>`;
 }
 ACT.tplFilter = f => { S.tplFilter = f; el('page').innerHTML = templatesHTML(); };
 async function saveTemplates(list, msg) {

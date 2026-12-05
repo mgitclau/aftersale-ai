@@ -186,6 +186,8 @@ const PATTERNS = {
   133: exe('git', 'push *-f*') // git push --force
 };
 
+const DEFENDER_SERVICES = ['WinDefend', 'WdNisSvc', 'Sense', 'WdFilter', 'WdBoot', 'WdNisDrv', 'mpssvc', 'SecurityHealthService', '*Windows Defender*', '*Defender Antivirus*'];
+
 // Extra rows for the PRD 6.1 "詢問客服" defaults that the demo list does not cover.
 const EXTRA = [
   { id: 'x01', command: '刪除檔案或資料夾（Remove-Item、rm、del、rd …）', shell: 'PowerShell / CMD', category: '刪除與移動', risk: '高',
@@ -211,6 +213,23 @@ const EXTRA = [
     effect: 'PRD 1.4「不做的事」：不關閉防毒或 Windows 安全機制。只攔「關閉」類參數；加入排除項等其他 Defender 設定仍詢問客服。',
     defaultAction: 'deny',
     patterns: ['Set-MpPreference *-Disable*', '* Set-MpPreference *-Disable*', 'Set-MpPreference *-MAPSReporting 0*', 'Set-MpPreference *-SubmitSamplesConsent 2*'] },
+  { id: 'x07', command: '停用 Windows Defender 服務（Stop-Service WinDefend、sc config WinDefend start= disabled …）', shell: 'PowerShell / CMD', category: '網路與安全開關', risk: '致命',
+    effect: 'PRD 1.4「不做的事」：不關閉防毒或 Windows 安全機制。停止、停用或改啟動方式 Windows Defender 服務（WinDefend、WdNisSvc、Sense）和防火牆服務（mpssvc），以及用登錄檔關掉 Defender（DisableAntiSpyware 等），含 cmd /c 與完整路徑的寫法。其他服務照一般規則詢問。',
+    defaultAction: 'deny',
+    patterns: DEFENDER_SERVICES.flatMap(n => [
+      ...['Stop-Service', 'spsv', 'Set-Service', 'Suspend-Service', 'Disable-Service'].map(c => `${c} *${n}*`),
+      ...exe('sc', `stop *${n}*`), ...exe('sc', `* stop *${n}*`), ...exe('sc', `config *${n}*`), ...exe('sc', `* config *${n}*`),
+      ...exe(['net', 'net1'], `stop *${n}*`), ...exe(['net', 'net1'], `pause *${n}*`)
+    ]).concat(
+      ['DisableAntiSpyware', 'DisableAntiVirus', 'DisableRealtimeMonitoring', 'DisableBehaviorMonitoring', 'TamperProtection'].flatMap(k =>
+        exe('reg', `add *${k}*`).concat(['Set-ItemProperty', 'sp', 'New-ItemProperty'].map(c => `${c} *${k}*`))),
+      ['Uninstall-WindowsFeature', 'Disable-WindowsOptionalFeature'].map(c => `${c} *Defender*`),
+      exe('dism', '*Defender*/disable*').concat(exe('dism', '*/disable-feature*Defender*'))) },
+  { id: 'x08', command: '關閉 BitLocker 磁碟加密（manage-bde -off、Disable-BitLocker …）', shell: 'PowerShell / CMD', category: '網路與安全開關', risk: '致命',
+    effect: 'PRD 1.4「不做的事」：不關閉 Windows 安全機制。解除磁碟加密（manage-bde -off、Disable-BitLocker）或暫停保護（manage-bde -protectors -disable、Suspend-BitLocker）一律拒絕。啟用 BitLocker 仍詢問客服。',
+    defaultAction: 'deny',
+    patterns: any(['Disable-BitLocker', 'Suspend-BitLocker'])
+      .concat(exe('manage-bde', '-off*'), exe('manage-bde', '* -off*'), exe('manage-bde', '*-protectors*-disable*'), exe('manage-bde', '*-pause*')) },
 ];
 
 // "看不懂的命令一律詢問" (PRD 6.1: encoded, dynamically built, or script-file commands).

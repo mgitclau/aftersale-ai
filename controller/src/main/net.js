@@ -120,9 +120,53 @@ async function testModel(cfg, fetchImpl) {
       : res.status === 429 ? '請求太頻繁或額度不足' : `伺服器回應 ${res.status}`;
     return { ok: false, status: res.status, ms, message: hint + '：' + shortErr(text) };
   } catch (e) {
-    const msg = e.name === 'TimeoutError' || e.name === 'AbortError' ? '逾時（30 秒沒有回應）' : (e.cause && e.cause.code) || e.message;
-    return { ok: false, message: '無法連線：' + msg };
+    return { ok: false, message: friendlyNetError(e, Math.round((cfg.timeoutMs || 30000) / 1000)) };
   }
+}
+
+// Node/undici network errors → Traditional Chinese the staff can act on (BUG-11).
+const NET_ERR = {
+  ENOTFOUND: '找不到這個網址，請檢查 API 地址',
+  EAI_AGAIN: '無法解析這個網址（DNS 暫時沒有回應），請檢查網路後再試',
+  ECONNREFUSED: '對方拒絕連線：請檢查 API 地址和埠號，或服務是否開著',
+  ECONNRESET: '連線被對方中斷：請檢查 API 地址（http / https、埠號）是否正確',
+  EPIPE: '連線被對方中斷：請檢查 API 地址是否正確',
+  ECONNABORTED: '連線被中止，請稍後再試',
+  ETIMEDOUT: '連線逾時：伺服器沒有回應，請檢查網路或 API 地址',
+  UND_ERR_CONNECT_TIMEOUT: '連線逾時：伺服器沒有回應，請檢查網路或 API 地址',
+  UND_ERR_HEADERS_TIMEOUT: '伺服器太久沒有回應，請稍後再試',
+  UND_ERR_BODY_TIMEOUT: '伺服器太久沒有回應，請稍後再試',
+  UND_ERR_SOCKET: '連線被對方中斷，請稍後再試',
+  ENETUNREACH: '這台電腦目前連不上網路',
+  EHOSTUNREACH: '連不到這個伺服器，請檢查網路和 API 地址',
+  ENETDOWN: '這台電腦目前連不上網路',
+  CERT_HAS_EXPIRED: '伺服器的 HTTPS 憑證已過期',
+  CERT_NOT_YET_VALID: '伺服器的 HTTPS 憑證還沒生效，請檢查這台電腦的日期和時間',
+  DEPTH_ZERO_SELF_SIGNED_CERT: '伺服器用的是自簽憑證，電腦不信任它',
+  SELF_SIGNED_CERT_IN_CHAIN: '憑證鏈裡有不受信任的自簽憑證（公司網路的 HTTPS 檢查也會這樣）',
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: '無法驗證伺服器的 HTTPS 憑證（缺少中繼憑證，或公司網路的 HTTPS 檢查）',
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: '無法驗證伺服器的 HTTPS 憑證（找不到簽發機構）',
+  ERR_TLS_CERT_ALTNAME_INVALID: '伺服器的 HTTPS 憑證和網址不相符，請檢查 API 地址',
+  ERR_SSL_WRONG_VERSION_NUMBER: '這個地址不支援 HTTPS：請改用 http://，或檢查埠號',
+  EPROTO: '安全連線失敗：請檢查地址是 http 還是 https、埠號是否正確',
+  ERR_INVALID_URL: 'API 地址格式不正確'
+};
+
+function friendlyNetError(e, timeoutSec) {
+  if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) return `逾時（${timeoutSec || 30} 秒沒有回應）`;
+  // walk the cause chain (fetch failed → cause → …) for the first code we know
+  const codes = [];
+  for (let x = e, i = 0; x && i < 5; x = x.cause, i++) {
+    if (x.code) codes.push(String(x.code));
+    if (x.errors && x.errors[0] && x.errors[0].code) codes.push(String(x.errors[0].code)); // AggregateError (IPv4 + IPv6 attempts)
+  }
+  for (const c of codes) {
+    if (NET_ERR[c]) return NET_ERR[c];
+    if (/^(ERR_SSL|ERR_TLS)/.test(c) || /CERT/.test(c)) return '安全連線（HTTPS）失敗：' + c;
+  }
+  const text = [e && e.message, e && e.cause && e.cause.message].filter(Boolean).join(' ');
+  if (/invalid url/i.test(text)) return NET_ERR.ERR_INVALID_URL;
+  return '無法連線：' + (codes[0] || (e && e.message) || '未知錯誤');
 }
 
 function shortErr(text) {
@@ -135,4 +179,4 @@ function shortErr(text) {
   return t.length > 160 ? t.slice(0, 160) + '…' : (t || '（沒有說明）');
 }
 
-module.exports = { call, isPortFree, findFreePort, testModel, joinUrl };
+module.exports = { call, isPortFree, findFreePort, testModel, joinUrl, friendlyNetError };

@@ -3,6 +3,7 @@
 // 5 s status polling, the embedded RustDesk remote window and the OpenCode WebContentsView.
 
 const { EventEmitter } = require('events');
+const netSock = require('net');
 const { WebContentsView, BrowserWindow, session: electronSession, shell } = require('electron');
 const { call, findFreePort } = require('./net');
 const rdConfig = require('./rustdesk/config');
@@ -12,6 +13,46 @@ const STEPS = ['建立 Agent 通道（RustDesk 隧道）', '開始遠端協助',
 const PORT_BASE = 47400;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let partitionSeq = 0;
+
+// ---------- tunnel error classes (BUG-1 / BUG-3) ----------
+// refused = nobody listens on the tunnel port (RustDesk closed the forward); reset = the forwarded connection was
+// closed under us (tunnel/peer gone, login failed); timeout = nothing came back (login pending, slow network).
+function errKind(e) {
+  const code = e && e.code;
+  if (code === 'ECONNREFUSED') return 'refused';
+  if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ECONNABORTED' || /socket hang up|other side closed|aborted/i.test((e && e.message) || '')) return 'reset';
+  if (code === 'ETIMEDOUT' || /timeout|timed out/i.test((e && e.message) || '')) return 'timeout';
+  return 'other';
+}
+const MSG = {
+  // RustDesk answers a wrong password by asking for a new one in its (hidden) window and keeping the local TCP connection
+  // open without a byte (client.rs handle_login_error → "re-input-password"); other login failures close the connection.
+  wrongPassword: '密碼錯誤，或客戶的程式已更換密碼（客戶按過「斷開」會產生新密碼）',
+  timeout: '連線逾時：請確認 ID、密碼，以及客戶的程式是否開著',
+  silent: '連線中斷：客戶的電腦連續沒有回應',
+  gone: '連線中斷：客戶按了「斷開」，或客戶的程式已關閉',
+  ended: '這次協助已結束（客戶按了「斷開」，或連線逾時）',
+  noWindow: '連線中斷：遠端畫面已關閉（客戶按了「斷開」，或客戶的程式已關閉）'
+};
+const CONNECT_TIMEOUT_MS = 20000; // BUG-3: a working tunnel answers /info within ~2-3 s
+const PROBE_TIMEOUT_MS = 6000;
+
+// OpenCode switches to its phone layout below 768 CSS px. The agent column is narrower than that, so the OpenCode view gets
+// its own zoom: logical width stays ~780 px while the column is wide enough, otherwise it follows the page zoom (BUG-8).
+const OC_MIN_CSS = 780;
+const OC_MIN_ZOOM = 0.55;
+function ocZoom(widthDip, pageZoom) {
+  const w = Number(widthDip) || 0;
+  if (w >= OC_MIN_CSS) return 1;
+  const f = w / OC_MIN_CSS;
+  if (f >= OC_MIN_ZOOM) return Math.round(f * 100) / 100;
+  return Math.max(0.5, Math.min(1, Number(pageZoom) || 1));
+}
+// OpenCode web route of a session: /server/<base64url(server key)>/session/<id>; the server key of a same-origin
+// web build is location.origin (+ base path) — packages/app/src/shell/routes/session.ts, runtime/platform/web.ts @ v2.4.3.
+function sessionRoute(origin, id) {
+  return `/server/${Buffer.from(origin, 'utf8').toString('base64url')}/session/${encodeURIComponent(id)}`;
+}
 
 class Connection extends EventEmitter {
   // ctx: { app, store, rustdesk (RustDeskManager|null), direct (dev: port number|null), win (BrowserWindow),
@@ -90,20 +131,25 @@ class Connection extends EventEmitter {
       }
       this.log('tunnel port ' + this.port);
       const started = Date.now();
-      const deadline = started + 60000;
+      const deadline = started + (this.ctx.connectTimeoutMs || CONNECT_TIMEOUT_MS);
+      const probeMs = this.ctx.probeTimeoutMs || PROBE_TIMEOUT_MS;
       let listener = !!this.ctx.direct; // did RustDesk open the local port at all?
+      let hangs = 0, resets = 0;
       for (;;) {
         if (this.cancelled) throw new Error('已取消');
         try {
-          const r = await call(this.port, 'GET', '/info', { timeout: 6000 });
+          const r = await call(this.port, 'GET', '/info', { timeout: Math.max(1000, Math.min(probeMs, deadline - Date.now())) });
           listener = true;
           if (r.status === 200 && r.json && r.json.product === 'aftersale-controlled') { this.info = r.json; break; }
+          resets++; // something answered, but not our program
         } catch (e) {
-          if (e.code !== 'ECONNREFUSED') listener = true; // reset/timeout = listening, login not (yet) through
+          const k = errKind(e);
+          if (k !== 'refused') listener = true;
+          if (k === 'timeout') hangs++; else if (k !== 'refused') resets++;
         }
         // RustDesk never opened the port: typically an elevated RustDesk ignoring our non-elevated command line (UIPI).
         if (!listener && Date.now() - started > 12000) throw new Error('本機的 RustDesk 沒有建立隧道。如果 RustDesk 以系統管理員身分執行，請以相同權限開啟控制中心，或結束 RustDesk 後再試。');
-        if (Date.now() > deadline) throw new Error('連線失敗：請確認 ID 與密碼，或客戶程式是否開著');
+        if (Date.now() >= deadline) throw new Error(hangs > 0 && resets === 0 ? MSG.wrongPassword : MSG.timeout);
         await sleep(1000);
       }
       if (this.info.machineName && !this.name) this.name = this.info.machineName;
@@ -117,6 +163,7 @@ class Connection extends EventEmitter {
       this.state = 'connected';
       this.logId = this.ctx.store.logConnectionStart(this.rid);
       this.startPolling();
+      this.startWatch();
 
       // 6: remote screen (do not fail the whole connection when only the window is missing)
       this.step = 2; this.changed();
@@ -169,8 +216,12 @@ class Connection extends EventEmitter {
   async reopenRemote() {
     if (this.state !== 'connected') return;
     const rd = this.ctx.rustdesk;
-    if (rd && this.remote.hwnd) await rd.closeRemote(this.remote.hwnd);
-    await this.openRemote();
+    this.reopening = true; // the window watcher must not read our own close as a lost connection
+    try {
+      if (rd && this.remote.hwnd) await rd.closeRemote(this.remote.hwnd);
+      this.remote = { hwnd: 0, state: 'opening', error: null };
+      await this.openRemote();
+    } finally { this.reopening = false; }
   }
 
   // ---------- agent config (PRD 2.3) ----------
@@ -225,7 +276,7 @@ class Connection extends EventEmitter {
         if (r.status === 401) {
           // The customer pressed 斷開 (then the password rotates) or our session timed out.
           // Never re-open silently: the customer must see a new request.
-          this.lost(apiError(r));
+          this.lost(MSG.ended);
           return;
         } else if (r.status === 200 && r.json) {
           this.fails = 0;
@@ -234,9 +285,14 @@ class Connection extends EventEmitter {
           throw new Error('status ' + r.status);
         }
       } catch (e) {
+        if (this.state !== 'connected') return;
+        const k = errKind(e);
         this.fails++;
-        this.log('status failed (' + this.fails + '): ' + e.message);
-        if (this.fails >= 3) { this.lost(); return; }
+        this.log('status failed (' + this.fails + ', ' + k + '): ' + e.message);
+        // Refused / reset = the tunnel port or the forwarded connection was closed: the customer pressed 斷開 or closed
+        // the program. Only plain timeouts keep the 3-strikes rule (BUG-1).
+        if ((k === 'refused' || k === 'reset') && !this.held()) { this.lost(MSG.gone); return; }
+        if (this.fails >= 3) { this.lost(MSG.silent); return; }
         this.changed();
       }
       if (this.state === 'connected') this.pollTimer = setTimeout(tick, this.heartbeatMs);
@@ -247,6 +303,102 @@ class Connection extends EventEmitter {
   stopPolling() {
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = null;
+  }
+
+  // ---------- fast loss detection (BUG-1; PRD 1.3: 斷開 visible within ~1 s) ----------
+  // The 5 s /status heartbeat is too slow. Three event-driven signals mark the tab lost at once:
+  //  1. the RustDesk remote-desktop window we embedded disappears (RustDesk restarted / closed it);
+  //  2. an idle keep-alive connection through the tunnel ("canary") that was answered once gets closed — the tunnel died;
+  //     then one /info check (refused / reset / no answer / sessionActive=false) decides whether it was only an idle close;
+  //  3. a 1.5 s /info check: refused/reset or sessionActive=false (our session ended on the customer side).
+  // Another tab's 斷開 closes RustDesk's shared port-forward window and re-opens our tunnel a second later:
+  // refused / reset during that gap is not a lost connection.
+  holdLoss(ms) { this.holdUntil = Date.now() + ms; }
+  held() { return Date.now() < (this.holdUntil || 0); }
+
+  startWatch() {
+    this.stopWatch();
+    this.goneCount = 0;
+    this.watchTimer = setInterval(() => this.watchTick(), this.ctx.watchMs || 400);
+    this.infoAt = Date.now();
+    this.openCanary();
+  }
+
+  stopWatch() {
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watchTimer = null;
+    this.closeCanary();
+    if (this.canaryRetry) clearTimeout(this.canaryRetry);
+    this.canaryRetry = null;
+  }
+
+  watchTick() {
+    if (this.state !== 'connected') return;
+    const rd = this.ctx.rustdesk;
+    if (rd && this.remote.hwnd && this.remote.state === 'embedded' && !this.reopening && typeof rd.windowAlive === 'function') {
+      if (rd.windowAlive(this.remote.hwnd)) this.goneCount = 0;
+      else if (++this.goneCount >= 2) { this.log('remote window disappeared'); this.lost(MSG.noWindow); return; }
+    }
+    if (!this.infoBusy && Date.now() - this.infoAt >= (this.ctx.infoMs || 1500)) this.infoCheck();
+  }
+
+  async infoCheck() {
+    this.infoBusy = true;
+    try {
+      const r = await call(this.port, 'GET', '/info', { timeout: 2500 });
+      if (this.state !== 'connected') return;
+      if (r.status === 200 && r.json && r.json.sessionActive === false) { this.log('/info: session no longer active'); this.lost(MSG.ended); return; }
+    } catch (e) {
+      if (this.state !== 'connected') return;
+      const k = errKind(e);
+      if ((k === 'refused' || k === 'reset') && !this.held()) { this.log('/info ' + k); this.lost(MSG.gone); return; }
+    } finally {
+      this.infoBusy = false;
+      this.infoAt = Date.now();
+    }
+  }
+
+  openCanary() {
+    if (this.canary || this.state !== 'connected' || !this.port) return;
+    const c = { alive: false, s: netSock.connect({ host: '127.0.0.1', port: this.port }) };
+    this.canary = c;
+    c.s.on('connect', () => c.s.write(`GET /__as/v1/info HTTP/1.1\r\nHost: 127.0.0.1:${this.port}\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n`));
+    c.s.on('data', () => { c.alive = true; });
+    c.s.on('error', () => {});
+    c.s.on('close', () => {
+      if (this.canary !== c) return;
+      this.canary = null;
+      this.onCanaryClosed(c.alive);
+    });
+  }
+
+  closeCanary() {
+    const c = this.canary;
+    this.canary = null;
+    if (c) { try { c.s.destroy(); } catch (_) {} }
+  }
+
+  async onCanaryClosed(wasAlive) {
+    if (this.state !== 'connected') return;
+    if (!wasAlive || this.held()) { // never answered (login pending, or refused): try again later; /status and /info judge the connection
+      this.canaryRetry = setTimeout(() => this.openCanary(), 3000);
+      return;
+    }
+    // The tunnel carried an answer and has now closed: either the tunnel died or the server closed an idle keep-alive.
+    for (let i = 0; i < 2; i++) {
+      try {
+        const r = await call(this.port, 'GET', '/info', { timeout: this.ctx.verifyMs || 2500 });
+        if (this.state !== 'connected') return;
+        if (r.status === 200 && r.json && r.json.sessionActive === false) { this.lost(MSG.ended); return; }
+        if (r.status === 200) { this.openCanary(); return; } // only an idle close
+      } catch (e) {
+        if (this.state !== 'connected') return;
+        const k = errKind(e);
+        if (k === 'refused' || k === 'reset') break;
+      }
+    }
+    this.log('tunnel closed and /info does not answer');
+    this.lost(MSG.gone);
   }
 
   onStatus(st) {
@@ -277,6 +429,7 @@ class Connection extends EventEmitter {
       try { await electronSession.fromPartition(this.partition).cookies.set({ url: this.origin(), name: 'oc_locale', value: 'zht', expirationDate: Math.floor(Date.now() / 1000) + 86400 }); } catch (_) {}
       this.viewState = 'loading'; this.changed();
       await this.view.webContents.loadURL(`http://127.0.0.1:${this.port}${r.json.path}`);
+      await this.openSession(); // BUG-9: land in a session with the input box, not on OpenCode's home page
       this.viewState = 'ready'; this.changed();
       this.ctx.relayout();
       this.startProbe();
@@ -285,6 +438,31 @@ class Connection extends EventEmitter {
       this.destroyView();
       this.viewState = 'failed'; this.viewError = e.message;
       this.changed();
+    }
+  }
+
+  // OpenCode's home page has no input box (staff would have to click ＋ → 新增工作階段). Through the page's own cookie:
+  // reuse the newest root session (a reload keeps the conversation) or create one (`POST /api/session`, defaults to the
+  // server's working directory), then load its route. Any failure leaves the home page as it was.
+  async openSession() {
+    const wc = this.view && this.view.webContents;
+    if (!wc) return false;
+    const js = `(async () => {
+      const j = async (u, o) => { try { const r = await fetch(u, Object.assign({ credentials: 'same-origin', cache: 'no-store' }, o || {})); return r.ok ? await r.json() : null; } catch (e) { return null; } };
+      const l = await j('/api/session?limit=1&order=desc&parentID=null&archived=false');
+      let id = l && Array.isArray(l.data) && l.data[0] && l.data[0].id;
+      if (!id) { const c = await j('/api/session', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); id = c && c.data && c.data.id; }
+      return typeof id === 'string' ? id : null;
+    })()`;
+    try {
+      const id = await Promise.race([wc.executeJavaScript(js, true), sleep(8000).then(() => null)]);
+      if (!id || !this.view || this.view.webContents !== wc) { this.log('no session to open: ' + id); return false; }
+      await wc.loadURL(this.origin() + sessionRoute(this.origin(), id));
+      this.log('opened session ' + id);
+      return true;
+    } catch (e) {
+      this.log('open session: ' + e.message);
+      return false;
     }
   }
 
@@ -423,7 +601,10 @@ class Connection extends EventEmitter {
     // Agent view
     if (this.view) {
       const r = active && !l.popover && !l.big && l.agentRect && this.viewState === 'ready' ? l.agentRect : null;
-      if (r) { this.view.setBounds(r); this.view.setVisible(true); } else this.view.setVisible(false);
+      if (r) {
+        this.view.setBounds(r); this.view.setVisible(true);
+        this.zoomView(ocZoom(r.width, l.zoom));
+      } else this.view.setVisible(false);
     }
     // RustDesk window
     const rd = this.ctx.rustdesk;
@@ -432,6 +613,12 @@ class Connection extends EventEmitter {
       if (css) rd.place(this.remote.hwnd, this.ctx.toPhysical(css), { interactive: !!l.big });
       else rd.hideEmbedded(this.remote.hwnd);
     }
+  }
+
+  zoomView(f) {
+    const wc = this.view && this.view.webContents;
+    if (!wc || typeof wc.setZoomFactor !== 'function') return;
+    try { if (Math.abs((wc.getZoomFactor ? wc.getZoomFactor() : 1) - f) > 0.005) wc.setZoomFactor(f); } catch (_) {}
   }
 
   focusRemote() {
@@ -449,6 +636,7 @@ class Connection extends EventEmitter {
   // ---------- disconnect / lost ----------
   async teardown({ closeSession }) {
     this.stopPolling();
+    this.stopWatch();
     this.destroyView();
     if (closeSession && this.token) {
       try { await this.api('POST', '/session/close', {}, 2500); } catch (_) {}
@@ -458,6 +646,7 @@ class Connection extends EventEmitter {
     if (rd && !this.ctx.direct) {
       if (this.remote.hwnd) await rd.closeRemote(this.remote.hwnd);
       try { await rd.closeFileTransfer(this.rid); } catch (_) {}
+      if (this.ctx.holdOthers) this.ctx.holdOthers(this, 15000);
       await rd.closeTunnels(this.ctx.otherTunnels(this));
     }
     this.remote = { hwnd: 0, state: 'none', error: null };
@@ -484,4 +673,4 @@ class Connection extends EventEmitter {
   }
 }
 
-module.exports = { Connection, STEPS };
+module.exports = { Connection, STEPS, errKind, MSG, ocZoom, sessionRoute };

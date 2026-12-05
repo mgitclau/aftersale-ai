@@ -34,7 +34,7 @@ let installed = process.env.MOCK_INSTALLED || null; // OpenCode version "install
 const agent = { state: 'waiting_config', detail: null, progress: null, version: installed, error: null };
 let oc = null; // real OpenCode: { proc, port, password }
 let timers = [];
-const fake = { active: {}, pending: {} }; // fake OpenCode state
+const fake = { active: {}, pending: {}, sessions: [] }; // fake OpenCode state
 const startedAt = Date.now();
 
 function setAgent(p) { Object.assign(agent, p); log('agent', agent.state, agent.detail || ''); }
@@ -259,6 +259,8 @@ function fakeOc(req, res, p) {
   if (p.startsWith('/api/')) {
     if (!hasCookie || (origin && new URL(origin).host !== req.headers.host)) return sendJson(res, 401, { _tag: 'UnauthorizedError', message: 'Authentication required' });
     if (p === '/api/session/active') return sendJson(res, 200, { data: fake.active });
+    if (p === '/api/session' && req.method === 'GET') return sendJson(res, 200, { data: fake.sessions.slice().reverse().slice(0, 1), cursor: {} });
+    if (p === '/api/session' && req.method === 'POST') { const s = { id: 'ses_mock' + (fake.sessions.length + 1), title: 'New session' }; fake.sessions.push(s); return sendJson(res, 200, { data: s }); }
     let m = /^\/api\/session\/([^/]+)\/(permission|form)$/.exec(p);
     if (m) return sendJson(res, 200, { data: m[2] === 'permission' && fake.pending[m[1]] ? [{ id: 'per_1' }] : [] });
     m = /^\/api\/session\/([^/]+)\/interrupt$/.exec(p);

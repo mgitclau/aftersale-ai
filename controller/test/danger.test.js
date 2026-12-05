@@ -22,7 +22,7 @@ test('every demo row is converted and keeps its human description', () => {
 test('defaults follow PRD 6.1: only PRD 1.4 「不做的事」 is denied, everything else asks', () => {
   const source = require('../src/shared/danger-source.json');
   d.ENTRIES.forEach((e, i) => {
-    const want = i < source.length ? (d.DENY_DEFAULT.has(i) ? 'deny' : 'ask') : (e.id === 'x06' ? 'deny' : 'ask');
+    const want = i < source.length ? (d.DENY_DEFAULT.has(i) ? 'deny' : 'ask') : (['x06', 'x07', 'x08'].includes(e.id) ? 'deny' : 'ask');
     assert.strictEqual(d.defaultActionFor(e), want, e.command);
   });
 });
@@ -88,4 +88,32 @@ test('overrides, unknownAsk off, custom rows, strictest wins, ordering', () => {
   const seen = new Set();
   for (const r of rules) { assert.ok(!seen.has(r.pattern.toLowerCase()), 'dup ' + r.pattern); seen.add(r.pattern.toLowerCase()); }
   for (const r of rules) assert.ok(['allow', 'ask', 'deny'].includes(r.action));
+});
+
+test('turning off Windows security is denied in every spelling (BUG-5): Defender service, BitLocker, firewall', () => {
+  for (const c of [
+    'Stop-Service WinDefend', 'Stop-Service -Name WinDefend -Force', 'spsv WinDefend', 'Set-Service WinDefend -StartupType Disabled',
+    'Set-Service -Name WinDefend -StartupType Disabled', 'sc stop WinDefend', 'sc.exe stop WinDefend', 'sc config WinDefend start= disabled',
+    'sc config WinDefend start=disabled', 'C:\\Windows\\System32\\sc.exe config WinDefend start= disabled', 'net stop WinDefend', 'net stop WinDefend /y',
+    'net1 stop WinDefend', 'cmd /c sc stop WinDefend', 'cmd.exe /c net stop WinDefend', 'C:\\Windows\\System32\\cmd.exe /c sc config WinDefend start= disabled',
+    'Stop-Service -DisplayName "Windows Defender Antivirus Service"', 'sc stop mpssvc', 'Stop-Service WdNisSvc', 'Stop-Service Sense',
+    'reg add "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender" /v DisableAntiSpyware /t REG_DWORD /d 1 /f',
+    'Set-ItemProperty "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender" -Name DisableAntiSpyware -Value 1',
+    'manage-bde -off C:', 'manage-bde.exe -off D:', 'C:\\Windows\\System32\\manage-bde.exe -off C:', 'cmd /c manage-bde -off C:', 'manage-bde -protectors -disable C:',
+    'Disable-BitLocker -MountPoint C:', 'Disable-BitLocker -MountPoint "C:"', 'Suspend-BitLocker -MountPoint C:',
+    'Set-NetFirewallProfile -Enabled False', 'Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False', 'netsh advfirewall set allprofiles state off',
+    'Set-MpPreference -DisableRealtimeMonitoring $true'
+  ]) assert.strictEqual(act(c), 'deny', c);
+});
+
+test('Defender exclusions, reading state and enabling BitLocker still ask or pass (not over-blocked)', () => {
+  assert.strictEqual(act('Add-MpPreference -ExclusionPath C:\\tools'), 'ask');
+  assert.strictEqual(act('Set-MpPreference -ExclusionExtension .tmp'), 'ask');
+  assert.strictEqual(act('manage-bde -on C:'), 'ask');
+  assert.strictEqual(act('Enable-BitLocker -MountPoint C: -RecoveryPasswordProtector'), 'ask');
+  assert.strictEqual(act('Stop-Service Spooler'), 'ask');
+  assert.strictEqual(act('sc stop Spooler'), 'ask');
+  assert.strictEqual(act('net stop wuauserv'), 'ask');
+  for (const c of ['Get-Service WinDefend', 'sc query WinDefend', 'Get-MpComputerStatus', 'manage-bde -status', 'Get-BitLockerVolume', 'Get-NetFirewallProfile', 'Start-Service WinDefend'])
+    assert.ok(['allow', 'ask'].includes(act(c)) && act(c) !== 'deny', c);
 });

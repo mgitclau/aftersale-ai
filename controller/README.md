@@ -53,3 +53,18 @@ Fallback for odd machines: 系統設定 → 遠端畫面 → 獨立視窗 (RustD
 The port-forward window is hidden as soon as it appears. RustDesk keeps one port-forward window for all customers (one tab each)
 and `WM_CLOSE` closes every tab, so on disconnect the controller closes it and re-opens the tunnels of the customers that stay
 connected. Screens smaller than ~1240×760 get a page zoom so the Demo v5 layout still fits.
+
+## Connection loss, wrong password, agent view (QA fixes 2026-12-06)
+
+- **Loss detection (≤ ~1–2 s):** besides the 5 s `/status` heartbeat, `connection.js` watches (a) the embedded RustDesk remote window
+  (gone twice in a row → lost), (b) an idle keep-alive "canary" connection through the tunnel — when a connection that was answered
+  once closes, one `/info` check decides (refused / reset / no answer / `sessionActive:false` → lost; otherwise it was only an idle close),
+  (c) `/info` every 1.5 s (refused/reset or `sessionActive:false`). `ECONNREFUSED`/`ECONNRESET` and 401 in `/status` also mean lost at once;
+  only plain timeouts keep the 3-strikes rule. When another tab disconnects, RustDesk's shared port-forward window is closed and the tunnels
+  of the remaining tabs are re-opened, so they get `holdLoss(15 s)` and ignore refused/reset in that gap.
+- **Connect deadline 20 s (was 60 s).** On a wrong password RustDesk (1.5.3 `client.rs handle_login_error`) asks for a new password in its
+  hidden window and keeps the forwarded TCP connection open without a byte, so `/info` only times out; other login failures (ID unknown,
+  peer offline, too many attempts) close the forwarded connection. So: only timeouts → `密碼錯誤，或客戶的程式已更換密碼…`; any reset → `連線逾時：請確認 ID、密碼…`.
+- **Agent view:** after pairing, the view asks OpenCode (`GET /api/session?limit=1…`, else `POST /api/session {}`) and loads
+  `/server/<base64url(origin)>/session/<id>` so the input box is there. OpenCode's phone layout starts below 768 CSS px: the view gets its own zoom
+  (`ocZoom`: logical width ≥ 780 px while the column is ≥ ~430 px wide, else the page zoom), and the agent column is `minmax(520px,46%)`.

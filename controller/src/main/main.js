@@ -124,7 +124,7 @@ function cssToDip(r) {
 }
 function relayout() {
   if (!win || win.isDestroyed()) return;
-  const l = lastLayout ? { ...lastLayout, agentRect: cssToDip(lastLayout.agentRect) } : null;
+  const l = lastLayout ? { ...lastLayout, agentRect: cssToDip(lastLayout.agentRect), zoom: win.webContents.getZoomFactor() || 1 } : null;
   if (l && (win.isMinimized() || !win.isVisible())) l.overlay = true;
   for (const c of conns.values()) {
     try { c.applyLayout(l); } catch (e) { log('layout: ' + e.message); }
@@ -141,6 +141,7 @@ function ctxFor() {
     parentHwnd, toPhysical, relayout,
     hwndInUse: (hwnd, self) => Array.from(conns.values()).some(c => c !== self && c.remote && c.remote.hwnd === hwnd),
     usedPorts: () => Array.from(conns.values()).map(c => c.port).filter(Boolean),
+    holdOthers: (self, ms) => { for (const c of conns.values()) if (c !== self && c.state === 'connected') c.holdLoss(ms); },
     otherTunnels: self => Array.from(conns.values()).filter(c => c !== self && c.state === 'connected' && !direct).map(c => ({ id: c.rid, password: c.password })),
     contextMenu,
     onStatus: conn => updateCustomerFromStatus(conn),

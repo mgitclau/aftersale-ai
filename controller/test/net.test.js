@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const http = require('http');
-const { testModel, findFreePort, isPortFree, call } = require('../src/main/net');
+const { testModel, findFreePort, isPortFree, call, friendlyNetError } = require('../src/main/net');
 
 function fakeFetch(handler) {
   const calls = [];
@@ -71,4 +71,31 @@ test('contract error codes become Traditional Chinese messages', () => {
   assert.match(apiError({ status: 502, json: { error: 'pair_failed', message: 'x' } }), /配對失敗.*（x）/);
   assert.match(apiError({ status: 500, json: null }, '送出設定'), /送出設定失敗（500）/);
   assert.match(apiError(null), /無回應/);
+});
+
+test('network errors become friendly Traditional Chinese (BUG-11)', async () => {
+  const fail = code => async () => { throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('x'), { code }) }); };
+  const cfg = { format: 'openai', baseUrl: 'https://nope.example/v1', apiKey: 'k', model: 'm' };
+  assert.strictEqual((await testModel(cfg, fail('ENOTFOUND'))).message, '找不到這個網址，請檢查 API 地址');
+  for (const [code, re] of [['ECONNREFUSED', /拒絕連線/], ['ETIMEDOUT', /連線逾時/], ['UND_ERR_CONNECT_TIMEOUT', /連線逾時/], ['ECONNRESET', /中斷/],
+    ['CERT_HAS_EXPIRED', /憑證已過期/], ['DEPTH_ZERO_SELF_SIGNED_CERT', /自簽憑證/], ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', /無法驗證/],
+    ['ERR_TLS_CERT_ALTNAME_INVALID', /憑證和網址不相符/], ['ERR_SSL_WRONG_VERSION_NUMBER', /不支援 HTTPS/], ['EAI_AGAIN', /DNS/]]) {
+    const r = await testModel(cfg, fail(code));
+    assert.strictEqual(r.ok, false);
+    assert.match(r.message, re, code);
+    assert.ok(!r.message.includes(code), 'raw code leaked: ' + r.message);
+  }
+  // AggregateError (IPv4 + IPv6 attempts) and unknown codes
+  const agg = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new AggregateError([Object.assign(new Error('a'), { code: 'ECONNREFUSED' })]), {}) });
+  assert.match(friendlyNetError(agg), /拒絕連線/);
+  assert.match(friendlyNetError(Object.assign(new Error('boom'), { cause: { code: 'EWEIRD' } })), /無法連線：EWEIRD/);
+  assert.match(friendlyNetError(Object.assign(new Error('t'), { name: 'TimeoutError' }), 30), /逾時（30 秒/);
+});
+
+test('a real refused connection and a real DNS failure give friendly text', async () => {
+  const port = await findFreePort(48100, []);
+  const r1 = await testModel({ format: 'openai', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm', timeoutMs: 5000 });
+  assert.match(r1.message, /拒絕連線/, r1.message);
+  const r2 = await testModel({ format: 'openai', baseUrl: 'https://no-such-host.invalid/v1', apiKey: 'k', model: 'm', timeoutMs: 8000 });
+  assert.ok(!/ENOTFOUND|EAI_AGAIN/.test(r2.message), r2.message);
 });

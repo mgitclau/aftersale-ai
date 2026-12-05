@@ -11,7 +11,10 @@ const loads = [];
 class FakeWebContents {
   constructor() { this.handlers = {}; }
   loadURL(u) { loads.push(u); return Promise.resolve(); }
-  setWindowOpenHandler() {} on() {} close() {} executeJavaScript() { return Promise.resolve({ ok: true, ids: ['ses_1'], pending: 1 }); }
+  setWindowOpenHandler() {} on() {} close() {}
+  setZoomFactor(f) { this.zoom = f; } getZoomFactor() { return this.zoom || 1; }
+  // the session opener asks for an id (string); the probe asks for { ok, ids, pending }
+  executeJavaScript(js) { return Promise.resolve(/api\/session\?limit=1/.test(js) ? 'ses_mock1' : { ok: true, ids: ['ses_1'], pending: 1 }); }
 }
 const electronStub = {
   WebContentsView: class { constructor() { this.webContents = new FakeWebContents(); } setBackgroundColor() {} setVisible(v) { this.visible = v; } setBounds(b) { this.bounds = b; } },
@@ -21,7 +24,8 @@ const electronStub = {
 };
 const origLoad = Module._load;
 Module._load = function (req, ...rest) { return req === 'electron' ? electronStub : origLoad.call(this, req, ...rest); };
-const { Connection } = require('../src/main/connection');
+const { Connection, ocZoom, errKind, MSG } = require('../src/main/connection');
+const net = require('net');
 
 const until = async (fn, ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (await fn()) return true; await new Promise(r => setTimeout(r, 100)); } return false; };
 
@@ -51,7 +55,10 @@ test('connect → status → config → agent view → probe → disconnect agai
   assert.ok(c.configPushed);
   // fake agent: downloading → installing → starting → running, then pair + load the view
   assert.ok(await until(() => c.viewState === 'ready', 15000), 'view ready: ' + c.viewState + ' ' + (c.status && c.status.agent.state));
-  assert.match(loads[loads.length - 1], new RegExp(`^http://127\\.0\\.0\\.1:${port}/auth/connect/`));
+  // BUG-9: pair, then straight into a session route (/server/<base64url origin>/session/<id>)
+  assert.ok(loads.some(u => new RegExp(`^http://127\\.0\\.0\\.1:${port}/auth/connect/`).test(u)));
+  const want = `http://127.0.0.1:${port}/server/${Buffer.from('http://127.0.0.1:' + port).toString('base64url')}/session/ses_mock1`;
+  assert.strictEqual(loads[loads.length - 1], want);
   assert.ok(await until(() => c.oc.pending === 1 && c.oc.active.length === 1, 5000));
   c.applyLayout({ page: 'work', activeRid: '123456789', agentRect: { x: 1, y: 2, width: 300, height: 400 } });
   assert.strictEqual(views[0].visible, true);
@@ -72,4 +79,156 @@ test('wrong port → clear failure message after the deadline is reached', { tim
   const c = new Connection(ctx, { rid: '123456789', password: '12345678' });
   setTimeout(() => { c.cancelled = true; }, 1500); // do not wait the full 60 s: cancellation path
   assert.strictEqual(await c.connect(), false);
+});
+
+// ---------- helpers for the new tests ----------
+async function startMock(from, id) {
+  const port = await findFreePort(from, []);
+  const mock = spawn(process.execPath, [path.join(__dirname, '..', 'dev', 'mock-controlled.js'), '--port', String(port), '--id', id || '123456789'], { stdio: 'ignore' });
+  await until(async () => { try { return (await call(port, 'GET', '/info', { timeout: 500 })).status === 200; } catch (_) { return false; } }, 5000);
+  return { port, mock };
+}
+function ctxFor(port, extra) {
+  return {
+    store: { logConnectionStart: () => 'c1', logConnectionEnd: () => {} },
+    rustdesk: null, direct: () => port, log: () => {}, controllerVersion: '3.2.1',
+    win: { contentView: { addChildView: () => {}, removeChildView: () => {} } },
+    staffName: () => '小陳', serverConfig: () => ({}), targetVersion: () => '2.4.3', embedMode: () => 'child',
+    agentConfig: () => null, // no model API → agent never starts, just the tunnel + session
+    usedPorts: () => [], otherTunnels: () => [], hwndInUse: () => false, contextMenu: () => {}, relayout: () => {},
+    onStatus: () => {}, onPending: () => {}, toPhysical: r => r, parentHwnd: () => 0, ...extra
+  };
+}
+const serverOf = (t, handler) => new Promise(res => { const s = net.createServer(handler); s.listen(0, '127.0.0.1', () => { t.after(() => { s.close(); s.unref(); }); res(s); }); });
+
+test('errKind classifies tunnel errors', () => {
+  assert.strictEqual(errKind({ code: 'ECONNREFUSED' }), 'refused');
+  assert.strictEqual(errKind({ code: 'ECONNRESET', message: 'socket hang up' }), 'reset');
+  assert.strictEqual(errKind(new Error('socket hang up')), 'reset');
+  assert.strictEqual(errKind({ code: 'ETIMEDOUT', message: 'timeout' }), 'timeout');
+  assert.strictEqual(errKind(new Error('boom')), 'other');
+});
+
+test('BUG-1: customer 斷開 (session closed on the controlled side) → tab lost within 2.5 s, reason shown, reconnect works', async t => {
+  const { port, mock } = await startMock(48200);
+  t.after(() => mock.kill());
+  const c = new Connection(ctxFor(port), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), true, c.error);
+  // customer presses 斷開: the mock closes the session (the real program also rotates the password and restarts RustDesk)
+  const t0 = Date.now();
+  await call(port, 'POST', '/session/close', { token: c.token });
+  assert.ok(await until(() => c.state === 'lost', 6000), 'still ' + c.state);
+  assert.ok(Date.now() - t0 < 2500, 'took ' + (Date.now() - t0) + ' ms');
+  assert.ok(c.error.length > 0);
+  assert.strictEqual(c.snapshot().state, 'lost');
+  // 重新連線 (main.js starts a fresh Connection with the same password; the mock accepts a new session)
+  const c2 = new Connection(ctxFor(port), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c2.connect(), true, c2.error);
+  assert.strictEqual(c2.state, 'connected');
+  await c2.disconnect();
+});
+
+test('BUG-1: tunnel port closed (program exits / RustDesk drops the forward) → lost at once, not after 3 × 5 s', async t => {
+  const { port, mock } = await startMock(48300);
+  t.after(() => mock.kill());
+  const c = new Connection(ctxFor(port), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), true, c.error);
+  await new Promise(r => setTimeout(r, 400)); // let the canary get its first answer
+  const t0 = Date.now();
+  mock.kill('SIGKILL');
+  assert.ok(await until(() => c.state === 'lost', 5000), 'still ' + c.state);
+  assert.ok(Date.now() - t0 < 2500, 'took ' + (Date.now() - t0) + ' ms');
+  assert.strictEqual(c.error, MSG.gone);
+});
+
+test('BUG-1: the embedded RustDesk window disappearing marks the tab lost; our own reopen does not', async t => {
+  const { port, mock } = await startMock(48400);
+  t.after(() => mock.kill());
+  let alive = true;
+  const rustdesk = { windowAlive: () => alive };
+  const c = new Connection(ctxFor(port, { rustdesk, infoMs: 60000 }), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), true, c.error);
+  c.remote = { hwnd: 4242, state: 'embedded', error: null };
+  alive = false;
+  c.reopening = true;
+  await new Promise(r => setTimeout(r, 1200));
+  assert.strictEqual(c.state, 'connected', 'reopening must not count as lost');
+  c.reopening = false;
+  const t0 = Date.now();
+  assert.ok(await until(() => c.state === 'lost', 3000));
+  assert.ok(Date.now() - t0 < 1500);
+  assert.strictEqual(c.error, MSG.noWindow);
+});
+
+test('BUG-1: while another tab re-arms the tunnels (holdLoss) refused/reset is not a loss', async t => {
+  const { port, mock } = await startMock(48500);
+  t.after(() => mock.kill());
+  const c = new Connection(ctxFor(port, { infoMs: 60000 }), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), true, c.error);
+  c.holdLoss(60000);
+  await new Promise(r => setTimeout(r, 300));
+  mock.kill('SIGKILL'); // refused while held → ignored by the fast paths
+  await new Promise(r => setTimeout(r, 2500));
+  assert.strictEqual(c.state, 'connected', 'held: no immediate loss');
+  c.stopPolling(); c.stopWatch();
+});
+
+test('BUG-3: login that never answers (RustDesk waiting for a new password) → wrong-password message after the deadline', async t => {
+  const hung = await serverOf(t, sock => { sock.on('error', () => {}); /* accept, never answer */ });
+  const c = new Connection(ctxFor(hung.address().port, { connectTimeoutMs: 2500, probeTimeoutMs: 800 }), { rid: '123456789', password: '12345678' });
+  const t0 = Date.now();
+  assert.strictEqual(await c.connect(), false);
+  assert.strictEqual(c.error, MSG.wrongPassword);
+  assert.ok(Date.now() - t0 < 6000, 'took ' + (Date.now() - t0));
+  assert.strictEqual(c.state, 'failed');
+});
+
+test('BUG-3: forwarded connection closed again and again → timeout message (ID / customer program)', async t => {
+  const reset = await serverOf(t, sock => { sock.on('error', () => {}); sock.destroy(); });
+  const c = new Connection(ctxFor(reset.address().port, { connectTimeoutMs: 2500, probeTimeoutMs: 800 }), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), false);
+  assert.strictEqual(c.error, MSG.timeout);
+});
+
+test('BUG-3: the default deadline is ~20 s, not 60 s', () => {
+  const src = require('fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'connection.js'), 'utf8');
+  assert.match(src, /CONNECT_TIMEOUT_MS = 20000/);
+  assert.ok(!/deadline = started \+ 60000/.test(src));
+});
+
+test('BUG-8: OpenCode zoom keeps a >= 768 px logical width, falls back to the page zoom when the column is too narrow', () => {
+  assert.strictEqual(ocZoom(900, 1), 1);
+  assert.strictEqual(ocZoom(780, 1), 1);
+  const f = ocZoom(540, 1); assert.ok(f > 0.65 && f < 0.72, String(f)); assert.ok(540 / f >= 768);
+  const g = ocZoom(488, 0.94); assert.ok(488 / g >= 768 - 6, String(g));
+  assert.strictEqual(ocZoom(333, 0.64), 0.64); // 800×600: phone layout at page scale, consistent with the rest of the UI
+  assert.strictEqual(ocZoom(0, 1), 1);
+});
+
+test('BUG-8: applyLayout zooms the OpenCode view with the column width', async t => {
+  const { port, mock } = await startMock(48600);
+  t.after(() => mock.kill());
+  const views = [];
+  const c = new Connection(ctxFor(port, { win: { contentView: { addChildView: v => views.push(v), removeChildView: () => {} } },
+    agentConfig: () => ({ model: { format: 'openai', baseUrl: 'https://x/v1', apiKey: 'k', model: 'm', vision: false }, rules: '', danger: [], defaultAction: 'allow', targetVersion: '2.4.3' }) }), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), true, c.error);
+  assert.ok(await until(() => c.viewState === 'ready', 15000));
+  c.applyLayout({ page: 'work', activeRid: '123456789', agentRect: { x: 0, y: 0, width: 600, height: 500 }, zoom: 1 });
+  assert.ok(Math.abs(views[0].webContents.zoom - 600 / 780) < 0.01, String(views[0].webContents.zoom));
+  c.applyLayout({ page: 'work', activeRid: '123456789', agentRect: { x: 0, y: 0, width: 900, height: 500 }, zoom: 1 });
+  assert.strictEqual(views[0].webContents.zoom, 1);
+  await c.disconnect();
+});
+
+test('BUG-1: an idle keep-alive close by the server (not a tunnel loss) re-opens the canary and keeps the tab connected', { timeout: 20000 }, async t => {
+  const { port, mock } = await startMock(48700);
+  t.after(() => mock.kill());
+  const c = new Connection(ctxFor(port, { infoMs: 60000 }), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), true, c.error);
+  const first = c.canary;
+  assert.ok(first);
+  // node's http server closes idle keep-alive connections after 5 s
+  assert.ok(await until(() => c.canary && c.canary !== first && c.canary.alive, 9000), 'canary was not re-opened');
+  assert.strictEqual(c.state, 'connected');
+  await c.disconnect();
 });
