@@ -1,0 +1,15 @@
+[package]
+name = "aftersale-core"
+description = "Platform-independent logic of the AfterSale controlled program (config generation, RustDesk config, password storage)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml_edit = "0.22"
+sha2 = "0.10"
+base64 = "0.22"
+crypto_secretbox = "0.1"
+getrandom = "0.2"

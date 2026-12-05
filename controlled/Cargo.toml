@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["core", "src-tauri"]
+
+[workspace.package]
+version = "3.2.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/mgitclau/aftersale-ai"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true

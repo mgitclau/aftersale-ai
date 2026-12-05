@@ -1,0 +1,57 @@
+[package]
+name = "aftersale-controlled"
+description = "售後 AI 助手 — AfterSale controlled program (被控端)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "AfterSaleAssistant"
+
+[[bin]]
+name = "AfterSaleAssistant"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dependencies]
+aftersale-core = { path = "../core" }
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "fs"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
+sha2 = "0.10"
+base64 = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+log = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects",
+  "Win32_System_Performance",
+  "Win32_System_Registry",
+  "Win32_System_Services",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Networking_WinSock",
+] }
+windows = { version = "0.61", features = ["Win32_Graphics_Dxgi", "Win32_Foundation"] }
+
+[features]
+default = ["custom-protocol"]
+# Serve the bundled UI from the binary (what `tauri build` enables); without it Tauri would use devUrl.
+custom-protocol = ["tauri/custom-protocol"]

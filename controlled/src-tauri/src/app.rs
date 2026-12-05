@@ -1,0 +1,305 @@
+//! Shared program state and the session lifecycle.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aftersale_core::manifest::{Arch, Manifest};
+use aftersale_core::rdconfig::ServerSettings;
+use aftersale_core::util;
+use serde::Serialize;
+
+use crate::agent::Agent;
+use crate::components::Components;
+use crate::paths::Paths;
+use crate::restore::RestoreStatus;
+use crate::rustdesk::RdCmd;
+use crate::store::{now_ms, Store, BUILTIN_ID};
+use crate::sysinfo::SystemSnapshot;
+
+pub const HEARTBEAT_MS: u64 = 5_000;
+pub const SESSION_TIMEOUT_MS: u64 = 20_000;
+pub const BUILTIN_SERVER_NAME: &str = "內建售後伺服器";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdPhase {
+    Starting,
+    Ready,
+    Offline,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct RdStatus {
+    pub phase: RdPhase,
+    pub id: Option<String>,
+    pub message: Option<String>,
+    /// A RustDesk connection window (`--cm`) exists = somebody is connected.
+    pub connections: bool,
+    /// Password RustDesk was last started with.
+    pub applied_password: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub token: String,
+    pub staff_name: String,
+    pub controller_version: String,
+    pub since_ms: i64,
+    pub last_seen: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    /// `POST /session/close`
+    Staff,
+    /// Customer pressed 斷開 → also rotate the password and restart RustDesk.
+    Customer,
+    /// No authenticated call for 20 s.
+    Timeout,
+    /// Program exit.
+    Exit,
+}
+
+pub struct App {
+    pub paths: Paths,
+    pub manifest: Manifest,
+    pub arch: Arch,
+    pub admin: bool,
+    pub machine_name: String,
+    pub user_name: String,
+    pub rt: tokio::runtime::Handle,
+    pub store: Mutex<Store>,
+    pub rd: Mutex<RdStatus>,
+    pub rd_tx: Mutex<Option<Sender<RdCmd>>>,
+    pub session: Mutex<Option<Session>>,
+    pub agent: Agent,
+    pub components: Components,
+    pub restore: Mutex<RestoreStatus>,
+    pub sys: Arc<Mutex<Option<SystemSnapshot>>>,
+    pub http_error: Mutex<Option<String>>,
+    notice: Mutex<Option<(String, Instant)>>,
+    /// HTTP client for downloads (system proxy honoured).
+    pub http: reqwest::Client,
+    /// HTTP client for 127.0.0.1 (never proxied).
+    pub local_http: reqwest::Client,
+    pub exiting: AtomicBool,
+    closing: tokio::sync::Mutex<()>,
+}
+
+impl App {
+    pub fn new(paths: Paths, admin: bool, rt: tokio::runtime::Handle) -> App {
+        let manifest = Manifest::builtin();
+        let store = Store::load(paths.state_file.clone());
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .user_agent(concat!("AfterSaleAssistant/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("http client");
+        let local_http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("local http client");
+        let restore = if admin {
+            RestoreStatus::pending()
+        } else {
+            RestoreStatus::skipped("沒有管理員權限，無法建立還原點")
+        };
+        App {
+            manifest,
+            arch: Arch::current(),
+            admin,
+            machine_name: std::env::var("COMPUTERNAME").unwrap_or_default(),
+            user_name: std::env::var("USERNAME").unwrap_or_default(),
+            rt,
+            store: Mutex::new(store),
+            rd: Mutex::new(RdStatus { phase: RdPhase::Starting, id: None, message: None, connections: false, applied_password: None }),
+            rd_tx: Mutex::new(None),
+            session: Mutex::new(None),
+            agent: Agent::new(),
+            components: Components::new(),
+            restore: Mutex::new(restore),
+            sys: Arc::new(Mutex::new(None)),
+            http_error: Mutex::new(None),
+            notice: Mutex::new(None),
+            http,
+            local_http,
+            exiting: AtomicBool::new(false),
+            closing: tokio::sync::Mutex::new(()),
+            paths,
+        }
+    }
+
+    pub fn rd_send(&self, cmd: RdCmd) {
+        if let Some(tx) = self.rd_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    pub fn set_notice(&self, msg: &str) {
+        *self.notice.lock().unwrap() = Some((msg.to_string(), Instant::now()));
+    }
+
+    fn current_notice(&self) -> Option<String> {
+        let g = self.notice.lock().unwrap();
+        g.as_ref().filter(|(_, t)| t.elapsed() < Duration::from_secs(15)).map(|(m, _)| m.clone())
+    }
+
+    /// Server the customer selected (built-in unless they chose their own).
+    pub fn server_settings(&self) -> ServerSettings {
+        let st = self.store.lock().unwrap();
+        if st.data.active != BUILTIN_ID {
+            if let Some(s) = st.data.servers.iter().find(|s| s.id == st.data.active) {
+                return ServerSettings { host: s.host.trim().to_string(), relay: None, key: s.key.trim().to_string() };
+            }
+        }
+        let b = &self.manifest.rustdesk_server;
+        ServerSettings { host: b.host.clone(), relay: Some(b.relay.clone()), key: b.key.clone() }
+    }
+
+    pub fn session_active(&self) -> bool {
+        self.session.lock().unwrap().is_some()
+    }
+
+    /// Validates a bearer token; refreshes the heartbeat on success.
+    pub fn authorize(&self, token: Option<&str>) -> bool {
+        let Some(token) = token else { return false };
+        let mut g = self.session.lock().unwrap();
+        match g.as_mut() {
+            Some(s) if util::ct_eq(&s.token, token) && s.last_seen.elapsed() < Duration::from_millis(SESSION_TIMEOUT_MS) => {
+                s.last_seen = Instant::now();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Generates a new password and restarts RustDesk with it (drops every RustDesk connection).
+    pub fn rotate_password(&self) {
+        self.store.lock().unwrap().new_password();
+        log::info!("password rotated");
+        self.rd_send(RdCmd::Restart);
+    }
+
+    /// Ends the session: stop the agent, forget the model API config, back to idle.
+    pub async fn close_session(self: &Arc<Self>, reason: CloseReason) {
+        let had = self.session.lock().unwrap().take();
+        if let Some(s) = &had {
+            log::info!("closing session of {:?} ({:?})", s.staff_name, reason);
+        }
+        // Forget the model API key first; a new session may store its own while we are stopping.
+        self.agent.clear_config();
+        let _guard = self.closing.lock().await;
+        self.agent.stop(self).await;
+        if reason == CloseReason::Customer {
+            self.rotate_password();
+        }
+    }
+
+    /// Called every second.
+    pub fn tick(self: &Arc<Self>) {
+        let timed_out = {
+            let g = self.session.lock().unwrap();
+            matches!(g.as_ref(), Some(s) if s.last_seen.elapsed() >= Duration::from_millis(SESSION_TIMEOUT_MS))
+        };
+        if timed_out {
+            log::warn!("session heartbeat timeout");
+            let app = self.clone();
+            self.rt.spawn(async move { app.close_session(CloseReason::Timeout).await });
+        }
+        // 24 h password rotation, never while someone is connected.
+        let due = self.store.lock().unwrap().password_due();
+        if due && !self.session_active() {
+            let (phase, conns) = {
+                let r = self.rd.lock().unwrap();
+                (r.phase, r.connections)
+            };
+            if !conns && phase != RdPhase::Starting {
+                self.rotate_password();
+            }
+        }
+    }
+
+    pub fn ui_state(&self) -> UiState {
+        let rd = self.rd.lock().unwrap().clone();
+        let (password, expires_at, servers, active) = {
+            let st = self.store.lock().unwrap();
+            (st.data.password.clone(), st.data.expires_at, st.data.servers.clone(), st.data.active.clone())
+        };
+        let session = self.session.lock().unwrap().clone();
+        let agent = self.agent.status();
+        let b = &self.manifest.rustdesk_server;
+        let mut list = vec![UiServer {
+            id: BUILTIN_ID.into(),
+            name: BUILTIN_SERVER_NAME.into(),
+            host: b.host.clone(),
+            key: b.key.clone(),
+            builtin: true,
+        }];
+        list.extend(servers.into_iter().map(|s| UiServer { id: s.id, name: s.name, host: s.host, key: s.key, builtin: false }));
+        let active_name = list.iter().find(|s| s.id == active).map(|s| s.name.clone()).unwrap_or_default();
+        let agent_line = if session.is_some() { crate::agent::ui_line(&agent) } else { None };
+        UiState {
+            version: env!("CARGO_PKG_VERSION"),
+            phase: match rd.phase {
+                RdPhase::Starting => "starting",
+                RdPhase::Ready => "ready",
+                RdPhase::Offline => "offline",
+                RdPhase::Error => "error",
+            },
+            message: rd.message,
+            id: rd.id.clone(),
+            id_display: rd.id.as_deref().map(util::format_id),
+            password_display: util::format_password(&password),
+            password,
+            expires_at,
+            rotate_pending: now_ms() >= expires_at,
+            session_active: session.is_some(),
+            staff_name: session.as_ref().map(|s| s.staff_name.clone()),
+            since_ms: session.as_ref().map(|s| s.since_ms),
+            agent_line,
+            servers: list,
+            active,
+            active_name,
+            admin: self.admin,
+            http_error: self.http_error.lock().unwrap().clone(),
+            notice: self.current_notice(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiServer {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub key: String,
+    pub builtin: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiState {
+    pub version: &'static str,
+    pub phase: &'static str,
+    pub message: Option<String>,
+    pub id: Option<String>,
+    pub id_display: Option<String>,
+    pub password: String,
+    pub password_display: String,
+    pub expires_at: i64,
+    pub rotate_pending: bool,
+    pub session_active: bool,
+    pub staff_name: Option<String>,
+    pub since_ms: Option<i64>,
+    pub agent_line: Option<String>,
+    pub servers: Vec<UiServer>,
+    pub active: String,
+    pub active_name: String,
+    pub admin: bool,
+    pub http_error: Option<String>,
+    pub notice: Option<String>,
+}

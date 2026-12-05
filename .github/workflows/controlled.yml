@@ -1,0 +1,134 @@
+name: controlled
+
+# Builds the controlled program (被控端, Tauri) for Windows x64 and ARM64.
+# Push a tag controlled-v<version> to publish both exes as a GitHub Release.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['controlled-v*']
+    paths:
+      - 'controlled/**'
+      - 'components/**'
+      - 'scripts/fetch-rustdesk.ps1'
+      - '.github/workflows/controlled.yml'
+  pull_request:
+    paths:
+      - 'controlled/**'
+      - 'components/**'
+      - 'scripts/fetch-rustdesk.ps1'
+      - '.github/workflows/controlled.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: controlled-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  test-core:
+    name: unit tests (core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: controlled -> target
+          key: core
+      - name: cargo test -p aftersale-core
+        working-directory: controlled
+        run: cargo test -p aftersale-core
+
+  build:
+    name: build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-2025, target: x86_64-pc-windows-msvc, rustup: x86_64-pc-windows-msvc }
+          - { arch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc, rustup: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            $init = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/${{ matrix.rustup }}/rustup-init.exe" -OutFile $init
+            & $init -y --profile minimal --default-toolchain stable
+            if ($LASTEXITCODE) { throw 'rustup-init failed' }
+            Join-Path $env:USERPROFILE '.cargo\bin' | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          } else {
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          }
+      - name: Toolchain info
+        shell: pwsh
+        run: |
+          rustup target add ${{ matrix.target }}
+          rustc -Vv
+          cargo -V
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: controlled -> target
+          key: ${{ matrix.arch }}
+      - name: Fetch RustDesk ${{ matrix.arch }} (pinned SHA256)
+        shell: pwsh
+        run: ./scripts/fetch-rustdesk.ps1 -Arch ${{ matrix.arch }}
+      - name: Unit tests
+        working-directory: controlled
+        run: cargo test -p aftersale-core --target ${{ matrix.target }}
+      - name: Build
+        working-directory: controlled
+        run: cargo build --release -p aftersale-controlled --target ${{ matrix.target }}
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $exe = "controlled/target/${{ matrix.target }}/release/AfterSaleAssistant.exe"
+          Copy-Item $exe dist/AfterSaleAssistant.exe
+          $sha = (Get-FileHash dist/AfterSaleAssistant.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Encoding Ascii dist/AfterSaleAssistant.exe.sha256 "$sha  AfterSaleAssistant.exe"
+          Get-Item dist/AfterSaleAssistant.exe | Format-List Name, Length
+          Write-Host "SHA256 $sha"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AfterSaleAssistant-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+      - name: Upload Cargo.lock
+        if: matrix.arch == 'x64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: controlled-Cargo.lock
+          path: controlled/Cargo.lock
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/controlled-v')
+    needs: [test-core, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: AfterSaleAssistant-*
+          path: artifacts
+      - name: Rename per arch
+        run: |
+          mkdir -p dist
+          for arch in x64 arm64; do
+            cp "artifacts/AfterSaleAssistant-$arch/AfterSaleAssistant.exe" "dist/AfterSaleAssistant-$arch.exe"
+            (cd dist && sha256sum "AfterSaleAssistant-$arch.exe" > "AfterSaleAssistant-$arch.exe.sha256")
+          done
+          ls -la dist
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          body: |
+            售後 AI 助手（被控端）— portable exe for Windows x64 / ARM64. Download, double-click, read the ID and 8-digit password to the support staff.
+            Embeds the official, unmodified RustDesk 1.5.3 portable client (AGPL-3.0, source: https://github.com/rustdesk/rustdesk/tree/1.5.3).
