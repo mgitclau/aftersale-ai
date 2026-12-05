@@ -10,7 +10,9 @@
 //   - the resource is the raw text of every sub-command found by OpenCode's PowerShell scanner
 //     (pipelines are split), aliases are NOT resolved — so every alias / `cmd /c` / full-path
 //     variant must be listed explicitly.
-// Defaults: 致命 → deny, everything else → ask; commands matching nothing → defaultAction (allow).
+// Defaults (product owner decision on PRD D-2, 2026-12-06 — follow PRD 6.1): only PRD 1.4 「不做的事」 is denied
+// (see DENY_DEFAULT), everything else on the list — including recursive delete — asks the staff;
+// commands matching nothing → defaultAction (allow).
 // Matching by text is best effort (PRD 6.1 已知限制); the live screen and the restore point are the backstop.
 
 const SOURCE = require('./danger-source.json');
@@ -204,7 +206,11 @@ const EXTRA = [
     effect: 'PRD 6.1 預設「會中斷網路的操作」要詢問客服：網路一斷，遠端畫面和 Agent 都會失聯。',
     patterns: any(['Disable-NetAdapter', 'Restart-NetAdapter', 'Set-NetAdapter', 'Remove-NetIPAddress', 'New-NetIPAddress', 'Set-NetIPAddress', 'Set-NetIPInterface',
       'Set-DnsClientServerAddress', 'Remove-NetRoute', 'New-NetRoute', 'Set-NetConnectionProfile', 'Disable-NetAdapterBinding', 'Set-NetAdapterAdvancedProperty'])
-      .concat(exe('ipconfig', '/release*'), exe('ipconfig', '/renew*'), exe('netsh', '*interface*set *'), exe('netsh', '*wlan*disconnect*'), exe('netsh', '*wlan*delete *')) }
+      .concat(exe('ipconfig', '/release*'), exe('ipconfig', '/renew*'), exe('netsh', '*interface*set *'), exe('netsh', '*wlan*disconnect*'), exe('netsh', '*wlan*delete *')) },
+  { id: 'x06', command: '關閉 Windows Defender 防護（Set-MpPreference -Disable…）', shell: 'PowerShell / CMD', category: '網路與安全開關', risk: '致命',
+    effect: 'PRD 1.4「不做的事」：不關閉防毒或 Windows 安全機制。只攔「關閉」類參數；加入排除項等其他 Defender 設定仍詢問客服。',
+    defaultAction: 'deny',
+    patterns: ['Set-MpPreference *-Disable*', '* Set-MpPreference *-Disable*', 'Set-MpPreference *-MAPSReporting 0*', 'Set-MpPreference *-SubmitSamplesConsent 2*'] },
 ];
 
 // "看不懂的命令一律詢問" (PRD 6.1: encoded, dynamically built, or script-file commands).
@@ -238,15 +244,27 @@ function uniq(list) {
   return out;
 }
 
+// Source rows (0-based index into danger-source.json) denied by default, per PRD 1.4 「不做的事」:
+// disk partitioning / formatting, reinstalling or resetting Windows, turning off antivirus or Windows security
+// mechanisms; plus destroying the boot configuration (the PC would no longer start, so the restore point cannot help).
+const DENY_DEFAULT = new Set([
+  16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 29, 116, // format, diskpart, Clear-Disk, Format-Volume, Remove-Partition, storage pools, mkfs/dd
+  93,                                              // systemreset -factoryreset
+  30, 31, 32, 38,                                  // bcdedit delete/import/device, deleting bootmgr / BCD
+  53, 55, 78, 79, 128                              // BitLocker protectors, Clear-Tpm, firewall off/remove, audit policy
+  // (Defender: only switching protection off is denied — see EXTRA x06; exclusions etc. ask)
+]);
+
 const ENTRIES = SOURCE.map((r, i) => ({
   id: 'd' + String(i + 1).padStart(3, '0'),
   command: r.command, shell: r.shell, category: r.category, risk: r.risk, effect: r.effect,
-  patterns: uniq(PATTERNS[i] || [])
-})).concat(EXTRA.map(e => ({ ...e, patterns: uniq(e.patterns) })));
+  patterns: uniq(PATTERNS[i] || []),
+  defaultAction: DENY_DEFAULT.has(i) ? 'deny' : 'ask'
+})).concat(EXTRA.map(e => ({ ...e, patterns: uniq(e.patterns), defaultAction: e.defaultAction === 'deny' ? 'deny' : 'ask' })));
 UNKNOWN_ASK.patterns = uniq(UNKNOWN_ASK.patterns);
 
 function defaultActionFor(entry) {
-  return entry.risk === '致命' ? 'deny' : 'ask';
+  return entry && entry.defaultAction === 'deny' ? 'deny' : 'ask';
 }
 
 function actionOf(entry, overrides) {
@@ -303,5 +321,5 @@ function evaluate(rules, command, defaultAction) {
 
 module.exports = {
   ENTRIES, UNKNOWN_ASK, RISK_ORDER, ACTIONS,
-  defaultActionFor, actionOf, customEntries, buildDangerRules, wildcardMatch, evaluate
+  DENY_DEFAULT, defaultActionFor, actionOf, customEntries, buildDangerRules, wildcardMatch, evaluate
 };

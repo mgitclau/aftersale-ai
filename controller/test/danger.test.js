@@ -19,8 +19,12 @@ test('every demo row is converted and keeps its human description', () => {
   assert.strictEqual(ids.size, d.ENTRIES.length);
 });
 
-test('defaults: 致命 → deny, others → ask', () => {
-  for (const e of d.ENTRIES) assert.strictEqual(d.defaultActionFor(e), e.risk === '致命' ? 'deny' : 'ask');
+test('defaults follow PRD 6.1: only PRD 1.4 「不做的事」 is denied, everything else asks', () => {
+  const source = require('../src/shared/danger-source.json');
+  d.ENTRIES.forEach((e, i) => {
+    const want = i < source.length ? (d.DENY_DEFAULT.has(i) ? 'deny' : 'ask') : (e.id === 'x06' ? 'deny' : 'ask');
+    assert.strictEqual(d.defaultActionFor(e), want, e.command);
+  });
 });
 
 test('wildcard semantics follow OpenCode (case-insensitive, \\ → /, trailing " *")', () => {
@@ -32,15 +36,22 @@ test('wildcard semantics follow OpenCode (case-insensitive, \\ → /, trailing "
   assert.ok(!d.wildcardMatch('rm *', 'rmdir x'));
 });
 
-test('fatal commands and their aliases / cmd /c / full-path forms are denied', () => {
+test('PRD 1.4 「不做的事」 and their aliases / cmd /c / full-path forms are denied', () => {
+  for (const c of [
+    'format C: /q', 'cmd /c format D: /q /x', 'C:\\Windows\\System32\\format.com D:', 'diskpart', 'diskpart /s C:\\s.txt',
+    'Clear-Disk -Number 1 -RemoveData', 'Format-Volume -DriveLetter D -Force', 'Remove-Partition -DriveLetter D',
+    'bcdedit /delete {current} /f', 'systemreset -factoryreset', 'Clear-Tpm',
+    'Set-MpPreference -DisableRealtimeMonitoring $true', 'netsh advfirewall set allprofiles state off'
+  ]) assert.strictEqual(act(c), 'deny', c);
+});
+
+test('recursive delete and other destructive commands ask the staff (PRD 6.1, D-2)', () => {
   for (const c of [
     'cmd /c rmdir /s /q C:\\x', 'cmd.exe /c rd /s /q C:\\x', 'C:\\Windows\\System32\\cmd.exe /c del /f /s /q C:\\x\\*',
     'Remove-Item C:\\x -Recurse -Force', 'rm -r foo', 'ri -Recurse x', 'del x -Recurse', 'Remove-Item -Recurse -Force C:\\Users\\*',
-    'format C: /q', 'cmd /c format D: /q /x', 'C:\\Windows\\System32\\format.com D:', 'diskpart', 'diskpart /s C:\\s.txt',
-    'Clear-Disk -Number 1 -RemoveData', 'Format-Volume -DriveLetter D -Force', 'bcdedit /delete {current} /f',
-    'reg delete HKLM\\SYSTEM /f', 'reg delete "HKLM\\SOFTWARE" /f', 'robocopy C:\\a D:\\b /MIR', 'bash -c "rm -rf /"',
-    'wsl --unregister Ubuntu', 'docker system prune -a --volumes -f', 'systemreset -factoryreset', 'Clear-Tpm', 'subst X: C:\\data'
-  ]) assert.strictEqual(act(c), 'deny', c);
+    'Remove-Item $env:TEMP\\* -Recurse -Force', 'reg delete HKLM\\SYSTEM /f', 'robocopy C:\\a D:\\b /MIR', 'bash -c "rm -rf /"',
+    'wsl --unregister Ubuntu', 'docker system prune -a --volumes -f', 'subst X: C:\\data', 'Set-ExecutionPolicy Bypass -Scope Process'
+  ]) assert.strictEqual(act(c), 'ask', c);
 });
 
 test('PRD 6.1 ask categories are asked', () => {

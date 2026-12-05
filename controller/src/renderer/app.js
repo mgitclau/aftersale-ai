@@ -707,7 +707,7 @@ function riskEntries() {
 function riskOf(e) {
   if (e.custom) return e.action;
   const o = S.settings.danger.overrides[e.id];
-  return o || (e.risk === '致命' ? 'deny' : 'ask');
+  return o || (e.defaultAction === 'deny' ? 'deny' : 'ask');
 }
 function paintRisk() {
   const host = el('riskTable'); if (!host) return;
@@ -718,14 +718,14 @@ function paintRisk() {
   const lab = { deny: '直接拒絕', ask: '詢問客服', allow: '放行' };
   host.innerHTML = `<table><thead><tr><th>命令</th><th>環境</th><th>類別</th><th>處理方式</th></tr></thead><tbody>${shown.map(r => { const a = riskOf(r); const open = S.riskOpen.has(r.id); return `<tr><td><code class="mono" style="font-size:12px;color:#dfe8f3">${esc(r.command)}</code>${r.effect ? `<small title="${esc(r.effect)}">${esc(r.effect)}</small>` : ''}<span class="pat"><button class="linkbtn" data-act="riskPat" data-arg="${esc(r.id)}">${open ? '收起' : '比對規則'} ${r.patterns.length} 條</button>${open ? '<br>' + r.patterns.map(p => `<code>${esc(p)}</code>`).join('') : ''}</span></td><td class="hint" style="white-space:nowrap">${esc(r.shell)}</td><td style="white-space:nowrap">${esc(r.category)}</td><td style="white-space:nowrap"><select class="${a}" data-change="setRisk" data-arg="${esc(r.id)}">${Object.keys(lab).map(k => `<option value="${k}" ${a === k ? 'selected' : ''}>${lab[k]}</option>`).join('')}</select>${r.custom ? ` <button class="btn small ghost" title="刪除" data-act="delCustom" data-arg="${esc(r.id)}">×</button>` : ''}</td></tr>`; }).join('')}</tbody></table>${list.length > shown.length ? `<div style="padding:10px;text-align:center"><button class="btn small" data-act="riskAll">顯示全部 ${list.length} 條</button></div>` : ''}`;
   const acts = all.map(riskOf);
-  el('riskSum').innerHTML = `<span class="pill" style="color:#ffb0b7;border-color:#7a3a44">直接拒絕 ${acts.filter(a => a === 'deny').length}</span><span class="pill wait">詢問客服 ${acts.filter(a => a === 'ask').length}</span><span class="pill ok">放行 ${acts.filter(a => a === 'allow').length}</span><span class="hint" style="align-self:center">共 ${all.length} 條 · 預設：「致命」直接拒絕，其餘詢問。按命令文字比對（含別名、cmd /c 等寫法），攔不住所有寫法。</span>`;
+  el('riskSum').innerHTML = `<span class="pill" style="color:#ffb0b7;border-color:#7a3a44">直接拒絕 ${acts.filter(a => a === 'deny').length}</span><span class="pill wait">詢問客服 ${acts.filter(a => a === 'ask').length}</span><span class="pill ok">放行 ${acts.filter(a => a === 'allow').length}</span><span class="hint" style="align-self:center">共 ${all.length} 條 · 預設：PRD「不做的事」（格式化與分割磁碟、重設系統、破壞開機設定、關閉防毒與安全機制）直接拒絕，其餘詢問客服。按命令文字比對（含別名、cmd /c 等寫法），攔不住所有寫法。</span>`;
 }
 document.addEventListener('change', e => {
   const t = e.target.closest('[data-change="setRisk"]'); if (!t) return;
   const id = t.dataset.arg, v = t.value;
   const d = S.settings.danger;
   if (id.startsWith('c')) saveDanger({ custom: d.custom.map(c => c.id === id ? { ...c, action: v } : c) });
-  else { const o = { ...d.overrides }; const e2 = S.danger.entries.find(x => x.id === id); if (e2 && v === (e2.risk === '致命' ? 'deny' : 'ask')) delete o[id]; else o[id] = v; saveDanger({ overrides: o }); }
+  else { const o = { ...d.overrides }; const e2 = S.danger.entries.find(x => x.id === id); if (e2 && v === (e2.defaultAction === 'deny' ? 'deny' : 'ask')) delete o[id]; else o[id] = v; saveDanger({ overrides: o }); }
 });
 ACT.setRisk = () => {};
 ACT.addCustom = () => {
