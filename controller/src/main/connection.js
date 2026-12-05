@@ -9,6 +9,10 @@ const rdConfig = require('./rustdesk/config');
 const { apiError } = require('./errors');
 
 const STEPS = ['建立 Agent 通道（RustDesk 隧道）', '開始遠端協助', '開啟遠端畫面', '送出模型 API 與設定'];
+const PORT_BASE = 47400;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let partitionSeq = 0;
+
 class Connection extends EventEmitter {
   // ctx: { app, store, rustdesk (RustDeskManager|null), direct (dev: port number|null), win (BrowserWindow),
   //        log(fn), agentConfig() → AgentConfig|null, serverConfig() → {host,relay,key}, usedPorts() → number[],

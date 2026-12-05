@@ -23,8 +23,5 @@ function apiError(r, what) {
   return j.message && base ? `${msg}（${j.message}）` : msg;
 }
 
-const PORT_BASE = 47400;
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-let partitionSeq = 0;
 
 module.exports = { apiError, AGENT_STATE_TXT };
