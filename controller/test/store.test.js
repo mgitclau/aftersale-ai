@@ -9,7 +9,7 @@ const { DEFAULT_TEMPLATES } = require('../src/shared/templates');
 const { computeOps, startOfWeek } = require('../src/shared/ops');
 
 // Fake safeStorage: reversible but not plain text.
-const crypto = { available: () => true, encrypt: s => Buffer.from(s.split('').reverse().join(''), 'utf8'), decrypt: b => b.toString('utf8').split('').reverse().join('') };
+const crypto = { available: async () => true, encrypt: async s => Buffer.from(s.split('').reverse().join(''), 'utf8'), decrypt: async b => ({ result: b.toString('utf8').split('').reverse().join(''), shouldReEncrypt: false }) };
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'as-store-'));
 
 test('defaults on first start', () => {
@@ -22,16 +22,18 @@ test('defaults on first start', () => {
   assert.strictEqual(s.modelConfigured(), false);
 });
 
-test('API key is stored encrypted and never in publicSettings', () => {
+test('API key is stored encrypted and never in publicSettings', async () => {
   const dir = tmp();
   const s = new Store(dir, crypto);
+  await s.init();
   s.settings.model.baseUrl = 'https://api.example.com/v1';
   s.settings.model.model = 'm1';
-  s.setApiKey('sk-secret-123456');
+  await s.setApiKey('sk-secret-123456');
   s.saveSettings();
   const raw = fs.readFileSync(path.join(dir, 'settings.json'), 'utf8');
   assert.ok(!raw.includes('sk-secret-123456'));
   const s2 = new Store(dir, crypto);
+  await s2.init();
   assert.strictEqual(s2.getApiKey(), 'sk-secret-123456');
   assert.ok(s2.modelConfigured());
   const pub = s2.publicSettings();

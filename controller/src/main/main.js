@@ -323,7 +323,7 @@ function registerIpc() {
     s.model = String(m.model || '').trim();
     s.vision = !!m.vision;
     let enc = { encrypted: true };
-    if (typeof m.apiKey === 'string') enc = store.setApiKey(m.apiKey.trim());
+    if (typeof m.apiKey === 'string') enc = await store.setApiKey(m.apiKey.trim());
     store.saveSettings();
     let pushed = 0;
     if (store.modelConfigured()) {
@@ -454,13 +454,14 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     manifest = loadManifest();
     store = new Store(app.getPath('userData'), {
-      available: () => safeStorage.isEncryptionAvailable(),
-      encrypt: s => safeStorage.encryptString(s),
-      decrypt: b => safeStorage.decryptString(b)
+      available: () => safeStorage.isAsyncEncryptionAvailable(),
+      encrypt: s => safeStorage.encryptStringAsync(s),
+      decrypt: b => safeStorage.decryptStringAsync(b)
     });
+    await store.init();
     const exe = findExe(process.resourcesPath, path.join(ROOT, 'vendor', 'rustdesk', process.arch));
     rustdesk = new RustDeskManager({ exePath: exe, log });
     if (process.env.AS_DEV_DIRECT || !rustdesk.available()) {

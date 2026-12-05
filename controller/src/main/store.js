@@ -79,22 +79,29 @@ class Store {
   saveSettings() { this._save('settings.json', this.settings); }
 
   // ---------- model API ----------
-  getApiKey() {
+  // The key is decrypted once at start-up (async safeStorage) and kept in memory; only the encrypted form is on disk.
+  async init() {
+    this._key = '';
     const enc = this.settings.model.apiKeyEnc;
-    if (!enc) return '';
+    if (!enc) return;
     try {
-      if (enc.startsWith('plain:')) return Buffer.from(enc.slice(6), 'base64').toString('utf8');
-      if (!this.crypto || !this.crypto.available()) return '';
-      return this.crypto.decrypt(Buffer.from(enc, 'base64'));
+      if (enc.startsWith('plain:')) { this._key = Buffer.from(enc.slice(6), 'base64').toString('utf8'); return; }
+      if (!this.crypto || !(await this.crypto.available())) return;
+      const r = await this.crypto.decrypt(Buffer.from(enc, 'base64'));
+      this._key = typeof r === 'string' ? r : (r && r.result) || '';
+      if (r && r.shouldReEncrypt && this._key) { await this.setApiKey(this._key); this.saveSettings(); }
     } catch (_) {
-      return '';
+      this._key = '';
     }
   }
 
-  setApiKey(key) {
+  getApiKey() { return this._key || ''; }
+
+  async setApiKey(key) {
+    this._key = key || '';
     if (!key) { this.settings.model.apiKeyEnc = null; return { encrypted: true }; }
-    if (this.crypto && this.crypto.available()) {
-      this.settings.model.apiKeyEnc = this.crypto.encrypt(key).toString('base64');
+    if (this.crypto && (await this.crypto.available())) {
+      this.settings.model.apiKeyEnc = Buffer.from(await this.crypto.encrypt(key)).toString('base64');
       return { encrypted: true };
     }
     // Only reachable on development machines without an OS keychain.
