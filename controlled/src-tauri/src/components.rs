@@ -56,10 +56,6 @@ pub fn installed_opencode(app: &App) -> Option<String> {
     }
 }
 
-pub fn opencode_exe(app: &App, version: &str) -> PathBuf {
-    opencode_dir(app, version).join("opencode.exe")
-}
-
 /// Windows-MCP bundle dir (`…\windows-mcp`, containing `python\pythonw.exe`) if installed.
 pub fn installed_wmcp(app: &App) -> Option<(String, PathBuf)> {
     let asset = app.manifest.windows_mcp.get(app.arch);

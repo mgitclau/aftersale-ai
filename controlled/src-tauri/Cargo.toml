@@ -4,6 +4,7 @@ description = "售後 AI 助手 — AfterSale controlled program (被控端)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 default-run = "AfterSaleAssistant"
 
 [[bin]]

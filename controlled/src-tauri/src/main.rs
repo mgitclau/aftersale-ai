@@ -146,8 +146,8 @@ fn run(paths: Paths, admin: bool) {
         .setup(move |tapp| {
             tauri::WebviewWindowBuilder::new(tapp, "main", tauri::WebviewUrl::App("index.html".into()))
                 .title(WINDOW_TITLE)
-                .inner_size(560.0, 660.0)
-                .min_inner_size(400.0, 560.0)
+                .inner_size(560.0, 600.0)
+                .min_inner_size(400.0, 480.0)
                 .resizable(true)
                 .maximizable(false)
                 .center()

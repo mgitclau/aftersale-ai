@@ -57,6 +57,17 @@ Session timeout: if no authenticated call for `timeoutMs` (20 s) → same as `/s
 
 Customer presses 斷開 in the controlled UI → same as `/session/close`, then **rotate password and restart RustDesk** (drops every RustDesk connection so the staff cannot silently reconnect).
 
+### Implementation notes (controlled 3.2.1 — verified in the VM unless marked)
+- Error bodies are `{"error":"<code>","message":"…"?}`. Codes: `400 invalid_json | invalid_config | unknown_version`, `401 unauthorized`, `404 not_found`, `405 method_not_allowed`, `409 busy | agent_not_running (+ "state") | no_config`, `413 body_too_large` (> 8 MB), `502 pair_failed | agent_unreachable`, proxy `503 agent_not_running (+ "state")`.
+- `POST /agent/start` without a stored config → `409 no_config`. `POST /agent/update` without a stored config only downloads (no start).
+- Right after `session/open` the controlled side prefetches missing components, so `agent.state` can be `downloading`/`installing` (with `detail`/`progress`) **before** `PUT /agent/config`; it returns to `waiting_config`.
+- If Windows-MCP cannot be installed the agent still runs (shell only) and `agent.detail` says `畫面操作組件不可用：…`. Windows-MCP tools appear in OpenCode as `windows-mcp_<Tool>` (server key `windows-mcp`).
+- OpenCode exiting unexpectedly while `running` → automatic restart (≤ 3× per config), then `state = "error"`.
+- `restorePoint`: non-admin → `skipped` + `沒有管理員權限，無法建立還原點`; Windows 24 h throttle → `skipped` + explanation; disabled System Restore → `failed` + `系統還原未啟用：…`.
+- `system.os.version` = Windows display version (e.g. `26H2`), `system.os.build` = `26300.9974`; `gpus[].loadPct` from the `GPU Engine` counter (busiest engine type), `tempC` null; `cpu.tempC` from ACPI thermal zone when available, else null.
+- After customer 斷開 the RustDesk process is restarted with a new password: every RustDesk window of the controller for that ID loses its connection.
+- Command-line flag for tests: `AfterSaleAssistant.exe --no-elevate` skips the UAC attempt.
+
 ### Types
 ```ts
 type Info = {
@@ -119,7 +130,7 @@ Password handling in the controller: keep it in memory for the tab; "記住這�
 - Configure RustDesk (portable): server `129.225.174.172`, relay `129.225.174.172`, key `jB+0HRv2NXRRANpuc9Pg9LEfAKSgsoxqlirUiuIknwU=`, `approve-mode='password'`, `verification-method='use-permanent-password'`, `enable-clipboard='N'`, `enable-file-transfer='Y'`, `enable-tunnel='Y'`, recording off, terminal/camera/remote-restart off. Write the 8-digit password as RustDesk's permanent password (encrypted config; verify format in RustDesk 1.5.3 source). Hide RustDesk's main window; restart RustDesk if it exits.
 - UI (Demo v3 style, Traditional Chinese): server settings (built-in + add own), ID (3-digit groups) + 8-digit password (hide/copy, `密碼每 24 小時自動更新`), states: 等待連線 / 客服正在遠端協助你 (staff name, elapsed, 斷開).
 - Components: built-in manifest (`components/manifest.json`, compiled in). OpenCode from official GitHub release URL, Windows-MCP bundle from our repo's GitHub Release; verify SHA256 before use; extract as the current user into `%LOCALAPPDATA%\AfterSale\components\…`.
-- Agent: generate OpenCode config per research/opencode.md (V2 schema: `providers`, `permissions`, `policies`, `mcp.servers`, `shell` = powershell.exe), pass via `OPENCODE_CONFIG_CONTENT` + isolated `XDG_*`/`TEMP`; rules → `OPENCODE_CONFIG_DIR\AGENTS.md`; prepend system rules (UTF-8 output prefix, admin note, text-only-model note). deny entries go into both `permissions` and `policies`. Text-only model ⇒ `capabilities.input = ["text"]` and no `Screenshot` tool. Launch `opencode serve --stdio --hostname 127.0.0.1 --port A` with CREATE_NO_WINDOW inside a kill-on-close Job object, in the interactive desktop session. Stop: interrupt active sessions → close stdin → wait ≤5 s → close Job. On stop delete the per-connection config dir.
+- Agent: generate OpenCode config per research/opencode.md (V2 schema: `providers`, `permissions`, `policies`, `mcp.servers`, `shell` = powershell.exe), written to `OPENCODE_CONFIG_DIR\opencode.json` in a per-connection dir (the danger list makes it far larger than the 32,767-char limit of one environment variable, so **not** `OPENCODE_CONFIG_CONTENT`; the API key is not in the file — the provider reads env `OC_MODEL_API_KEY`) + isolated `XDG_*`/`TEMP`; rules → `OPENCODE_CONFIG_DIR\AGENTS.md`; prepend system rules (UTF-8 output prefix, admin note, text-only-model note). deny entries go into both `permissions` and `policies`. Text-only model ⇒ `capabilities.input = ["text"]` and no `Screenshot` tool. Launch `opencode serve --stdio --hostname 127.0.0.1 --port A` with CREATE_NO_WINDOW inside a kill-on-close Job object, in the interactive desktop session. Stop: interrupt active sessions → close stdin → wait ≤5 s → close Job. On stop delete the per-connection config dir.
 - Restore point: `Checkpoint-Computer` when admin; report `skipped` with reason otherwise (or when Windows' 24 h throttle applies).
 - Status every call: cheap. Cache expensive values (refresh ≤ every 5 s).
 

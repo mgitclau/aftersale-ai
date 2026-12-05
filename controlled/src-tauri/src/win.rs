@@ -55,10 +55,6 @@ pub fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-pub fn last_error() -> u32 {
-    unsafe { GetLastError() }
-}
-
 /// Owned kernel handle, closed on drop.
 pub struct OwnedHandle(HANDLE);
 unsafe impl Send for OwnedHandle {}
@@ -281,7 +277,6 @@ pub fn hide_window(hwnd: isize) {
 #[derive(Debug, Clone)]
 pub struct ProcInfo {
     pub pid: u32,
-    pub parent: u32,
     pub name: String,
 }
 
@@ -298,7 +293,7 @@ pub fn list_processes() -> Vec<ProcInfo> {
             return out;
         }
         loop {
-            out.push(ProcInfo { pid: e.th32ProcessID, parent: e.th32ParentProcessID, name: from_wide(&e.szExeFile) });
+            out.push(ProcInfo { pid: e.th32ProcessID, name: from_wide(&e.szExeFile) });
             if Process32NextW(snap.raw(), &mut e) == 0 {
                 break;
             }

@@ -7,6 +7,7 @@ version = "3.2.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/mgitclau/aftersale-ai"
+authors = ["AfterSale"]
 
 [profile.release]
 opt-level = "s"

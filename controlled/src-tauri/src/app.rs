@@ -45,6 +45,7 @@ pub struct RdStatus {
 pub struct Session {
     pub token: String,
     pub staff_name: String,
+    #[allow(dead_code)]
     pub controller_version: String,
     pub since_ms: i64,
     pub last_seen: Instant,
