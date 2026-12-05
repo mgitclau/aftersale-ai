@@ -67,6 +67,7 @@ Customer presses 斷開 in the controlled UI → same as `/session/close`, then 
 - `system.os.version` = Windows display version (e.g. `26H2`), `system.os.build` = `26300.9974`; `gpus[].loadPct` from the `GPU Engine` counter (busiest engine type), `tempC` null; `cpu.tempC` from ACPI thermal zone when available, else null.
 - After customer 斷開 the RustDesk process is restarted with a new password: every RustDesk window of the controller for that ID loses its connection.
 - Command-line flag for tests: `AfterSaleAssistant.exe --no-elevate` skips the UAC attempt.
+- B accepts API/proxy requests **only on TCP connections made by the controlled side's own RustDesk process** (i.e. coming through the RustDesk tunnel; checked via the TCP table owner PID). Any other local client gets `403 {"error":"forbidden"}` — except `GET /__as/v1/info`. Reason: when the program runs elevated, OpenCode and its shell are elevated too; without this check any local process could use the agent for privilege escalation.
 
 ### Types
 ```ts

@@ -79,9 +79,16 @@ pub async fn serve(app: Arc<App>) {
         let _ = stream.set_nodelay(true);
         let app = app.clone();
         tokio::spawn(async move {
+            let trusted = match stream.peer_addr() {
+                Ok(peer) => {
+                    let app2 = app.clone();
+                    tokio::task::spawn_blocking(move || from_our_rustdesk(&app2, peer.port())).await.unwrap_or(false)
+                }
+                Err(_) => false,
+            };
             let svc = service_fn(move |req: Request<Incoming>| {
                 let app = app.clone();
-                async move { Ok::<_, Infallible>(handle(app, req).await) }
+                async move { Ok::<_, Infallible>(handle(app, req, trusted).await) }
             });
             let conn = http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -94,7 +101,29 @@ pub async fn serve(app: Arc<App>) {
     }
 }
 
-async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<Body> {
+/// Only connections made by our own RustDesk process (= the RustDesk tunnel from the controller) may use
+/// the API and the agent. Otherwise any local program could drive the agent — which runs elevated
+/// when we are elevated (local privilege escalation).
+fn from_our_rustdesk(app: &App, peer_port: u16) -> bool {
+    let Some(pid) = crate::win::tcp_owner_pid(peer_port, PORT) else {
+        log::warn!("connection from 127.0.0.1:{peer_port}: owner not found");
+        return false;
+    };
+    let path = crate::win::process_path(pid);
+    let ok = path.as_deref().map(|p| crate::paths::same_path(p, &app.paths.rd_inner_exe)).unwrap_or(false);
+    if !ok {
+        log::warn!("rejecting local connection from pid {pid} ({path:?})");
+    }
+    ok
+}
+
+async fn handle(app: Arc<App>, req: Request<Incoming>, trusted: bool) -> Response<Body> {
+    if !trusted && !(*req.method() == hyper::Method::GET && req.uri().path() == "/__as/v1/info") {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "forbidden", "message": "only connections through the RustDesk tunnel are accepted" }),
+        );
+    }
     if req.uri().path().starts_with("/__as/") {
         crate::api::handle(app, req).await
     } else {

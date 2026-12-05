@@ -406,6 +406,44 @@ impl Job {
     }
 }
 
+// ---------------------------------------------------------------- TCP owner
+
+/// PID of the process owning the IPv4 TCP connection whose local port is `local_port` and whose
+/// remote port is `remote_port` (both on loopback for our use).
+pub fn tcp_owner_pid(local_port: u16, remote_port: u16) -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
+    };
+    for _ in 0..4 {
+        let mut size = 0u32;
+        unsafe {
+            GetExtendedTcpTable(null_mut(), &mut size, 0, 2, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+        }
+        let mut buf = vec![0u32; size as usize / 4 + 256];
+        let mut size2 = (buf.len() * 4) as u32;
+        let r = unsafe {
+            GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut size2, 0, 2, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+        };
+        if r == 122 {
+            continue; // ERROR_INSUFFICIENT_BUFFER: the table grew, retry
+        }
+        if r != 0 {
+            return None;
+        }
+        let n = (buf[0] as usize).min((buf.len() - 1) / 6);
+        let rows = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(1) as *const MIB_TCPROW_OWNER_PID, n) };
+        for row in rows {
+            let lp = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+            let rp = u16::from_be((row.dwRemotePort & 0xffff) as u16);
+            if lp == local_port && rp == remote_port {
+                return Some(row.dwOwningPid);
+            }
+        }
+        return None;
+    }
+    None
+}
+
 // ---------------------------------------------------------------- registry / system
 
 fn reg_get(subkey: &str, value: &str, flags: u32, buf: &mut [u8]) -> Option<usize> {

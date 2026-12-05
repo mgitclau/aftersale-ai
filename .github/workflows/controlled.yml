@@ -42,7 +42,7 @@ jobs:
           key: core
       - name: cargo test -p aftersale-core
         working-directory: controlled
-        run: cargo test -p aftersale-core
+        run: cargo test --locked -p aftersale-core
 
   build:
     name: build ${{ matrix.arch }}
@@ -83,10 +83,10 @@ jobs:
         run: ./scripts/fetch-rustdesk.ps1 -Arch ${{ matrix.arch }}
       - name: Unit tests
         working-directory: controlled
-        run: cargo test -p aftersale-core --target ${{ matrix.target }}
+        run: cargo test --locked -p aftersale-core --target ${{ matrix.target }}
       - name: Build
         working-directory: controlled
-        run: cargo build --release -p aftersale-controlled --target ${{ matrix.target }}
+        run: cargo build --locked --release -p aftersale-controlled --target ${{ matrix.target }}
       - name: Package
         shell: pwsh
         run: |
