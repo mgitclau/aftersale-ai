@@ -228,7 +228,9 @@ function frameHTML(rid) {
     return `<div class="frame-msg"><div><b>${esc(nameOf(rid))} 目前未連線</b>Agent 跑在客戶電腦上，連線後才能看到它的介面和對話記錄。<br>最後連線：${esc(when(c.lastSeen))}${k && k.error ? `<br><span class="err">${esc(k.error)}</span>` : ''}<br><button class="btn primary" data-act="reconnect" data-arg="${esc(rid)}">重新連線</button></div></div>`;
   }
   if (k.state === 'connecting') return `<div class="frame-msg"><div><b>正在連線…</b>${esc((k.steps || [])[k.step] || '')}</div></div>`;
-  if (k.noApi) return `<div class="frame-msg"><div><b>請先到「系統設定」填寫模型 API</b>Agent 沒有啟動。儲存模型 API 後會自動送到這台電腦並啟動 Agent；遠端畫面和檔案傳輸照常可用。<br><button class="btn primary" data-act="go" data-arg="settings">前往設定</button></div></div>`;
+  const pre = agentOf(rid);
+  const prefetch = pre && (pre.state === 'downloading' || pre.state === 'installing') ? `<br><span class="hint">客戶電腦正在準備 AI 組件：${esc(pre.detail || AGENT_TXT[pre.state])}</span>${pre.progress != null ? `<div class="bar prog"><i style="width:${Math.round(pre.progress * 100)}%"></i></div>` : ''}` : '';
+  if (k.noApi) return `<div class="frame-msg"><div><b>請先到「系統設定」填寫模型 API</b>Agent 沒有啟動。儲存模型 API 後會自動送到這台電腦並啟動 Agent；遠端畫面和檔案傳輸照常可用。${prefetch}<br><button class="btn primary" data-act="go" data-arg="settings">前往設定</button></div></div>`;
   if (k.configError) return `<div class="frame-msg"><div><b>設定沒有送到客戶電腦</b><span class="err">${esc(k.configError)}</span><br><button class="btn primary" data-act="agentDo" data-arg="${esc(rid)}|config">重試</button></div></div>`;
   const a = agentOf(rid);
   if (!a) return `<div class="frame-msg"><div><b>正在讀取客戶電腦狀態…</b></div></div>`;
@@ -241,7 +243,7 @@ function frameHTML(rid) {
   const prog = a.progress != null ? `<div class="bar prog"><i style="width:${Math.round(a.progress * 100)}%"></i></div>` : '';
   if (a.state === 'error') return `<div class="frame-msg"><div><b>Agent 無法啟動</b><span class="err">${esc(a.error || a.detail || '')}</span><br>遠端畫面和檔案傳輸照常可用。<br><button class="btn primary" data-act="agentDo" data-arg="${esc(rid)}|start">重試</button></div></div>`;
   if (a.state === 'stopped') return `<div class="frame-msg"><div><b>Agent 已停止</b>${esc(a.detail || '')}<br><button class="btn primary" data-act="agentDo" data-arg="${esc(rid)}|start">啟動 Agent</button></div></div>`;
-  if (a.state === 'waiting_config') return `<div class="frame-msg"><div><b>等待設定</b>正在把模型 API 與設定送到客戶電腦…</div></div>`;
+  if (a.state === 'waiting_config') return `<div class="frame-msg"><div><b>等待設定</b>${k.configPushed ? '設定已送出，等待客戶電腦啟動 Agent…' : '正在把模型 API 與設定送到客戶電腦…'}</div></div>`;
   return `<div class="frame-msg"><div><b>${esc(AGENT_TXT[a.state] || '準備中')}…</b>${esc(detail)}${prog}</div></div>`;
 }
 ACT.agentDo = async arg => {

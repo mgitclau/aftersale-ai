@@ -203,7 +203,7 @@ async function api(req, res, p) {
     log('session open by', session.staffName, 'controller', b.controllerVersion);
     return sendJson(res, 200, { token: session.token, heartbeatMs: 5000, timeoutMs: 20000 });
   }
-  if (!authed(req)) return sendJson(res, 401, { error: 'unauthorized' });
+  if (!authed(req)) return sendJson(res, 401, { error: 'unauthorized' }); // contract §3 notes
   if (req.method === 'GET' && p === '/status') return sendJson(res, 200, statusJson());
   if (req.method === 'PUT' && p === '/agent/config') {
     const b = await readBody(req);

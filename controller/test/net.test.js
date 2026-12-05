@@ -62,3 +62,13 @@ test('free port search skips ports somebody listens on', async () => {
     srv.close();
   }
 });
+
+test('contract error codes become Traditional Chinese messages', () => {
+  const { apiError } = require('../src/main/errors');
+  assert.match(apiError({ status: 409, json: { error: 'busy' } }), /其他客服/);
+  assert.match(apiError({ status: 409, json: { error: 'agent_not_running', state: 'downloading' } }), /下載中/);
+  assert.match(apiError({ status: 400, json: { error: 'unknown_version' } }), /OpenCode 版本/);
+  assert.match(apiError({ status: 502, json: { error: 'pair_failed', message: 'x' } }), /配對失敗.*（x）/);
+  assert.match(apiError({ status: 500, json: null }, '送出設定'), /送出設定失敗（500）/);
+  assert.match(apiError(null), /無回應/);
+});

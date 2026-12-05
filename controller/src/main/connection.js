@@ -6,12 +6,9 @@ const { EventEmitter } = require('events');
 const { WebContentsView, BrowserWindow, session: electronSession, shell } = require('electron');
 const { call, findFreePort } = require('./net');
 const rdConfig = require('./rustdesk/config');
+const { apiError } = require('./errors');
 
 const STEPS = ['建立 Agent 通道（RustDesk 隧道）', '開始遠端協助', '開啟遠端畫面', '送出模型 API 與設定'];
-const PORT_BASE = 47400;
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-let partitionSeq = 0;
-
 class Connection extends EventEmitter {
   // ctx: { app, store, rustdesk (RustDeskManager|null), direct (dev: port number|null), win (BrowserWindow),
   //        log(fn), agentConfig() → AgentConfig|null, serverConfig() → {host,relay,key}, usedPorts() → number[],
@@ -103,8 +100,7 @@ class Connection extends EventEmitter {
       // 5: session
       this.step = 1; this.changed();
       const r = await call(this.port, 'POST', '/session/open', { body: { staffName: this.ctx.staffName(), controllerVersion: this.ctx.controllerVersion }, timeout: 10000 });
-      if (r.status === 409) throw new Error('這台電腦正在接受其他客服的協助，請稍後再試');
-      if (r.status !== 200 || !r.json || !r.json.token) throw new Error(`開始遠端協助失敗（${r.status}）`);
+      if (r.status !== 200 || !r.json || !r.json.token) throw new Error(apiError(r, '開始遠端協助'));
       this.token = r.json.token;
       this.heartbeatMs = Math.min(Math.max(Number(r.json.heartbeatMs) || 5000, 2000), 10000);
       this.state = 'connected';
@@ -174,7 +170,7 @@ class Connection extends EventEmitter {
     this.noApi = false;
     try {
       const r = await this.api('PUT', '/agent/config', cfg, 15000);
-      if (r.status !== 200) throw new Error(`送出設定失敗（${r.status}）${r.json && r.json.error ? '：' + r.json.error : ''}`);
+      if (r.status !== 200) throw new Error(apiError(r, '送出設定'));
       this.configPushed = true; this.configError = null;
       this.destroyView(); // the agent restarts with the new config
     } catch (e) {
@@ -202,7 +198,7 @@ class Connection extends EventEmitter {
       }
       this.changed();
       if (r && r.status === 200) return { ok: true };
-      return { ok: false, message: (r && r.json && r.json.error) || `失敗（${r && r.status}）` };
+      return { ok: false, message: apiError(r) };
     } catch (e) {
       return { ok: false, message: e.message };
     }
@@ -216,7 +212,10 @@ class Connection extends EventEmitter {
       try {
         const r = await this.api('GET', '/status', undefined, 6000);
         if (r.status === 401) {
-          await this.reopenSession();
+          // The customer pressed 斷開 (then the password rotates) or our session timed out.
+          // Never re-open silently: the customer must see a new request.
+          this.lost(apiError(r));
+          return;
         } else if (r.status === 200 && r.json) {
           this.fails = 0;
           this.onStatus(r.json);
@@ -237,16 +236,6 @@ class Connection extends EventEmitter {
   stopPolling() {
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = null;
-  }
-
-  // Our session timed out on the customer side (it deleted the model config); start a new one.
-  async reopenSession() {
-    const r = await call(this.port, 'POST', '/session/open', { body: { staffName: this.ctx.staffName(), controllerVersion: this.ctx.controllerVersion }, timeout: 8000 });
-    if (r.status !== 200 || !r.json || !r.json.token) throw new Error('session reopen ' + r.status);
-    this.token = r.json.token;
-    this.log('session reopened');
-    this.destroyView();
-    await this.pushConfig();
   }
 
   onStatus(st) {
@@ -271,7 +260,7 @@ class Connection extends EventEmitter {
     this.viewState = 'pairing'; this.viewError = null; this.changed();
     try {
       const r = await this.api('POST', '/agent/pair', {}, 15000);
-      if (r.status !== 200 || !r.json || !r.json.path) throw new Error(`配對失敗（${r.status}）`);
+      if (r.status !== 200 || !r.json || !r.json.path) throw new Error(apiError(r, 'Agent 介面配對'));
       if (this.state !== 'connected') return;
       this.createView();
       this.viewState = 'loading'; this.changed();
@@ -464,10 +453,10 @@ class Connection extends EventEmitter {
     this.ctx.relayout();
   }
 
-  async lost() {
+  async lost(reason) {
     if (this.state !== 'connected') return;
     this.state = 'lost';
-    this.error = '連線中斷';
+    this.error = reason || '連線中斷';
     this.changed();
     await this.teardown({ closeSession: false });
     this.changed();
