@@ -30,19 +30,26 @@ npm test
 ```
 `AS_DEV_PEERS=111111111=47321,222222222=47322` maps IDs to several mocks; `AS_USER_DATA=<dir>` uses a throw-away profile.
 
-## How the RustDesk remote window is attached
+## How the RustDesk remote window is attached (VM-verified, Windows 11 ARM64)
 
-The remote-desktop window (class `RustdeskMultiWindow`, title `AS-<ID>… - Remote Desktop - RustDesk`) becomes a **child window** of our
-main window (`WS_CHILD` + `SetParent`), placed over the 遠端螢幕 area. Its 28 px tab strip is moved above the area and cut off
-with `SetWindowRgn`. In the small view the child is **disabled** (`EnableWindow(FALSE)`): it is a live preview, and Windows passes
-mouse clicks on a disabled child to the parent, so double-click → 放大畫面 works. 放大畫面 maximises our window and moves the same
-child into a full-window area with the 縮小畫面 bar, and enables input. Switching tabs/pages or opening a dialog hides it
-(our HTML dialogs cannot be drawn above a native window). Before closing it (斷開) or quitting, the window is detached again,
-because child windows die with their parent. A keeper timer re-asserts position/visibility every 1.5 s (RustDesk restores its own
-geometry after opening).
+The remote-desktop window (class `RustdeskMultiWindow`, title `AS-<ID>… - Remote Desktop - RustDesk`) is turned into a
+borderless **owned popup** of our main window (`WS_POPUP`, `WS_EX_TOOLWINDOW`, owner = our HWND) and kept exactly over the
+遠端螢幕 area in screen coordinates (re-placed on every layout change, window move, and every 1.5 s because RustDesk restores
+its own geometry). Owned windows stay above their owner and disappear with it when it is minimised. RustDesk's 28 px tab strip
+is moved above the area and cut off with `SetWindowRgn`.
 
-Fallback: 系統設定 → 遠端畫面 → 獨立視窗 leaves RustDesk's window alone; 放大畫面 then just brings it to the front.
+- Preview (small view): `WS_EX_LAYERED` (alpha 255) + `WS_EX_TRANSPARENT`, so mouse clicks fall through to our page —
+  double-click → 放大畫面 works, the picture keeps updating.
+- 放大畫面: our window is maximised, the same RustDesk window is moved into the full-window area under the 縮小畫面 bar and
+  `WS_EX_TRANSPARENT` is removed, so mouse and keyboard go to the customer PC.
+- Switching tabs/pages or opening one of our dialogs hides it (HTML cannot be drawn above a native window).
+- Before closing it (斷開) or quitting, the original styles/owner are restored, then `WM_CLOSE` (+ hide: RustDesk re-shows the
+  emptied window).
+
+Tried and rejected: `WS_CHILD` + `SetParent` — the window is positioned correctly but never painted (Chromium's
+DirectComposition output covers foreign child windows). Still reachable for experiments with `AS_EMBED_MODE=child`.
+Fallback for odd machines: 系統設定 → 遠端畫面 → 獨立視窗 (RustDesk's own window; 放大畫面 brings it to the front).
 
 The port-forward window is hidden as soon as it appears. RustDesk keeps one port-forward window for all customers (one tab each)
 and `WM_CLOSE` closes every tab, so on disconnect the controller closes it and re-opens the tunnels of the customers that stay
-connected.
+connected. Screens smaller than ~1240×760 get a page zoom so the Demo v5 layout still fits.
