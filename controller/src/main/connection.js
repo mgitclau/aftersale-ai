@@ -89,13 +89,20 @@ class Connection extends EventEmitter {
         rd.portForward(this.rid, this.password);
       }
       this.log('tunnel port ' + this.port);
-      const deadline = Date.now() + 60000;
+      const started = Date.now();
+      const deadline = started + 60000;
+      let listener = !!this.ctx.direct; // did RustDesk open the local port at all?
       for (;;) {
         if (this.cancelled) throw new Error('已取消');
         try {
           const r = await call(this.port, 'GET', '/info', { timeout: 6000 });
+          listener = true;
           if (r.status === 200 && r.json && r.json.product === 'aftersale-controlled') { this.info = r.json; break; }
-        } catch (_) {}
+        } catch (e) {
+          if (e.code !== 'ECONNREFUSED') listener = true; // reset/timeout = listening, login not (yet) through
+        }
+        // RustDesk never opened the port: typically an elevated RustDesk ignoring our non-elevated command line (UIPI).
+        if (!listener && Date.now() - started > 12000) throw new Error('本機的 RustDesk 沒有建立隧道。如果 RustDesk 以系統管理員身分執行，請以相同權限開啟控制中心，或結束 RustDesk 後再試。');
         if (Date.now() > deadline) throw new Error('連線失敗：請確認 ID 與密碼，或客戶程式是否開著');
         await sleep(1000);
       }
