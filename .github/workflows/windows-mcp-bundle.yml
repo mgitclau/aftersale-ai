@@ -1,0 +1,75 @@
+name: windows-mcp-bundle
+
+# Builds the self-contained Windows-MCP bundle (embeddable Python + wheels) for x64 and arm64.
+# Push a tag wmcp-v<version> to publish the zips as a GitHub Release that the controlled program downloads.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['wmcp-v*']
+  pull_request:
+    paths: ['scripts/build-windows-mcp.ps1', '.github/workflows/windows-mcp-bundle.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: CursorTouch/Windows-MCP
+          ref: 56c1a83e436abb7dd5c017d8b013c20dc8a6f3d3   # tag v0.9.1
+          path: upstream
+      - uses: astral-sh/setup-uv@v10.4.0
+      - name: Export locked requirements
+        run: |
+          cd upstream
+          uv export --frozen --no-dev --no-emit-project --format requirements-txt -o ../requirements.txt
+          cp LICENSE.md ../LICENSE-windows-mcp.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lock
+          path: |
+            requirements.txt
+            LICENSE-windows-mcp.md
+
+  build:
+    needs: lock
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: windows-2025 }
+          - { arch: arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: lock
+          path: lock
+      - name: Build bundle
+        shell: pwsh
+        run: ./scripts/build-windows-mcp.ps1 -Arch ${{ matrix.arch }} -Requirements lock/requirements.txt -UpstreamLicense lock/LICENSE-windows-mcp.md -OutDir dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-mcp-${{ matrix.arch }}
+          path: dist/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/wmcp-v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: windows-mcp-*
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          body: |
+            Windows-MCP 0.9.1 self-contained bundle (python.org embeddable CPython 3.14.10 + hash-pinned wheels), MIT licensed upstream: https://github.com/CursorTouch/Windows-MCP
+            Downloaded by the AfterSale controlled program; SHA256 values are pinned in components/manifest.json.

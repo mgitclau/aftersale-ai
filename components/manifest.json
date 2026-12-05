@@ -1,0 +1,51 @@
+{
+  "_comment": "Pinned third-party components. Only versions listed here can be installed. SHA256 is checked before use. Compiled into the controlled program; the controller reads opencode versions for its 'Agent 目標版本' list.",
+  "rustdesk": {
+    "version": "1.5.3",
+    "x64": {
+      "url": "https://github.com/rustdesk/rustdesk/releases/download/1.5.3/rustdesk-1.5.3-x86_64.exe",
+      "sha256": "523ba0efbf62a21739961b62c7daaffb44d3da86139c546b364fd4e1333ed249",
+      "size": 26233712
+    },
+    "arm64": {
+      "url": "https://github.com/rustdesk/rustdesk/releases/download/1.5.3/rustdesk-1.5.3-aarch64.exe",
+      "sha256": "4152a661be3ddb0e4d241ba3f3a99051f22ce33d348e7a1ccfaca052c832410e",
+      "size": 24277360
+    }
+  },
+  "opencode": {
+    "default": "2.4.3",
+    "versions": {
+      "2.4.3": {
+        "x64": {
+          "url": "https://github.com/anomalyco/opencode/releases/download/v2.4.3/opencode-windows-x64-baseline.zip",
+          "sha256": "a065b729123d395d0d25816bc950e90b09008a2ed48cbce397f019b2711a1a53",
+          "size": 132301056
+        },
+        "arm64": {
+          "url": "https://github.com/anomalyco/opencode/releases/download/v2.4.3/opencode-windows-arm64.zip",
+          "sha256": "60318d6b6eaf8d5d11d76553452fe0fa516b4c1068843344ab13550b4afb7651",
+          "size": 125112258
+        }
+      }
+    }
+  },
+  "windowsMcp": {
+    "version": "0.9.1",
+    "x64": {
+      "url": "https://github.com/mgitclau/aftersale-ai/releases/download/wmcp-v0.9.1/windows-mcp-0.9.1-py3.14.10-win-amd64.zip",
+      "sha256": "TBD",
+      "size": 0
+    },
+    "arm64": {
+      "url": "https://github.com/mgitclau/aftersale-ai/releases/download/wmcp-v0.9.1/windows-mcp-0.9.1-py3.14.10-win-arm64.zip",
+      "sha256": "TBD",
+      "size": 0
+    }
+  },
+  "rustdeskServer": {
+    "host": "129.225.174.172",
+    "relay": "129.225.174.172",
+    "key": "jB+0HRv2NXRRANpuc9Pg9LEfAKSgsoxqlirUiuIknwU="
+  }
+}
