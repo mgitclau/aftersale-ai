@@ -8,6 +8,8 @@ const { app, BrowserWindow, ipcMain, Menu, clipboard, dialog, safeStorage, scree
 // ASCII user data folder (the product name is Chinese) — must be set before 'ready'.
 app.setPath('userData', process.env.AS_USER_DATA || path.join(app.getPath('appData'), 'AfterSaleController'));
 app.setAppUserModelId('com.aftersale.controller');
+// Traditional Chinese everywhere (also makes the embedded OpenCode UI pick 繁體中文 instead of the OS language).
+app.commandLine.appendSwitch('lang', 'zh-TW');
 
 const { Store } = require('./store');
 const { Connection } = require('./connection');

@@ -274,6 +274,7 @@ class Connection extends EventEmitter {
       if (r.status !== 200 || !r.json || !r.json.path) throw new Error(apiError(r, 'Agent 介面配對'));
       if (this.state !== 'connected') return;
       this.createView();
+      try { await electronSession.fromPartition(this.partition).cookies.set({ url: this.origin(), name: 'oc_locale', value: 'zht', expirationDate: Math.floor(Date.now() / 1000) + 86400 }); } catch (_) {}
       this.viewState = 'loading'; this.changed();
       await this.view.webContents.loadURL(`http://127.0.0.1:${this.port}${r.json.path}`);
       this.viewState = 'ready'; this.changed();

@@ -16,7 +16,7 @@ class FakeWebContents {
 const electronStub = {
   WebContentsView: class { constructor() { this.webContents = new FakeWebContents(); } setBackgroundColor() {} setVisible(v) { this.visible = v; } setBounds(b) { this.bounds = b; } },
   BrowserWindow: class { constructor() { this.webContents = new FakeWebContents(); } on() {} loadURL() {} close() {} },
-  session: { fromPartition: () => ({ setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, webRequest: { onBeforeRequest() {} }, clearStorageData: () => Promise.resolve() }) },
+  session: { fromPartition: () => ({ setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, webRequest: { onBeforeRequest() {} }, cookies: { set: () => Promise.resolve() }, clearStorageData: () => Promise.resolve() }) },
   shell: { openExternal() {} }
 };
 const origLoad = Module._load;
