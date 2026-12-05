@@ -55,7 +55,7 @@ class Connection extends EventEmitter {
   snapshot() {
     const st = this.status;
     return {
-      rid: this.rid, name: this.name, state: this.state, step: this.step, steps: STEPS, error: this.error,
+      rid: this.rid, name: this.name, state: this.state, step: this.step, steps: STEPS, error: this.error, hasPassword: !!this.password,
       port: this.port, info: this.info, status: st, statusAt: this.statusAt,
       noApi: this.noApi, configPushed: this.configPushed, configError: this.configError,
       remote: { state: this.remote.state, error: this.remote.error },

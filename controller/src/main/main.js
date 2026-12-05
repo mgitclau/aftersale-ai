@@ -401,7 +401,8 @@ function registerIpc() {
   ipcMain.handle('conn:reconnect', async (e, rid) => {
     const c = connOf(rid);
     if (!c || !c.password) return { ok: false, needPassword: true };
-    return startConnection({ rid: c.rid, password: c.password, name: c.name });
+    const cu = getCustomer(c.rid);
+    return startConnection({ rid: c.rid, password: c.password, name: c.name, remember: !!(cu && cu.remembered) });
   });
   ipcMain.handle('conn:fileTransfer', (e, rid) => { const c = connOf(rid); return c ? c.fileTransfer() : { ok: false }; });
   ipcMain.handle('conn:remote', async (e, { rid, kind }) => {

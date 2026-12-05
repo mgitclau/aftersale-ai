@@ -470,7 +470,7 @@ function openConnect(prefRid) {
   const pre = prefRid ? cust(prefRid) : null;
   const recent = recentList();
   openModal('連線到客戶', `<div class="field"><label>連線 ID</label><input id="cId" class="mono big" autocomplete="off" spellcheck="false" placeholder="例如 857 392 614" maxlength="22" value="${pre ? fmtId(pre.rid) : ''}" data-input="cIdInput"></div>
- <div class="field"><label>密碼</label><input id="cPw" class="mono" type="password" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="客戶畫面上的 8 位數字密碼" data-enter="doConnect"></div>
+ <div class="field"><label>密碼</label><input id="cPw" class="mono" type="password" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="${prefRid && conn(prefRid) && conn(prefRid).hasPassword ? '留空＝沿用上次的密碼（客戶按過斷開的話已更換）' : '客戶畫面上的 8 位數字密碼'}" data-enter="doConnect"></div>
  <div class="field"><label>客戶稱呼（選填，已記住的電腦會自動帶出）</label><input id="cName" placeholder="例如 黃小姐" value="${pre ? esc(pre.name) : ''}" data-enter="doConnect"></div>
  <label class="check"><input type="checkbox" id="cRemember" ${!pre || pre.remembered ? 'checked' : ''}> 記住這台電腦（下次直接從列表選；不會記住密碼）</label>
  ${recent.length ? `<div class="recent"><small>最近連線過</small><div class="recent-list">${recent.map(c => `<button data-act="fillConnect" data-arg="${esc(c.rid)}">${esc(c.name || c.device || '未命名')} · ${fmtId(c.rid)}</button>`).join('')}</div></div>` : ''}
@@ -484,14 +484,16 @@ ACT.doConnect = async () => {
   if (S.connecting) return;
   const rid = normId(el('cId').value), pw = el('cPw').value.replace(/\s+/g, ''), name = el('cName').value.trim(), remember = el('cRemember').checked;
   if (!isValidId(rid)) { el('cErr').textContent = MSG.badId; el('cId').focus(); return; }
-  if (!isValidPassword(pw)) { el('cErr').textContent = MSG.badPassword; el('cPw').focus(); return; }
+  const reuse = !pw && conn(rid) && conn(rid).hasPassword && ['lost', 'closed', 'failed'].includes(conn(rid).state);
+  if (!reuse && !isValidPassword(pw)) { el('cErr').textContent = MSG.badPassword; el('cPw').focus(); return; }
   if (isOn(rid)) { closeModal(); openTab(rid); return; }
   el('cErr').textContent = ''; el('cGo').disabled = true;
   S.connecting = rid;
   el('cSteps').hidden = false; paintSteps();
   if (!S.openTabs.includes(rid)) S.openTabs.push(rid);
   saveTabs(); renderTabs();
-  const r = await window.as.invoke('conn:connect', { rid, password: pw, name, remember });
+  const r = reuse ? await window.as.invoke('conn:reconnect', rid) : await window.as.invoke('conn:connect', { rid, password: pw, name, remember });
+  if (reuse && r.needPassword) { S.connecting = null; el('cErr').textContent = MSG.badPassword; el('cGo').disabled = false; el('cSteps').hidden = true; return; }
   S.connecting = null;
   if (r.ok) {
     closeModal();
@@ -516,16 +518,8 @@ ACT.cancelConnectDialog = async () => {
   if (rid) { await window.as.invoke('conn:cancel', rid); S.connecting = null; }
 };
 ACT.cancelConnect = rid => window.as.invoke('conn:cancel', rid);
-ACT.reconnect = async rid => {
-  const k = conn(rid);
-  if (k && k.state === 'lost') {
-    toast('正在重新連線…');
-    const r = await window.as.invoke('conn:reconnect', rid);
-    if (r.ok) { toast(`已重新連上 ${nameOf(rid)}`); return; }
-    if (!r.needPassword) { toast(r.message || '重新連線失敗'); }
-  }
-  openConnect(rid);
-};
+// 重新連線 always shows the dialog: after the customer pressed 斷開 the password has changed.
+ACT.reconnect = rid => openConnect(rid);
 ACT.askDisconnect = rid => {
   openModal('斷開連線？', `<p style="margin:0">斷開後，客戶電腦上的 Agent 會停止，模型 API 設定會從客戶電腦刪除，RustDesk 遠端畫面也會關閉。<br><span class="hint">對話記錄保留在客戶電腦上；這裡的客戶資料、標籤、備忘和問題記錄都會保留。</span></p>`,
     `<button class="btn" data-act="closeModal">取消</button><button class="btn danger" data-act="modalOk">斷開</button>`,
