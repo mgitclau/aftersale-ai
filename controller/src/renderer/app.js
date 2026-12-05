@@ -708,7 +708,7 @@ async function saveDanger(patch) {
 }
 function riskEntries() {
   const custom = (S.settings.danger.custom || []).map(c => ({ id: c.id, command: c.pattern, shell: '自訂', category: '自訂', risk: '自訂', effect: c.note || '', patterns: [c.pattern], custom: true, action: c.action }));
-  return S.danger.entries.concat(custom);
+  return custom.concat(S.danger.entries); // staff's own rows first
 }
 function riskOf(e) {
   if (e.custom) return e.action;

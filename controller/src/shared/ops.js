@@ -21,8 +21,8 @@ function computeOps({ log, now, connected, templates, usage }) {
   // Average handling time: finished connections of the last 7 days that lasted at least 1 minute.
   const done = conns.filter(c => c.end && c.start >= t - 7 * 86400000 && c.end - c.start >= 60000);
   const avgMin = done.length ? Math.round(done.reduce((s, c) => s + (c.end - c.start), 0) / done.length / 60000) : null;
-  const rank = (templates || []).map(x => ({ id: x.id, title: x.title, count: (usage && usage[x.id]) || 0 }))
-    .sort((a, b) => b.count - a.count || a.title.localeCompare(b.title)).slice(0, 8);
+  const rank = (templates || []).map((x, i) => ({ id: x.id, title: x.title, count: (usage && usage[x.id]) || 0, i }))
+    .sort((a, b) => b.count - a.count || a.i - b.i).slice(0, 8).map(({ i, ...r }) => r);
   return { connected: connected || 0, today, solvedWeek: solved, avgMin, avgSamples: done.length, rank };
 }
 

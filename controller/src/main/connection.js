@@ -122,6 +122,7 @@ class Connection extends EventEmitter {
       return true;
     } catch (e) {
       this.log('connect failed: ' + e.message);
+      if (this.cancelled) return false; // disconnect() already cleaned up
       this.error = e.message;
       const wasConnected = this.state === 'connected';
       await this.teardown({ closeSession: wasConnected });
