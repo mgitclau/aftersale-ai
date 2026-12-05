@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>售後 AI 控制中心</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="side">
+    <div class="brand"><div class="logo">AI</div><div><b>售後控制中心</b><small id="brandSub">控制端</small></div></div>
+    <button class="collapse" id="collapseBtn" aria-label="收合側欄">≡</button>
+    <div class="nav-label">工作空間</div>
+    <nav class="nav" id="nav"></nav>
+    <div class="side-bottom" id="sideBottom"></div>
+  </aside>
+  <main>
+    <div class="topbar" id="topbar"></div>
+    <div class="page" id="page"></div>
+  </main>
+</div>
+<div id="bigHost"></div>
+<div id="modalHost"></div>
+<div id="toastHost"></div>
+<script src="../shared/ids.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,474 @@
+'use strict';
+// 售後 AI 控制中心 — Electron main process.
+
+const path = require('path');
+const fs = require('fs');
+const { app, BrowserWindow, ipcMain, Menu, clipboard, dialog, safeStorage, screen, shell } = require('electron');
+
+// ASCII user data folder (the product name is Chinese) — must be set before 'ready'.
+app.setPath('userData', process.env.AS_USER_DATA || path.join(app.getPath('appData'), 'AfterSaleController'));
+app.setAppUserModelId('com.aftersale.controller');
+
+const { Store } = require('./store');
+const { Connection } = require('./connection');
+const { RustDeskManager, findExe } = require('./rustdesk/manager');
+const w32 = require('./rustdesk/win32');
+const { testModel } = require('./net');
+const danger = require('../shared/danger');
+const ids = require('../shared/ids');
+const { CATS, MAX_TPL } = require('../shared/templates');
+const { computeOps } = require('../shared/ops');
+
+const ROOT = path.join(__dirname, '..', '..');
+let win = null;
+let store = null;
+let manifest = null;
+let rustdesk = null;
+let direct = null; // dev mode: rid → port of a mock controlled server
+const conns = new Map(); // rid → Connection
+const transient = new Map(); // customers that are not remembered (memory only)
+let lastLayout = null;
+let bigRestore = null;
+let quitting = false;
+
+// ---------- logging (no passwords / keys ever reach this) ----------
+let logFile = null;
+function log(msg) {
+  const line = `${new Date().toISOString()} ${msg}\n`;
+  if (!app.isPackaged) process.stdout.write(line);
+  try {
+    if (!logFile) { fs.mkdirSync(path.join(app.getPath('userData'), 'logs'), { recursive: true }); logFile = path.join(app.getPath('userData'), 'logs', 'main.log'); }
+    try { if (fs.statSync(logFile).size > 2 * 1024 * 1024) fs.renameSync(logFile, logFile + '.1'); } catch (_) {}
+    fs.appendFileSync(logFile, line);
+  } catch (_) {}
+}
+
+function loadManifest() {
+  const candidates = [path.join(process.resourcesPath || '', 'manifest.json'), path.join(ROOT, 'vendor', 'manifest.json'), path.join(ROOT, '..', 'components', 'manifest.json')];
+  for (const f of candidates) {
+    try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (_) {}
+  }
+  return { opencode: { default: '2.4.3', versions: { '2.4.3': {} } }, rustdesk: { version: '1.5.3' }, windowsMcp: { version: '0.9.1' }, rustdeskServer: { host: '', relay: '', key: '' } };
+}
+
+function versions() {
+  return Object.keys((manifest.opencode && manifest.opencode.versions) || {}).sort(cmpVer);
+}
+function cmpVer(a, b) {
+  const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+  return 0;
+}
+function targetVersion() {
+  const v = store.settings.targetVersion;
+  return v && versions().includes(v) ? v : (manifest.opencode && manifest.opencode.default) || versions().slice(-1)[0];
+}
+
+function serverConfig() {
+  const r = store.settings.rustdesk;
+  if (r.mode === 'custom' && r.custom.host && r.custom.key) return { host: r.custom.host, relay: r.custom.relay || r.custom.host, key: r.custom.key };
+  return manifest.rustdeskServer;
+}
+
+function staffName() { return (store.settings.staffName || '').trim() || '客服'; }
+
+function agentConfig() {
+  if (!store.modelConfigured()) return null;
+  const m = store.settings.model;
+  const d = store.settings.danger;
+  return {
+    model: { format: m.format, baseUrl: m.baseUrl, apiKey: store.getApiKey(), model: m.model, vision: !!m.vision },
+    rules: store.settings.rules || '',
+    danger: danger.buildDangerRules({ overrides: d.overrides, custom: d.custom, unknownAsk: d.unknownAsk }),
+    defaultAction: store.settings.defaultAction === 'ask' ? 'ask' : 'allow',
+    targetVersion: targetVersion()
+  };
+}
+
+// ---------- customers ----------
+function getCustomer(rid) {
+  return store.customers[rid] || transient.get(rid) || null;
+}
+function blankCustomer(rid) {
+  return { rid, name: '', device: '', remembered: false, tags: [], memo: '', records: [], lastSeen: null, lastStatus: null, issue: '' };
+}
+function putCustomer(c) {
+  if (c.remembered) { transient.delete(c.rid); store.saveCustomer(c); }
+  else { if (store.customers[c.rid]) store.deleteCustomer(c.rid); transient.set(c.rid, c); }
+  send('customer', c);
+  return c;
+}
+function allCustomers() {
+  return Object.values(store.customers).concat(Array.from(transient.values()));
+}
+
+function send(ch, data) {
+  if (win && !win.isDestroyed()) win.webContents.send(ch, data);
+}
+function toast(text) { send('toast', { text }); }
+
+// ---------- geometry ----------
+function parentHwnd() { return w32.hwndFromBuffer(win.getNativeWindowHandle()); }
+function toPhysical(css) {
+  const zoom = win.webContents.getZoomFactor() || 1;
+  const scale = w32.available() ? w32.dpiScale(parentHwnd()) : 1;
+  const k = zoom * scale;
+  return { x: Math.round(css.x * k), y: Math.round(css.y * k), width: Math.round(css.width * k), height: Math.round(css.height * k) };
+}
+function cssToDip(r) {
+  if (!r) return null;
+  const zoom = win.webContents.getZoomFactor() || 1;
+  return { x: Math.round(r.x * zoom), y: Math.round(r.y * zoom), width: Math.max(0, Math.round(r.width * zoom)), height: Math.max(0, Math.round(r.height * zoom)) };
+}
+function relayout() {
+  if (!win || win.isDestroyed()) return;
+  const l = lastLayout ? { ...lastLayout, agentRect: cssToDip(lastLayout.agentRect) } : null;
+  if (l && win.isMinimized()) l.overlay = true;
+  for (const c of conns.values()) {
+    try { c.applyLayout(l); } catch (e) { log('layout: ' + e.message); }
+  }
+}
+
+// ---------- connections ----------
+function ctxFor() {
+  return {
+    app, store, rustdesk: direct ? null : rustdesk, direct, win, log,
+    controllerVersion: app.getVersion(),
+    staffName, agentConfig, serverConfig, targetVersion,
+    embedMode: () => (store.settings.embedMode === 'separate' ? 'separate' : 'child'),
+    parentHwnd, toPhysical, relayout,
+    usedPorts: () => Array.from(conns.values()).map(c => c.port).filter(Boolean),
+    otherTunnels: self => Array.from(conns.values()).filter(c => c !== self && c.state === 'connected' && !direct).map(c => ({ id: c.rid, password: c.password })),
+    contextMenu,
+    onStatus: conn => updateCustomerFromStatus(conn),
+    onPending: conn => {
+      if (!lastLayout || lastLayout.activeRid !== conn.rid || lastLayout.page !== 'work') {
+        const cu = getCustomer(conn.rid);
+        toast(`${(cu && cu.name) || conn.name || ids.fmtId(conn.rid)} 的 Agent 在等你確認一個命令`);
+      }
+    }
+  };
+}
+
+const statusSaveAt = new Map();
+function updateCustomerFromStatus(conn) {
+  const c = getCustomer(conn.rid);
+  if (!c || !conn.status) return;
+  const st = conn.status;
+  const sys = st.system || {};
+  c.lastSeen = Date.now();
+  if (!c.device && sys.machineName) c.device = sys.machineName;
+  c.lastStatus = {
+    at: Date.now(), os: sys.os || null, machineName: sys.machineName || null,
+    cpu: sys.cpu ? { name: sys.cpu.name } : null, gpus: (sys.gpus || []).map(g => ({ name: g.name })),
+    memory: sys.memory ? { totalMB: sys.memory.totalMB } : null, disks: sys.disks || [],
+    restorePoint: st.restorePoint || null, opencode: (st.components && st.components.opencode) || (st.agent && st.agent.version) || null
+  };
+  const last = statusSaveAt.get(c.rid) || 0;
+  if (Date.now() - last > 60000) { statusSaveAt.set(c.rid, Date.now()); putCustomer(c); }
+}
+
+function hookConn(conn) {
+  conn.on('changed', snap => {
+    send('conn', snap);
+    if ((snap.state === 'closed' || snap.state === 'lost' || snap.state === 'failed')) {
+      const c = getCustomer(conn.rid);
+      if (c && snap.state !== 'failed') { c.lastSeen = Date.now(); putCustomer(c); }
+    }
+  });
+}
+
+async function startConnection({ rid, password, name, remember }) {
+  rid = ids.normId(rid);
+  password = ids.normPassword(password);
+  if (!ids.isValidId(rid)) return { ok: false, message: ids.MSG.badId };
+  if (!ids.isValidPassword(password)) return { ok: false, message: ids.MSG.badPassword };
+  const existing = conns.get(rid);
+  if (existing && (existing.state === 'connected' || existing.state === 'connecting')) return { ok: false, message: '這台電腦已經在連線中' };
+  if (existing) conns.delete(rid);
+  let c = getCustomer(rid) || blankCustomer(rid);
+  if (name) c.name = name;
+  if (remember) c.remembered = true;
+  putCustomer(c);
+  const conn = new Connection(ctxFor(), { rid, password, name: c.name });
+  conns.set(rid, conn);
+  hookConn(conn);
+  send('conn', conn.snapshot());
+  const ok = await conn.connect();
+  if (ok) {
+    const cu = getCustomer(rid);
+    if (cu && !cu.name && conn.info && conn.info.machineName) { cu.device = cu.device || conn.info.machineName; putCustomer(cu); }
+    relayout();
+  }
+  return { ok, message: conn.error };
+}
+
+async function disconnectAll() {
+  await Promise.all(Array.from(conns.values()).filter(c => c.state === 'connected' || c.state === 'connecting').map(c => c.disconnect().catch(() => {})));
+}
+
+// ---------- menus ----------
+function contextMenu(wc, params) {
+  const items = [];
+  if (params.isEditable) items.push({ role: 'cut', label: '剪下' }, { role: 'copy', label: '複製' }, { role: 'paste', label: '貼上' }, { type: 'separator' }, { role: 'selectAll', label: '全選' });
+  else if (params.selectionText) items.push({ role: 'copy', label: '複製' });
+  if (items.length) Menu.buildFromTemplate(items).popup({ window: BrowserWindow.fromWebContents(wc) || win });
+}
+
+// ---------- window ----------
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1440, height: 900, minWidth: 1200, minHeight: 700, show: false,
+    title: '售後 AI 控制中心', backgroundColor: '#0c111b',
+    icon: path.join(ROOT, 'assets', 'icon.png'),
+    webPreferences: { preload: path.join(__dirname, '..', 'preload', 'preload.js'), contextIsolation: true, sandbox: true, nodeIntegration: false, spellcheck: false }
+  });
+  win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  win.once('ready-to-show', () => { win.maximize(); win.show(); });
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.on('will-navigate', e => e.preventDefault());
+  win.webContents.on('context-menu', (e, p) => contextMenu(win.webContents, p));
+  win.webContents.on('before-input-event', (e, input) => {
+    // Keep page zoom at 100 %: native views are positioned from CSS pixels.
+    if ((input.control || input.meta) && ['+', '-', '=', '0'].includes(input.key) && input.type === 'keyDown') e.preventDefault();
+  });
+  for (const ev of ['resize', 'move', 'moved', 'maximize', 'unmaximize', 'restore', 'enter-full-screen', 'leave-full-screen']) win.on(ev, () => relayout());
+  win.on('minimize', () => relayout());
+  win.on('close', async e => {
+    if (quitting) return;
+    const live = Array.from(conns.values()).filter(c => c.state === 'connected' || c.state === 'connecting');
+    if (!live.length) { quitting = true; if (rustdesk) rustdesk.detachAll(); return; }
+    e.preventDefault();
+    const r = await dialog.showMessageBox(win, {
+      type: 'warning', buttons: ['斷開並關閉', '取消'], defaultId: 1, cancelId: 1, title: '關閉控制中心',
+      message: `還有 ${live.length} 台電腦在連線中`, detail: '關閉會斷開全部連線，客戶電腦上的 Agent 也會停止，模型 API 設定會被刪除。'
+    });
+    if (r.response !== 0) return;
+    quitting = true;
+    await Promise.race([disconnectAll(), new Promise(res => setTimeout(res, 6000))]);
+    if (rustdesk) rustdesk.detachAll();
+    win.close();
+  });
+  win.on('closed', () => { win = null; });
+}
+
+// ---------- IPC ----------
+function publicState() {
+  return {
+    version: app.getVersion(), platform: process.platform, arch: process.arch,
+    devDirect: !!direct, rustdeskOk: !!(rustdesk && rustdesk.available()),
+    settings: store.publicSettings(),
+    manifest: { versions: versions(), defaultVersion: manifest.opencode && manifest.opencode.default, server: manifest.rustdeskServer, rustdesk: manifest.rustdesk && manifest.rustdesk.version, windowsMcp: manifest.windowsMcp && manifest.windowsMcp.version },
+    targetVersion: targetVersion(),
+    customers: allCustomers(),
+    templates: store.templates, usage: store.usage, cats: CATS, maxTemplates: MAX_TPL,
+    danger: { entries: danger.ENTRIES, unknown: danger.UNKNOWN_ASK },
+    conns: Array.from(conns.values()).map(c => c.snapshot())
+  };
+}
+
+function connOf(rid) { return conns.get(ids.normId(rid)); }
+
+function registerIpc() {
+  ipcMain.handle('init', () => publicState());
+
+  ipcMain.handle('settings:save', (e, patch) => {
+    const s = store.settings;
+    const p = patch || {};
+    if (typeof p.staffName === 'string') s.staffName = p.staffName.trim().slice(0, 24);
+    if (typeof p.rules === 'string') s.rules = p.rules.slice(0, 20000);
+    if (p.danger) {
+      if (p.danger.overrides && typeof p.danger.overrides === 'object') {
+        const o = {};
+        for (const [k, v] of Object.entries(p.danger.overrides)) if (danger.ACTIONS.includes(v)) o[k] = v;
+        s.danger.overrides = o;
+      }
+      if (Array.isArray(p.danger.custom)) s.danger.custom = p.danger.custom.filter(x => x && typeof x.pattern === 'string' && x.pattern.trim())
+        .slice(0, 200).map(x => ({ id: String(x.id || 'c' + Date.now()), pattern: x.pattern.trim().slice(0, 300), action: danger.ACTIONS.includes(x.action) ? x.action : 'ask', note: String(x.note || '').slice(0, 200) }));
+      if (typeof p.danger.unknownAsk === 'boolean') s.danger.unknownAsk = p.danger.unknownAsk;
+    }
+    if (p.defaultAction === 'allow' || p.defaultAction === 'ask') s.defaultAction = p.defaultAction;
+    if (typeof p.targetVersion === 'string' && versions().includes(p.targetVersion)) s.targetVersion = p.targetVersion;
+    if (p.rustdesk) {
+      if (p.rustdesk.mode === 'builtin' || p.rustdesk.mode === 'custom') s.rustdesk.mode = p.rustdesk.mode;
+      if (p.rustdesk.custom) for (const k of ['host', 'relay', 'key']) if (typeof p.rustdesk.custom[k] === 'string') s.rustdesk.custom[k] = p.rustdesk.custom[k].trim().slice(0, 200);
+      if (typeof p.rustdesk.fileTransfer === 'boolean') s.rustdesk.fileTransfer = p.rustdesk.fileTransfer;
+    }
+    if (typeof p.uiLanguage === 'string') s.uiLanguage = p.uiLanguage;
+    if (p.embedMode === 'child' || p.embedMode === 'separate') s.embedMode = p.embedMode;
+    store.saveSettings();
+    const pub = store.publicSettings();
+    send('settings', { settings: pub, targetVersion: targetVersion() });
+    return { ok: true, settings: pub, targetVersion: targetVersion() };
+  });
+
+  ipcMain.handle('model:save', async (e, m) => {
+    const s = store.settings.model;
+    s.format = m.format === 'anthropic' ? 'anthropic' : 'openai';
+    s.baseUrl = String(m.baseUrl || '').trim();
+    s.model = String(m.model || '').trim();
+    s.vision = !!m.vision;
+    let enc = { encrypted: true };
+    if (typeof m.apiKey === 'string') enc = store.setApiKey(m.apiKey.trim());
+    store.saveSettings();
+    let pushed = 0;
+    if (store.modelConfigured()) {
+      for (const c of conns.values()) if (c.state === 'connected') { await c.pushConfig(); if (!c.configError) pushed++; }
+    }
+    const pub = store.publicSettings();
+    send('settings', { settings: pub, targetVersion: targetVersion() });
+    return { ok: true, pushed, encrypted: enc.encrypted, configured: store.modelConfigured(), settings: pub };
+  });
+
+  ipcMain.handle('model:test', async (e, m) => {
+    const key = typeof m.apiKey === 'string' && m.apiKey.trim() ? m.apiKey.trim() : store.getApiKey();
+    const r = await testModel({ format: m.format === 'anthropic' ? 'anthropic' : 'openai', baseUrl: m.baseUrl, apiKey: key, model: String(m.model || '').trim() });
+    log(`model test ${m.format} ${String(m.baseUrl || '').replace(/[?#].*$/, '')} → ${r.ok ? 'ok' : 'fail ' + (r.status || '')}`);
+    return r;
+  });
+
+  ipcMain.handle('customer:update', (e, { rid, patch, remember }) => {
+    rid = ids.normId(rid);
+    const c = getCustomer(rid) || blankCustomer(rid);
+    const p = patch || {};
+    if (typeof p.name === 'string') c.name = p.name.trim().slice(0, 40);
+    if (typeof p.device === 'string') c.device = p.device.trim().slice(0, 60);
+    if (Array.isArray(p.tags)) c.tags = p.tags.filter(t => typeof t === 'string' && t.trim()).map(t => t.trim().slice(0, 12)).slice(0, 30);
+    if (typeof p.memo === 'string') c.memo = p.memo.slice(0, 5000);
+    if (typeof p.issue === 'string') c.issue = p.issue.slice(0, 100);
+    if (p.record && typeof p.record === 'object') {
+      const r = p.record;
+      const rec = {
+        id: String(r.id || 'r' + Date.now().toString(36)), date: String(r.date || ''), at: Number(r.at) || Date.now(),
+        title: String(r.title || '').slice(0, 100), result: ['處理中', '已解決', '待觀察', '轉人工'].includes(r.result) ? r.result : '處理中',
+        by: String(r.by || staffName()).slice(0, 40), detail: String(r.detail || '').slice(0, 10000)
+      };
+      const i = c.records.findIndex(x => x.id === rec.id);
+      if (i >= 0) c.records[i] = rec; else c.records.unshift(rec);
+      c.issue = rec.title;
+      store.logRecord(rec);
+    }
+    if (p.deleteRecord) c.records = c.records.filter(x => x.id !== p.deleteRecord);
+    if (typeof remember === 'boolean') c.remembered = remember;
+    return putCustomer(c);
+  });
+
+  ipcMain.handle('customer:delete', (e, rid) => {
+    rid = ids.normId(rid);
+    if (store.customers[rid]) store.deleteCustomer(rid);
+    transient.delete(rid);
+    return { ok: true };
+  });
+
+  ipcMain.handle('templates:save', (e, list) => {
+    try { return { ok: true, templates: store.saveTemplates(list), usage: store.usage }; } catch (err) { return { ok: false, message: err.message }; }
+  });
+
+  ipcMain.handle('templates:use', (e, id) => {
+    const t = store.templates.find(x => x.id === id);
+    if (!t) return { ok: false };
+    clipboard.writeText(t.text);
+    const n = store.useTemplate(id);
+    return { ok: true, count: n, usage: store.usage };
+  });
+
+  ipcMain.handle('clipboard:write', (e, text) => { clipboard.writeText(String(text || '')); return { ok: true }; });
+
+  ipcMain.handle('conn:connect', (e, args) => startConnection(args || {}));
+  ipcMain.handle('conn:cancel', async (e, rid) => { const c = connOf(rid); if (c) await c.disconnect(); return { ok: true }; });
+  ipcMain.handle('conn:disconnect', async (e, rid) => {
+    const c = connOf(rid);
+    if (!c) return { ok: true };
+    await c.disconnect();
+    conns.delete(c.rid);
+    send('conn', { ...c.snapshot(), removed: true });
+    return { ok: true };
+  });
+  ipcMain.handle('conn:reconnect', async (e, rid) => {
+    const c = connOf(rid);
+    if (!c || !c.password) return { ok: false, needPassword: true };
+    return startConnection({ rid: c.rid, password: c.password, name: c.name });
+  });
+  ipcMain.handle('conn:fileTransfer', (e, rid) => { const c = connOf(rid); return c ? c.fileTransfer() : { ok: false }; });
+  ipcMain.handle('conn:remote', async (e, { rid, kind }) => {
+    const c = connOf(rid);
+    if (!c) return { ok: false };
+    if (kind === 'reopen') { await c.reopenRemote(); return { ok: true }; }
+    if (kind === 'focus') { c.focusRemote(); return { ok: true }; }
+    if (kind === 'show' && c.remote.hwnd && rustdesk) { w32.show(c.remote.hwnd, w32.C.SW_RESTORE); c.focusRemote(); return { ok: true }; }
+    return { ok: false };
+  });
+  ipcMain.handle('conn:agent', (e, { rid, kind }) => { const c = connOf(rid); return c ? c.agentAction(kind) : { ok: false }; });
+  ipcMain.handle('conn:view', async (e, { rid, kind }) => {
+    const c = connOf(rid);
+    if (!c) return { ok: false };
+    if (kind === 'reload') { c.reloadView(); return { ok: true }; }
+    if (kind === 'popout') { c.popout(); return { ok: true }; }
+    if (kind === 'interrupt') return c.interruptAgent();
+    return { ok: false };
+  });
+  ipcMain.handle('conn:applyConfig', async () => {
+    let n = 0;
+    for (const c of conns.values()) if (c.state === 'connected') { await c.pushConfig(); if (!c.configError && !c.noApi) n++; }
+    return { ok: true, pushed: n };
+  });
+
+  ipcMain.handle('win:big', (e, on) => {
+    if (!win) return { ok: false };
+    if (on) { if (!win.isMaximized() && !win.isFullScreen()) { bigRestore = true; win.maximize(); } }
+    else if (bigRestore) { bigRestore = null; win.unmaximize(); }
+    return { ok: true };
+  });
+
+  ipcMain.handle('ops', () => computeOps({ log: store.log, connected: Array.from(conns.values()).filter(c => c.state === 'connected').length, templates: store.templates, usage: store.usage }));
+
+  ipcMain.handle('danger:test', (e, cmd) => {
+    const d = store.settings.danger;
+    const rules = danger.buildDangerRules({ overrides: d.overrides, custom: d.custom, unknownAsk: d.unknownAsk });
+    let hit = null;
+    for (const r of rules) if (danger.wildcardMatch(r.pattern, cmd)) hit = r;
+    return { action: hit ? hit.action : store.settings.defaultAction, pattern: hit ? hit.pattern : null };
+  });
+
+  ipcMain.handle('app:quit', () => { if (win) win.close(); });
+
+  ipcMain.on('layout', (e, state) => { lastLayout = state; relayout(); });
+}
+
+// ---------- startup ----------
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  app.whenReady().then(() => {
+    manifest = loadManifest();
+    store = new Store(app.getPath('userData'), {
+      available: () => safeStorage.isEncryptionAvailable(),
+      encrypt: s => safeStorage.encryptString(s),
+      decrypt: b => safeStorage.decryptString(b)
+    });
+    const exe = findExe(process.resourcesPath, path.join(ROOT, 'vendor', 'rustdesk', process.arch));
+    rustdesk = new RustDeskManager({ exePath: exe, log });
+    if (process.env.AS_DEV_DIRECT || !rustdesk.available()) {
+      const map = {};
+      for (const part of String(process.env.AS_DEV_PEERS || '').split(',')) {
+        const [k, v] = part.split('=');
+        if (k && v) map[ids.normId(k)] = Number(v);
+      }
+      const def = Number(process.env.AS_DEV_PORT || 47321);
+      direct = rid => map[rid] || def;
+      log('dev direct mode (no RustDesk): default port ' + def);
+    }
+    log(`start v${app.getVersion()} ${process.platform}/${process.arch} rustdesk=${exe || 'missing'}`);
+    if (process.platform === 'darwin') {
+      Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' }]));
+    } else {
+      Menu.setApplicationMenu(null);
+    }
+    registerIpc();
+    createWindow();
+    setInterval(() => relayout(), 1500); // keeper: RustDesk sometimes moves/re-shows its window
+  });
+  app.on('window-all-closed', () => app.quit());
+  app.on('before-quit', () => { quitting = true; if (rustdesk) rustdesk.detachAll(); });
+}

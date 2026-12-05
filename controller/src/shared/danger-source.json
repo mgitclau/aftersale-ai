@@ -1,0 +1,940 @@
+[
+ {
+  "command": "rmdir /s /q <目錄>",
+  "shell": "CMD",
+  "category": "遞迴刪除",
+  "risk": "致命",
+  "effect": "與 erase 無關，這是刪整棵目錄樹的那條。/s 遞迴，/q 不再詢問，檔案不進回收站。當前使用者就能刪掉自己有許可權的目錄；管理員可以刪到其他使用者和多數程式目錄。命令中途報錯時，已經刪掉的部分留不回來。對目錄聯接加上 /s，會把聯接目標裡的真實檔案一起刪掉。"
+ },
+ {
+  "command": "del /f /s /q <路徑>\\*",
+  "shell": "CMD",
+  "category": "遞迴刪除",
+  "risk": "致命",
+  "effect": "erase 與 del 是同一條命令。/f 覆蓋只讀，/s 進入子目錄，/q 不再詢問。目錄夾還在，裡面的檔案被刪。加上 /a 時，隱藏檔案和系統檔案也進入匹配。使用者許可權足以清空自己的檔案和桌面。"
+ },
+ {
+  "command": "Remove-Item <路徑> -Recurse -Force",
+  "shell": "PowerShell",
+  "category": "遞迴刪除",
+  "risk": "致命",
+  "effect": "rm、del、rd、ri、rmdir、erase 在 PowerShell 裡預設都是這條命令的別名。-Recurse 遞迴，-Force 連隱藏和只讀一起處理，不進回收站。短寫法是 rm -r -fo。原樣輸入 rm -rf 時，引數名 rf 無法繫結，命令會報錯停止。"
+ },
+ {
+  "command": "Remove-Item * -Recurse -Force",
+  "shell": "PowerShell",
+  "category": "遞迴刪除",
+  "risk": "致命",
+  "effect": "星號按當前目錄展開。當前目錄若是使用者資料夾或磁碟機代號根，刪掉的就是這一層的全部內容。先 cd 再執行，是 CMD 裡 del *.* 的同一類事故。"
+ },
+ {
+  "command": "Remove-Item C:\\Users\\* -Recurse -Force",
+  "shell": "PowerShell · 管理員",
+  "category": "遞迴刪除",
+  "risk": "致命",
+  "effect": "星號展開成每個使用者目錄。管理員執行時，其他賬戶的桌面、檔案和本機應用資料會一起消失。當前使用者對自己的配置檔案不需要管理員。"
+ },
+ {
+  "command": "Remove-Item $env:USERPROFILE -Recurse -Force",
+  "shell": "PowerShell",
+  "category": "遞迴刪除",
+  "risk": "致命",
+  "effect": "刪當前使用者的整個配置檔案：檔案、桌面、下載、SSH 金鑰、應用資料。CMD 裡對應的是 rmdir /s /q %USERPROFILE%。百分號只在 CMD 裡展開；PowerShell 要寫 $env:USERPROFILE。"
+ },
+ {
+  "command": "Get-ChildItem <路徑> -Force -Recurse | Remove-Item -Force -Recurse",
+  "shell": "PowerShell",
+  "category": "遞迴刪除",
+  "risk": "致命",
+  "effect": "先把隱藏檔案也列出來，再逐個遞迴刪除。路徑寫成磁碟機代號、C:\\Users 或 UNC 共享時，範圍就是整塊資料區。"
+ },
+ {
+  "command": "for /d %i in (<父目錄>\\*) do rd /s /q \"%i\"",
+  "shell": "CMD",
+  "category": "遞迴刪除",
+  "risk": "致命",
+  "effect": "對父目錄下的每個子目錄各執行一次靜默遞迴刪除。寫在 .bat 裡時，%i 要寫成 %%i，否則變數會被批處理吃掉，路徑可能變空或變錯。"
+ },
+ {
+  "command": "forfiles /p <目錄> /s /c \"cmd /c del /f /q @path\"",
+  "shell": "CMD",
+  "category": "遞迴刪除",
+  "risk": "致命",
+  "effect": "從指定目錄遞迴列舉，對每個檔案再呼叫 del。/c 後面的命令寫錯時，可能對遠比預期更寬的路徑執行刪除。"
+ },
+ {
+  "command": "rd /s /q \\\\伺服器\\共享",
+  "shell": "CMD",
+  "category": "遞迴刪除",
+  "risk": "致命",
+  "effect": "UNC 路徑沒有磁碟機代號，看起來像在刪一個遠端資料夾。實際刪除發生在伺服器上的共享裡，本機回收站不接收這些檔案。"
+ },
+ {
+  "command": "attrib -r -s -h <路徑>\\* /s /d",
+  "shell": "CMD",
+  "category": "遞迴刪除",
+  "risk": "高",
+  "effect": "這條本身不刪檔案。它去掉只讀、系統和隱藏屬性，隨後的 del 或 rd 就不再被這些屬性攔住。作用在很寬的路徑上時，系統檔案和隱藏資料會進入可刪狀態。"
+ },
+ {
+  "command": "Clear-RecycleBin -Force",
+  "shell": "PowerShell",
+  "category": "遞迴刪除",
+  "risk": "中",
+  "effect": "清空各盤回收站，不再逐個確認。隻影響已經丟進回收站的檔案，不影響仍在原目錄裡的檔案。"
+ },
+ {
+  "command": "robocopy <源> <目標> /MIR",
+  "shell": "CMD",
+  "category": "同步與複製",
+  "risk": "致命",
+  "effect": "/MIR 等於複製整棵樹再加上清除。目標裡多出來的檔案會被刪掉，直到和源一模一樣。源若是空目錄，目標會被清空。源和目標寫反是最常見的整庫誤刪。"
+ },
+ {
+  "command": "robocopy <源> <目標> /PURGE",
+  "shell": "CMD",
+  "category": "同步與複製",
+  "risk": "致命",
+  "effect": "按源的名單清除目標。即使這次並不是完整映象，目標中源裡沒有的檔案也會被刪除。"
+ },
+ {
+  "command": "robocopy <源> <目標> /MOVE /E",
+  "shell": "CMD",
+  "category": "同步與複製",
+  "risk": "高",
+  "effect": "複製成功後刪除原始檔。中途失敗時，一部分檔案已經離開源，目標卻還不完整。"
+ },
+ {
+  "command": "xcopy /s /y 或 copy /y",
+  "shell": "CMD",
+  "category": "同步與複製",
+  "risk": "中",
+  "effect": "/y 遇到同名檔案直接覆蓋，不再詢問。破壞限於被蓋住的那些檔案，指令碼裡很容易蓋掉配置、匯出表和資料檔案。"
+ },
+ {
+  "command": "format <磁碟機代號>: /q /x",
+  "shell": "CMD · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "快速格式化，/x 先強制卸除該卷。新的空檔案系統會立刻取代原目錄。正在執行的 Windows 系統盤通常會被拒絕；資料盤、第二塊硬碟和 U 盤可以完成。quick format 之後若立刻停止寫入，扇區裡仍可能留有可恢復資料。"
+ },
+ {
+  "command": "diskpart → select disk <編號> → clean",
+  "shell": "diskpart · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "選中磁碟後直接清除分割槽表，沒有 Yes/No。在正在執行的系統裡，包含著系統卷的那塊盤通常會拒絕；同一臺機器上的其他硬碟會變成未分配。從 Windows 恢復環境執行時，真正的系統盤不再受“正在使用”保護。"
+ },
+ {
+  "command": "diskpart → clean all",
+  "shell": "diskpart · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "在清除分割槽表之後對整塊磁碟寫零。耗時很長。寫完後，常規資料恢復找不到原檔案。"
+ },
+ {
+  "command": "diskpart → delete partition override",
+  "shell": "diskpart · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "override 用於刪除 EFI、恢復分割槽這類受保護分割槽。啟動分割槽被刪後，這臺電腦無法引導。選錯 partition 編號就會刪錯。"
+ },
+ {
+  "command": "diskpart → format fs=ntfs quick",
+  "shell": "diskpart · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "對已經 select 的卷做快速格式化。放進 diskpart /s 指令碼後會按檔案順序做完，適合把選錯的磁碟一次格式化掉。"
+ },
+ {
+  "command": "diskpart /s <指令碼.txt>",
+  "shell": "diskpart · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "從指令碼讀取 select、clean、format、delete partition。磁碟編號寫錯，破壞就落在那一塊盤上。"
+ },
+ {
+  "command": "Clear-Disk -Number <N> -RemoveData -RemoveOEM -Confirm:$false",
+  "shell": "PowerShell · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "清除指定編號磁碟上的資料分割槽和 OEM 分割槽，並跳過確認。編號來自 Get-Disk，和資源管理器裡的磁碟機代號不是同一個序號。"
+ },
+ {
+  "command": "Get-Disk | Clear-Disk -RemoveData -Confirm:$false",
+  "shell": "PowerShell · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "對管道里的每塊磁碟執行清除。正在使用的系統盤常會失敗，其餘內建盤和當時插著的 U 盤經常會成功。"
+ },
+ {
+  "command": "Format-Volume -DriveLetter <字母> -Force -Confirm:$false",
+  "shell": "PowerShell · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "按磁碟機代號格式化並跳過確認。磁碟機代號會隨 U 盤插拔變化，昨天的 E: 今天可能是另一塊盤。"
+ },
+ {
+  "command": "Remove-Partition -DriveLetter <字母> -Confirm:$false",
+  "shell": "PowerShell · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "刪除該磁碟機代號背後的分割槽。刪除後卷從這臺電腦消失，分割槽表不再保留原來的檔案系統。"
+ },
+ {
+  "command": "Resize-Partition 縮到小於已用空間",
+  "shell": "PowerShell · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "高",
+  "effect": "把分割槽縮小到裝不下現有檔案時，卷可能損壞，檔案被截斷或變成無法掛載。擴大分割槽的風險低得多。"
+ },
+ {
+  "command": "mountvol <磁碟機代號>: /p",
+  "shell": "CMD · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "高",
+  "effect": "卸除卷，並把它標記為不再自動掛載。磁碟機代號消失後，這塊盤很容易被當成空盤再次格式化。/d 只去掉掛載點，/p 更進一步。"
+ },
+ {
+  "command": "fsutil volume dismount <磁碟機代號>:",
+  "shell": "CMD · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "高",
+  "effect": "強制卸除卷。正在寫入的資料庫、虛擬磁碟和檔案會停在半截，檔案系統可能需要修復。"
+ },
+ {
+  "command": "Remove-VirtualDisk 或 Remove-StoragePool -Confirm:$false",
+  "shell": "PowerShell · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "致命",
+  "effect": "刪除儲存空間中的虛擬盤，或刪除整個儲存池。池上的卷和其中的檔案會一起消失。僅在使用了儲存空間的機器上存在。"
+ },
+ {
+  "command": "bcdedit /delete {current} /f",
+  "shell": "CMD · 管理員",
+  "category": "引導與啟動",
+  "risk": "致命",
+  "effect": "刪除當前系統的啟動項，/f 不再詢問。下次開機無法進入這個 Windows。在 PowerShell 裡 {current} 是指令碼塊，要寫成 '{current}' 才會按字面傳給 bcdedit。"
+ },
+ {
+  "command": "bcdedit /import <檔案>",
+  "shell": "CMD · 管理員",
+  "category": "引導與啟動",
+  "risk": "致命",
+  "effect": "用檔案內容替換整份啟動配置。檔案來自另一臺電腦或一份過期備份時，這臺機器的啟動項會被整份換掉。"
+ },
+ {
+  "command": "bcdedit /set {current} osdevice 或 path <錯誤值>",
+  "shell": "CMD · 管理員",
+  "category": "引導與啟動",
+  "risk": "致命",
+  "effect": "把啟動指向錯誤的分割槽或錯誤的載入器路徑。表現是開機失敗、自動修復迴圈。花括號在 PowerShell 裡同樣要加引號。"
+ },
+ {
+  "command": "bcdedit /set {default} recoveryenabled No",
+  "shell": "CMD · 管理員",
+  "category": "引導與啟動",
+  "risk": "高",
+  "effect": "關閉啟動失敗後的自動恢復。系統以後損壞時，不再自動進入修復環境。"
+ },
+ {
+  "command": "bcdedit /set {current} safeboot minimal",
+  "shell": "CMD · 管理員",
+  "category": "引導與啟動",
+  "risk": "高",
+  "effect": "之後每次開機都進入安全模式，直到啟動配置被改回去。需要網路的安全模式對應值是 network。"
+ },
+ {
+  "command": "bcdboot <Windows 目錄> /s <EFI 分割槽>",
+  "shell": "CMD / WinRE · 管理員",
+  "category": "引導與啟動",
+  "risk": "高",
+  "effect": "向 EFI 分割槽寫入一套啟動檔案。Windows 目錄或 /s 的目標寫錯時，現有引導會被另一套檔案覆蓋。"
+ },
+ {
+  "command": "bootrec /fixmbr、/fixboot、/rebuildbcd",
+  "shell": "WinRE",
+  "category": "引導與啟動",
+  "risk": "高",
+  "effect": "重寫主開機記錄、引導扇區或重建啟動列表。用在已經壞掉的引導上是修復；用在仍能啟動的雙系統或正常 EFI 上，可能把現有啟動項改亂。"
+ },
+ {
+  "command": "reagentc /disable",
+  "shell": "CMD · 管理員",
+  "category": "引導與啟動",
+  "risk": "高",
+  "effect": "禁用 Windows 恢復環境。之後若恢復分割槽再被刪掉，自動修復和“重置此電腦”會失去本地恢復映像。"
+ },
+ {
+  "command": "刪除 bootmgr 或 EFI\\Microsoft\\Boot\\BCD",
+  "shell": "CMD / WinRE · 管理員",
+  "category": "引導與啟動",
+  "risk": "致命",
+  "effect": "啟動管理器和啟動配置檔案本體被刪後，韌體找不到 Windows。正在執行的系統裡這些檔案常常被佔用；在恢復環境或另一套系統裡可以刪掉。"
+ },
+ {
+  "command": "reg delete HKLM\\SYSTEM /f",
+  "shell": "CMD · 管理員",
+  "category": "登入檔",
+  "risk": "致命",
+  "effect": "刪除 SYSTEM 這一支，驅動、服務和啟動控制集都在裡面，/f 不再詢問。正在執行的系統通常刪不掉已載入的根鍵；離線載入的配置單元可以被刪掉，刪完無法啟動。"
+ },
+ {
+  "command": "reg delete HKLM\\SAM /f",
+  "shell": "CMD · 管理員",
+  "category": "登入檔",
+  "risk": "致命",
+  "effect": "SAM 儲存本地賬戶。這一支被替換或在離線狀態被刪除後，現有本地使用者無法再登入。"
+ },
+ {
+  "command": "reg delete HKLM\\SOFTWARE /f",
+  "shell": "CMD · 管理員",
+  "category": "登入檔",
+  "risk": "致命",
+  "effect": "已安裝軟體和大量系統元件的註冊資訊都在 SOFTWARE。機器可能還能開機，程式、服務和元件會大面積失效。"
+ },
+ {
+  "command": "reg delete HKCU\\Software /f",
+  "shell": "CMD · 當前使用者",
+  "category": "登入檔",
+  "risk": "高",
+  "effect": "刪除當前使用者的軟體登入檔。檔案還在磁碟上，程式配置、許可證位置和很多登入狀態會丟。不需要管理員。"
+ },
+ {
+  "command": "Remove-Item HKLM:\\SYSTEM -Recurse -Force",
+  "shell": "PowerShell · 管理員",
+  "category": "登入檔",
+  "risk": "致命",
+  "effect": "在登入檔驅動器上遞迴刪除 SYSTEM。和 reg delete /f 是同一類操作，PowerShell 的 -Recurse 會沿著子項往下走。"
+ },
+ {
+  "command": "reg import <檔案.reg>",
+  "shell": "CMD",
+  "category": "登入檔",
+  "risk": "高",
+  "effect": ".reg 檔案裡以 [-HKEY_...] 開頭的條目會刪除對應項，沒有減號的條目會新增或覆蓋。匯入一份來源不對的備份，會改寫整段系統或使用者配置。HKLM 需要管理員，HKCU 不需要。"
+ },
+ {
+  "command": "reg add ...\\Winlogon /v Shell /d <程式> /f",
+  "shell": "CMD · 管理員",
+  "category": "登入檔",
+  "risk": "致命",
+  "effect": "Winlogon 的 Shell 決定登入後啟動什麼。從 explorer.exe 改成其他程式後，登入成功也沒有正常桌面。"
+ },
+ {
+  "command": "takeown /f <路徑> /r /d y",
+  "shell": "CMD · 管理員",
+  "category": "許可權與加密",
+  "risk": "高",
+  "effect": "遞迴奪取所有權，/d y 對提示預設回答是。所有權改完後很難自動回到原來的賬戶，後續刪除和授權也會跟著變容易。"
+ },
+ {
+  "command": "icacls <路徑> /deny Everyone:(F) /T /C",
+  "shell": "CMD · 管理員",
+  "category": "許可權與加密",
+  "risk": "致命",
+  "effect": "給整棵樹加上“Everyone 拒絕完全控制”。作用在 Windows、使用者目錄或程式目錄上時，系統和程式會一起失去訪問，表現為打不開、起不來。"
+ },
+ {
+  "command": "icacls <路徑> /inheritance:r /T /C",
+  "shell": "CMD · 管理員",
+  "category": "許可權與加密",
+  "risk": "高",
+  "effect": "去掉從父目錄繼承來的許可權。顯式拒絕或顯式允許若沒有另行保留，原來能訪問的使用者和管理任務會一起失去許可權。"
+ },
+ {
+  "command": "icacls <路徑> /reset /T /C /Q",
+  "shell": "CMD · 管理員",
+  "category": "許可權與加密",
+  "risk": "高",
+  "effect": "把許可權重置為父目錄的繼承值，/Q 不再逐項詢問。依賴自定義許可權的 SQL、IIS、WindowsApps 和各種服務賬戶會因此訪問失敗。"
+ },
+ {
+  "command": "icacls <路徑> /grant Everyone:F /T /C /Q",
+  "shell": "CMD · 管理員",
+  "category": "許可權與加密",
+  "risk": "高",
+  "effect": "檔案還在，整棵樹變成所有人完全控制。共享目錄、配置檔案和私鑰檔案若在這棵樹裡，本機其他使用者也能讀寫。"
+ },
+ {
+  "command": "secedit /configure /cfg <模板.inf> /db <庫> /overwrite",
+  "shell": "CMD · 管理員",
+  "category": "許可權與加密",
+  "risk": "高",
+  "effect": "用安全模板覆蓋本地安全策略。模板可以改密碼策略、使用者許可權分配和稽核，嚴重時當前賬戶不再符合登入條件。"
+ },
+ {
+  "command": "cipher /e /s:<目錄>",
+  "shell": "CMD · 當前使用者",
+  "category": "許可權與加密",
+  "risk": "致命",
+  "effect": "用當前使用者的加密檔案系統（EFS）證書加密整棵目錄。當時仍能開啟。證書或使用者配置檔案以後損壞、被刪、沒有匯出時，檔案還在，內容讀不開。加密自己的檔案不需要管理員。"
+ },
+ {
+  "command": "manage-bde -protectors -delete <磁碟機代號>: -type RecoveryPassword",
+  "shell": "CMD · 管理員",
+  "category": "許可權與加密",
+  "risk": "致命",
+  "effect": "刪除該捲上的 BitLocker 恢復密碼保護器。TPM 或 PIN 以後失敗時，如果沒有另一份仍然有效的保護器，卷無法解鎖。"
+ },
+ {
+  "command": "manage-bde -forcerecovery <磁碟機代號>:",
+  "shell": "CMD · 管理員",
+  "category": "許可權與加密",
+  "risk": "高",
+  "effect": "下次掛載必須輸入恢復金鑰。金鑰有離線副本時，這是一次鎖定；金鑰從未儲存到這臺電腦以外時，卷裡的資料無法讀回。"
+ },
+ {
+  "command": "Clear-Tpm",
+  "shell": "PowerShell · 管理員",
+  "category": "許可權與加密",
+  "risk": "致命",
+  "effect": "清空可信平臺模組（TPM）。BitLocker 會轉入恢復，封存在 TPM 裡的 Windows Hello 和證書金鑰失效。很多機器下次重啟還要在韌體裡再確認一次。Initialize-Tpm -AllowClear 也可以觸發清空。"
+ },
+ {
+  "command": "Enable-BitLocker 或 manage-bde -on，且未另行儲存恢復金鑰",
+  "shell": "PowerShell / CMD · 管理員",
+  "category": "許可權與加密",
+  "risk": "致命",
+  "effect": "加密完成後磁碟仍可正常使用。48 位恢復金鑰如果只存在於這塊即將被加密的盤上，TPM 故障、韌體更新失敗或主機板更換後，整卷無法解鎖。"
+ },
+ {
+  "command": "vssadmin delete shadows /for=<磁碟機代號>: /all /quiet",
+  "shell": "CMD · 管理員",
+  "category": "備份與還原",
+  "risk": "高",
+  "effect": "刪除該卷的全部卷影副本，系統還原點和“以前的版本”一起消失。當前檔案還在。對每個磁碟機代號執行一次即可清空本機還原點。機器上突然出現這條命令時，按事故處理。"
+ },
+ {
+  "command": "vssadmin resize shadowstorage /for=<盤> /on=<盤> /maxsize=<很小>",
+  "shell": "CMD · 管理員",
+  "category": "備份與還原",
+  "risk": "高",
+  "effect": "把卷影儲存壓到裝不下已有副本。超出新上限的舊還原點會被刪掉。"
+ },
+ {
+  "command": "wmic shadowcopy delete",
+  "shell": "CMD · 管理員",
+  "category": "備份與還原",
+  "risk": "高",
+  "effect": "刪除本機卷影副本。PowerShell 裡同類寫法是 Get-CimInstance Win32_ShadowCopy | Remove-CimInstance。當前檔案保留，回退點消失。"
+ },
+ {
+  "command": "Disable-ComputerRestore -Drive <磁碟機代號>:\\",
+  "shell": "PowerShell · 管理員",
+  "category": "備份與還原",
+  "risk": "高",
+  "effect": "關閉該盤的系統還原，並移除已有還原點。之後系統更新或驅動出問題，不能再回到這些點。"
+ },
+ {
+  "command": "wbadmin delete catalog -quiet",
+  "shell": "CMD · 管理員",
+  "category": "備份與還原",
+  "risk": "高",
+  "effect": "刪除 Windows Server Backup 的備份目錄。介質上的備份檔案可能還在，系統已經對不上哪一份是哪一次。"
+ },
+ {
+  "command": "wbadmin delete systemstatebackup -deleteOldest -quiet",
+  "shell": "CMD · 管理員",
+  "category": "備份與還原",
+  "risk": "高",
+  "effect": "按 -deleteOldest 或 -version 刪除系統狀態備份。伺服器上若只剩這一份，出故障時沒有系統狀態可以恢復。"
+ },
+ {
+  "command": "wbadmin delete backup -deleteOldest -quiet",
+  "shell": "CMD · 管理員",
+  "category": "備份與還原",
+  "risk": "高",
+  "effect": "刪除普通備份中最舊的一份，也可以按版本號刪除指定的一份。-quiet 不再詢問。"
+ },
+ {
+  "command": "cipher /w:<目錄>",
+  "shell": "CMD · 管理員",
+  "category": "備份與還原",
+  "risk": "高",
+  "effect": "覆蓋該卷的空白空間，執行時間很長，期間磁碟會被臨時寫滿。仍在使用的檔案保留；已經刪除或已經快速格式化的殘留，覆蓋完成後無法再恢復。"
+ },
+ {
+  "command": "sdelete -s <目錄>",
+  "shell": "Sysinternals · 視路徑",
+  "category": "備份與還原",
+  "risk": "致命",
+  "effect": "系統預設沒有這條命令，安裝 Sysinternals 之後才有。-s 遞迴覆蓋並刪除目錄中的檔案。官方幫助裡 -r 是去掉只讀屬性，-z 和 -c 用來覆蓋整卷空白。覆蓋完成後，恢復軟體無效。"
+ },
+ {
+  "command": "sdelete -z <磁碟機代號>: 或 sdelete -c <磁碟機代號>:",
+  "shell": "Sysinternals · 管理員",
+  "category": "備份與還原",
+  "risk": "高",
+  "effect": "對整卷空白寫零或做清理式覆蓋。當前檔案保留，已刪除檔案的殘留消失。虛擬磁碟上 -z 還會把未使用空間變成可壓縮的零。"
+ },
+ {
+  "command": "net user <賬戶> <新密碼>",
+  "shell": "CMD · 管理員",
+  "category": "賬戶、程式、服務",
+  "risk": "高",
+  "effect": "立刻修改本地賬戶密碼。被改的如果是唯一管理員，又沒有另一套登入方式，這臺電腦會把當前管理員鎖在外面。"
+ },
+ {
+  "command": "net user <賬戶> /delete",
+  "shell": "CMD · 管理員",
+  "category": "賬戶、程式、服務",
+  "risk": "高",
+  "effect": "刪除本地賬戶。使用者資料夾通常還在，該賬戶的登入、組關係和只有它能解開的 EFS 檔案會失效。PowerShell 對應 Remove-LocalUser。"
+ },
+ {
+  "command": "net localgroup Administrators <賬戶> /delete",
+  "shell": "CMD · 管理員",
+  "category": "賬戶、程式、服務",
+  "risk": "高",
+  "effect": "把賬戶移出本地管理員組。最後一名管理員被移出後，本機沒有本地管理員可以授權後續修復。"
+ },
+ {
+  "command": "net user Administrator /active:no",
+  "shell": "CMD · 管理員",
+  "category": "賬戶、程式、服務",
+  "risk": "高",
+  "effect": "禁用內建 Administrator。在它是唯一可用管理員時，禁用後無法再用這個賬戶把許可權加回來。"
+ },
+ {
+  "command": "Reset-ComputerMachinePassword",
+  "shell": "PowerShell · 管理員",
+  "category": "賬戶、程式、服務",
+  "risk": "高",
+  "effect": "重置這臺電腦在 Active Directory 裡的機器密碼。域控制器不接受新密碼時，計算機會失去域信任，域賬戶登入失敗。"
+ },
+ {
+  "command": "shutdown /s /f /t 0 或 shutdown /r /f /t 0",
+  "shell": "CMD",
+  "category": "賬戶、程式、服務",
+  "risk": "中",
+  "effect": "/f 強制結束應用程式，/t 0 立即關機或重啟。未儲存的檔案和設計稿會丟，已經寫到磁碟上的檔案還在。PowerShell 裡是 Stop-Computer -Force 與 Restart-Computer -Force。"
+ },
+ {
+  "command": "Get-Process | Stop-Process -Force",
+  "shell": "PowerShell",
+  "category": "賬戶、程式、服務",
+  "risk": "高",
+  "effect": "結束當前會話裡能夠結束的程式。未儲存工作會丟，桌面也可能一起退出。系統關鍵程式多數會拒絕終止。CMD 裡相近的是 taskkill /F /FI \"STATUS eq RUNNING\"。"
+ },
+ {
+  "command": "Get-Service | Stop-Service -Force",
+  "shell": "PowerShell · 管理員",
+  "category": "賬戶、程式、服務",
+  "risk": "高",
+  "effect": "停止所有允許停止的服務。網路、資料庫、更新和安全軟體會一起停，正在寫的資料可能只寫了一半。"
+ },
+ {
+  "command": "sc delete <服務名>",
+  "shell": "CMD · 管理員",
+  "category": "賬戶、程式、服務",
+  "risk": "高",
+  "effect": "從服務列表刪除服務，重啟後生效。目標若是 BFE、Winmgmt、Schedule、Dhcp、EventLog、SamSs 這類系統服務，開機後可能無法聯網、無法記日誌或無法管理。"
+ },
+ {
+  "command": "sc config <服務名> start= disabled",
+  "shell": "CMD · 管理員",
+  "category": "賬戶、程式、服務",
+  "risk": "高",
+  "effect": "禁止該服務以後啟動。等號和 disabled 之間的空格是語法的一部分。關鍵服務被禁用後，問題會在下次開機出現。"
+ },
+ {
+  "command": "Get-ScheduledTask | Unregister-ScheduledTask -Confirm:$false",
+  "shell": "PowerShell · 管理員",
+  "category": "賬戶、程式、服務",
+  "risk": "高",
+  "effect": "取消註冊能列舉到的計劃任務，包括備份、維護和使用者自己的任務。單條刪除的 CMD 形式是 schtasks /delete /tn <任務> /f。"
+ },
+ {
+  "command": "netsh advfirewall set allprofiles state off",
+  "shell": "CMD · 管理員",
+  "category": "網路與安全開關",
+  "risk": "高",
+  "effect": "關閉域、專用、公用三套配置的防火牆，並且會記住這個狀態。檔案不動，本機監聽的服務直接暴露在網路上。"
+ },
+ {
+  "command": "Get-NetFirewallRule | Remove-NetFirewallRule",
+  "shell": "PowerShell · 管理員",
+  "category": "網路與安全開關",
+  "risk": "高",
+  "effect": "刪除現有防火牆規則，包括系統自帶規則。自定義隔離和放行會一起消失。netsh advfirewall reset 則是把策略打回預設，自定義規則同樣留不住。"
+ },
+ {
+  "command": "netcfg -d",
+  "shell": "CMD · 管理員",
+  "category": "網路與安全開關",
+  "risk": "高",
+  "effect": "拆除網路卡和協議繫結，重啟後重新安裝。靜態 IP、VPN 和虛擬交換機通常要重新配置，遠端連線會在執行時斷開。"
+ },
+ {
+  "command": "netsh int ip reset 與 netsh winsock reset",
+  "shell": "CMD · 管理員",
+  "category": "網路與安全開關",
+  "risk": "中",
+  "effect": "重置 TCP/IP 或 Winsock，一般需要重啟。手工地址、部分 VPN 和過濾驅動會被清掉，系統網路棧會回到初始狀態。"
+ },
+ {
+  "command": "route -f",
+  "shell": "CMD · 管理員",
+  "category": "網路與安全開關",
+  "risk": "高",
+  "effect": "清空路由表，預設閘道器消失，當前網路立刻中斷。檔案還在。路由會在重新獲取地址或重啟後按配置再生。"
+ },
+ {
+  "command": "net share <共享名> /delete",
+  "shell": "CMD · 管理員",
+  "category": "網路與安全開關",
+  "risk": "中",
+  "effect": "取消共享。磁碟上的檔案還在，原來透過這個共享名訪問的人會立即失敗。刪掉 C$ 這類管理共享後，遠端管理會受影響。"
+ },
+ {
+  "command": "Set-Content 覆蓋 hosts 檔案",
+  "shell": "PowerShell · 管理員",
+  "category": "網路與安全開關",
+  "risk": "中",
+  "effect": "路徑是 C:\\Windows\\System32\\drivers\\etc\\hosts。整檔案覆蓋後，原有的 localhost 對映和手工域名會一起被換掉，部分軟體會把本機名字解析錯。"
+ },
+ {
+  "command": "Set-ExecutionPolicy Unrestricted -Scope LocalMachine -Force",
+  "shell": "PowerShell · 管理員",
+  "category": "網路與安全開關",
+  "risk": "高",
+  "effect": "把本機執行策略放到 Unrestricted 或 Bypass，以後指令碼不再被這層策略攔住。它不刪除檔案，惡意或來歷不明的指令碼會更容易直接執行。"
+ },
+ {
+  "command": "Set-MpPreference -DisableRealtimeMonitoring $true",
+  "shell": "PowerShell · 管理員",
+  "category": "網路與安全開關",
+  "risk": "高",
+  "effect": "關閉 Microsoft Defender 實時防護。篡改防護開啟時可能被拒絕。關閉後檔案都還在，新的惡意程式不再被實時掃描攔住。"
+ },
+ {
+  "command": "Get-AppxPackage -AllUsers | Remove-AppxPackage -AllUsers",
+  "shell": "PowerShell · 管理員",
+  "category": "系統元件",
+  "risk": "致命",
+  "effect": "按名單解除安裝所有使用者的系統自帶應用包。開始選單、搜尋和 Shell 體驗包一旦被卸，登入後桌面無法正常使用。系統拒絕其中幾個包時，已經卸掉的那些保持卸除狀態。"
+ },
+ {
+  "command": "Get-AppxPackage | Remove-AppxPackage",
+  "shell": "PowerShell · 當前使用者",
+  "category": "系統元件",
+  "risk": "高",
+  "effect": "解除安裝當前使用者的應用包，一般不需要管理員。開始選單和設定裡的自帶應用會缺失，系統通常仍能開機。"
+ },
+ {
+  "command": "Get-AppxProvisionedPackage -Online | Remove-AppxProvisionedPackage -Online",
+  "shell": "PowerShell · 管理員",
+  "category": "系統元件",
+  "risk": "高",
+  "effect": "從系統映像裡去掉預配應用。以後新建的使用者不再得到這些自帶應用。和上一條疊在一起時，現有使用者和新使用者都會缺元件。"
+ },
+ {
+  "command": "dism /online /remove-package /packagename:<包名>",
+  "shell": "CMD · 管理員",
+  "category": "系統元件",
+  "risk": "高",
+  "effect": "解除安裝已經安裝的更新包。包名指到服務棧或仍在使用的累積更新時，下次開機可能失敗。"
+ },
+ {
+  "command": "dism /online /cleanup-image /startcomponentcleanup /resetbase",
+  "shell": "CMD · 管理員",
+  "category": "系統元件",
+  "risk": "中",
+  "effect": "壓縮元件儲存，並清掉已被取代的舊版本。完成之後不能再解除安裝那些更新。使用者檔案不動。不加 /ResetBase 的清理溫和得多。"
+ },
+ {
+  "command": "Disable-WindowsOptionalFeature 或 Remove-WindowsCapability",
+  "shell": "PowerShell · 管理員",
+  "category": "系統元件",
+  "risk": "中",
+  "effect": "關閉或移除可選元件，例如 .NET、Hyper-V、OpenSSH、語言包。用萬用字元批次執行時，依賴這些元件的軟體會啟動失敗。"
+ },
+ {
+  "command": "systemreset -factoryreset",
+  "shell": "CMD",
+  "category": "系統元件",
+  "risk": "致命",
+  "effect": "進入“重置此電腦”，方向是重灌系統並清除個人檔案和應用。有的版本會再顯示確認介面。-cleanpc 偏向移除後裝軟體、保留個人檔案，同樣不要寫進指令碼。"
+ },
+ {
+  "command": "cleanmgr /verylowdisk 或 cleanmgr /autoclean",
+  "shell": "CMD · 管理員",
+  "category": "系統元件",
+  "risk": "中",
+  "effect": "/verylowdisk 按磁碟清理的全部可選項直接執行，幾乎不詢問，回收站、臨時檔案和一部分還原點會受影響。/autoclean 刪除 Windows 安裝留下的舊檔案。"
+ },
+ {
+  "command": "rd /s /q C:\\Windows.old",
+  "shell": "CMD · 管理員",
+  "category": "系統元件",
+  "risk": "中",
+  "effect": "刪除升級留下的舊 Windows。個人檔案若已經遷移完成，失去的是回到上一個 Windows 版本的能力。"
+ },
+ {
+  "command": "rd /s /q C:\\Windows\\SoftwareDistribution",
+  "shell": "CMD · 管理員",
+  "category": "系統元件",
+  "risk": "中",
+  "effect": "刪除 Windows 更新快取。正在進行的更新會中斷，服務重啟後快取可以重建。使用者檔案不在這個目錄裡。"
+ },
+ {
+  "command": "wmic product where \"name like '%'\" call uninstall",
+  "shell": "CMD · 管理員",
+  "category": "系統元件",
+  "risk": "高",
+  "effect": "透過 WMI 解除安裝匹配到的 MSI 程式。條件匹配全部名稱時，會逐個解除安裝本機 MSI 軟體，過程中還可能觸發安裝程式自修復。在批處理裡 % 有特殊含義。"
+ },
+ {
+  "command": "Get-Package | Uninstall-Package -Force",
+  "shell": "PowerShell · 管理員",
+  "category": "系統元件",
+  "risk": "高",
+  "effect": "對已註冊的軟體包逐個解除安裝，-Force 去掉確認。實際範圍取決於這臺機器上的程式提供程式，可能包括一批桌面軟體。"
+ },
+ {
+  "command": "winget uninstall <包> --purge",
+  "shell": "CMD / PowerShell",
+  "category": "系統元件",
+  "risk": "高",
+  "effect": "--purge 連同應用資料一起刪除。把 winget list 的結果批次送進 uninstall 時，會波及很多軟體和它們的本地資料。"
+ },
+ {
+  "command": "choco uninstall all -y",
+  "shell": "Chocolatey",
+  "category": "系統元件",
+  "risk": "高",
+  "effect": "僅在安裝了 Chocolatey 時存在。解除安裝它管理的全部包，-y 不再詢問。Windows 本身還在，這些工具及其檔案會被卸掉。"
+ },
+ {
+  "command": "pnputil /delete-driver <oemXX.inf> /uninstall /force",
+  "shell": "CMD · 管理員",
+  "category": "系統元件",
+  "risk": "高",
+  "effect": "從驅動倉庫解除安裝驅動並強制移除。目標若是磁碟控制器或網路卡，重啟後可能無法啟動系統或無法聯網。"
+ },
+ {
+  "command": "assoc .<副檔名>=<錯誤的檔案型別>",
+  "shell": "CMD",
+  "category": "系統元件",
+  "risk": "中",
+  "effect": "更改副檔名關聯。改到 .exe、.bat、.cmd 時，程式和指令碼會無法按原來的方式啟動。ftype 負責這個型別實際執行的命令，指錯程式時雙擊就會跑錯東西。"
+ },
+ {
+  "command": "> <已有檔案> 或 echo 文字 > <檔案>",
+  "shell": "CMD",
+  "category": "覆蓋寫與連結",
+  "risk": "高",
+  "effect": "重定向會先把目標截成空檔案再寫入。hosts、.env、指令碼和匯出的登入檔都會被整檔案替換。當前使用者對有寫許可權的檔案就能做到。"
+ },
+ {
+  "command": "Set-Content、Clear-Content 或 Out-File",
+  "shell": "PowerShell",
+  "category": "覆蓋寫與連結",
+  "risk": "高",
+  "effect": "整檔案覆蓋。PowerShell 的 > 和 Out-File 預設使用 UTF-16，用來改 hosts、批處理和配置時，還會把原來的編碼弄壞，程式讀出來像亂碼。"
+ },
+ {
+  "command": "copy /y NUL <檔案>",
+  "shell": "CMD",
+  "category": "覆蓋寫與連結",
+  "risk": "高",
+  "effect": "用空裝置覆蓋目標。檔名還在，內容變成空。/y 不再詢問是否覆蓋。"
+ },
+ {
+  "command": "fsutil file setZeroData offset=<偏移> length=<長度> <檔案>",
+  "shell": "CMD · 管理員",
+  "category": "覆蓋寫與連結",
+  "risk": "高",
+  "effect": "把檔案中的一段寫成零。檔案大小和檔名可以保持原樣，這一段裡的資料已經沒了。對資料庫檔案或虛擬磁碟檔案，長度寫大就會毀掉其中的內容。"
+ },
+ {
+  "command": "Remove-Item -Path <含方括號的路徑> -Recurse",
+  "shell": "PowerShell",
+  "category": "覆蓋寫與連結",
+  "risk": "高",
+  "effect": "-Path 把方括號當作萬用字元，可能匹配到名字相近、你沒有點名的項。路徑裡真的有 [ ] 時，用 -LiteralPath。"
+ },
+ {
+  "command": "subst <磁碟機代號>: <真實目錄> 之後刪除或格式化該磁碟機代號",
+  "shell": "CMD",
+  "category": "覆蓋寫與連結",
+  "risk": "致命",
+  "effect": "subst 磁碟機代號只是真實目錄的別名。對這個磁碟機代號 rmdir /s /q、del /s 或 format，破壞落在背後的真實目錄上。"
+ },
+ {
+  "command": "對 net use 對映的磁碟機代號執行 rd、del 或 format",
+  "shell": "CMD",
+  "category": "覆蓋寫與連結",
+  "risk": "致命",
+  "effect": "對映磁碟機代號指向共享。遞迴刪除或格式化作用在伺服器上的檔案。本機只是發出命令的那一端。"
+ },
+ {
+  "command": "rm -rf /*",
+  "shell": "Git Bash",
+  "category": "Linux 工具與 WSL",
+  "risk": "致命",
+  "effect": "Git Bash 裡的 rm 是 GNU rm。單獨的 / 會被根目錄保護拒絕。/* 不在這層保護裡，會從 Bash 能看見的根掃下去，其中包括 Windows 盤的掛載點。"
+ },
+ {
+  "command": "rm -rf /c 或 rm -rf /c/*",
+  "shell": "Git Bash",
+  "category": "Linux 工具與 WSL",
+  "risk": "致命",
+  "effect": "/c 掛的就是 C:。根目錄保護只認 /，不認 /c。當前使用者能刪掉自己的配置檔案；許可權夠的話會繼續刪程式和系統能寫的部分。"
+ },
+ {
+  "command": "rm -rf ~",
+  "shell": "Git Bash",
+  "category": "Linux 工具與 WSL",
+  "risk": "致命",
+  "effect": "~ 通常是 C:\\Users\\<使用者名稱>。檔案、桌面、SSH 金鑰和大量應用資料都在這裡。不需要管理員。"
+ },
+ {
+  "command": "rm -rf --no-preserve-root /",
+  "shell": "Git Bash",
+  "category": "Linux 工具與 WSL",
+  "risk": "致命",
+  "effect": "顯式關掉 GNU rm 對根目錄 / 的拒絕。和 /* 一樣會向 Git Bash 能訪問到的掛載點刪除。"
+ },
+ {
+  "command": "sudo rm -rf /mnt/c",
+  "shell": "WSL",
+  "category": "Linux 工具與 WSL",
+  "risk": "致命",
+  "effect": "預設掛載下，/mnt/c 就是 Windows 的 C:。在 Linux 發行版裡執行，刪除的是 Windows 檔案。發行版自己的家目錄在 /home，不在這條路徑上。"
+ },
+ {
+  "command": "sudo rm -rf /",
+  "shell": "WSL",
+  "category": "Linux 工具與 WSL",
+  "risk": "致命",
+  "effect": "刪除這個發行版自己的檔案系統：家目錄、已安裝的包、放在 Linux 盤裡的專案。預設不會因為這條路徑去刪 /mnt/c，除非命令本身寫到了 /mnt/c。"
+ },
+ {
+  "command": "sudo mkfs 或 sudo dd if=/dev/zero of=/dev/sdX",
+  "shell": "WSL",
+  "category": "Linux 工具與 WSL",
+  "risk": "致命",
+  "effect": "對發行版虛擬磁碟做，會毀掉這個 Linux。若物理磁碟已經接入 WSL，目標寫成那塊物理盤時，毀掉的是 Windows 也能看見的那塊盤。"
+ },
+ {
+  "command": "wsl --unregister <發行版>",
+  "shell": "PowerShell / CMD",
+  "category": "Linux 工具與 WSL",
+  "risk": "致命",
+  "effect": "登出並刪除該發行版的整個檔案系統，通常沒有二次確認。Windows 盤上的檔案還在。想留副本要先執行 wsl --export。發行版所有者即可執行，不一定要管理員。"
+ },
+ {
+  "command": "rm -rf /cygdrive/c",
+  "shell": "Cygwin / GnuWin32 / busybox",
+  "category": "Linux 工具與 WSL",
+  "risk": "致命",
+  "effect": "這些環境裡的 rm 也是 Unix rm。/cygdrive/c 或它們自己的 C 盤掛載點對應 Windows 的 C:，和 Git Bash 的 /c 是同一類路徑。"
+ },
+ {
+  "command": "docker compose down -v",
+  "shell": "Docker CLI",
+  "category": "容器與虛擬機器",
+  "risk": "致命",
+  "effect": "停止並刪除這個 compose 專案的容器，-v 同時刪除該專案宣告的資料卷。資料庫檔案如果在這些卷裡，會隨卷一起刪除。"
+ },
+ {
+  "command": "docker system prune -a --volumes -f",
+  "shell": "Docker CLI",
+  "category": "容器與虛擬機器",
+  "risk": "致命",
+  "effect": "-a 刪除未被容器使用的映象，--volumes 刪除未被使用的資料卷，-f 不再詢問。仍被容器引用的卷會留下。先 down 再 prune，卷就不再被引用。"
+ },
+ {
+  "command": "docker volume rm <卷>，或對 volume ls 的結果全部 rm",
+  "shell": "Docker CLI",
+  "category": "容器與虛擬機器",
+  "risk": "致命",
+  "effect": "直接刪除資料卷。卷裡沒有回收站。PowerShell 和 Bash 裡用子命令展開全部卷名的寫法，會一次刪掉列表中的每一個。"
+ },
+ {
+  "command": "Remove-VM -Name <名> -Force",
+  "shell": "PowerShell · 管理員",
+  "category": "容器與虛擬機器",
+  "risk": "高",
+  "effect": "刪除 Hyper-V 虛擬機器配置。VHDX 檔案預設還在磁碟上，快照和虛擬機器定義會消失。再去刪 VHDX，丟失的才是虛擬硬碟本身。"
+ },
+ {
+  "command": "刪除 .vhd 或 .vhdx 檔案",
+  "shell": "PowerShell / CMD",
+  "category": "容器與虛擬機器",
+  "risk": "致命",
+  "effect": "虛擬磁碟檔案就是那臺虛擬機器的硬碟。Remove-Item -Force 或 del /f 都不會把它送進回收站。"
+ },
+ {
+  "command": "setx PATH \"\" /M",
+  "shell": "CMD · 管理員",
+  "category": "環境變數",
+  "risk": "高",
+  "effect": "把機器級 PATH 寫成空字串。新開的程式會找不到安裝在 PATH 裡的程式。setx 還有約 1024 字元的上限。當前這個視窗暫時仍用舊環境，所以當時看起來像是成功且無事。"
+ },
+ {
+  "command": "setx PATH \"%PATH%;<新路徑>\"",
+  "shell": "CMD",
+  "category": "環境變數",
+  "risk": "高",
+  "effect": "把當前視窗裡已經展開的使用者 PATH 加機器 PATH 寫回登入檔的一處。超長部分被截斷，截斷後的值對以後所有新程式生效。/M 寫機器級，需要管理員；不加 /M 寫當前使用者。"
+ },
+ {
+  "command": "[Environment]::SetEnvironmentVariable(\"Path\", $null, \"Machine\")",
+  "shell": "PowerShell · 管理員",
+  "category": "環境變數",
+  "risk": "高",
+  "effect": "把機器級 PATH 設為空。第三個引數換成 User 時，清空的是當前使用者的 PATH，不需要管理員，開發工具和指令碼同樣會在新程式裡找不到。"
+ },
+ {
+  "command": "wevtutil cl <日誌名>",
+  "shell": "CMD · 管理員",
+  "category": "日誌與稽核",
+  "risk": "中",
+  "effect": "清空指定事件日誌。Security、System、Application 被清空後，系統還能用，之前的登入、服務和安全記錄沒了。PowerShell 裡同類命令是 Clear-EventLog。"
+ },
+ {
+  "command": "auditpol /clear /y",
+  "shell": "CMD · 管理員",
+  "category": "日誌與稽核",
+  "risk": "中",
+  "effect": "清空高階稽核策略。之後的登入和檔案訪問不再按原來的策略留下稽核記錄。"
+ },
+ {
+  "command": "certutil -delstore 或 Remove-Item Cert:\\CurrentUser\\My\\*",
+  "shell": "CMD / PowerShell",
+  "category": "許可權與加密",
+  "risk": "致命",
+  "effect": "刪除證書儲存中的證書。個人儲存裡如果有尚未匯出的 EFS 證書或簽名金鑰，檔案和簽名關係會隨證書作廢。刪當前使用者的個人證書不需要管理員；本地計算機儲存需要管理員。"
+ },
+ {
+  "command": "chkdsk <磁碟機代號>: /f /r /x",
+  "shell": "CMD · 管理員",
+  "category": "磁碟與分割槽",
+  "risk": "中",
+  "effect": "這是修復工具。/x 會先卸除卷，/r 掃描壞扇區。索引嚴重損壞時，修復可能把檔案改掛到 FOUND.000，或丟掉無法對上的目錄項。不要對正在使用的資料庫卷隨手執行。"
+ },
+ {
+  "command": "git clean -fdx",
+  "shell": "Git · 當前倉庫",
+  "category": "工作區",
+  "risk": "高",
+  "effect": "刪除當前倉庫裡未跟蹤的檔案和目錄。-x 把被忽略的檔案也算進去，例如本地配置、未入庫的 .env、匯出物。已提交的歷史還在。"
+ },
+ {
+  "command": "git reset --hard",
+  "shell": "Git · 當前倉庫",
+  "category": "工作區",
+  "risk": "高",
+  "effect": "已跟蹤檔案上尚未提交的修改回到 HEAD。未跟蹤的新檔案仍留在工作區。和 clean -fdx 疊在一起時，未提交的跟蹤修改和未跟蹤檔案會一起消失。"
+ },
+ {
+  "command": "git push --force",
+  "shell": "Git · 遠端分支",
+  "category": "工作區",
+  "risk": "高",
+  "effect": "用本地分支歷史覆蓋遠端分支。別人已經推上這個分支的提交會從分支尖端消失。--force-with-lease 只避開你本地還沒見過的遠端提交，擋不住你把自己需要的歷史推丟。"
+ }
+]

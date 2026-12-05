@@ -1,0 +1,99 @@
+name: controller
+
+# 控制端 (Electron) — unit tests + NSIS installers for Windows x64 and ARM64.
+# Push a tag controller-v<version> to publish the installers as a GitHub Release.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['controller-v*']
+    paths: ['controller/**', 'components/**', '.github/workflows/controller.yml']
+  pull_request:
+    paths: ['controller/**', 'components/**', '.github/workflows/controller.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: controller-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: controller
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: controller/package-lock.json
+      - run: npm ci
+      - run: npm test
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-2025 }
+          - { arch: arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: controller
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: controller/package-lock.json
+      - run: npm ci
+      - name: Unit tests (Windows)
+        run: npm test
+      - name: Check koffi loads on this architecture
+        run: node -e "const k=require('koffi');const u=k.load('user32.dll');console.log('koffi',k.version||'',process.arch,typeof u.func)"
+      - name: Download and verify RustDesk, copy manifest
+        run: node scripts/prepare-resources.js --arch ${{ matrix.arch }}
+      - name: Build NSIS installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win nsis --${{ matrix.arch }} --publish never
+      - name: Checksums
+        run: |
+          Get-ChildItem dist -Filter *.exe | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)" | Tee-Object -FilePath "dist/$($_.Name).sha256"
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: controller-${{ matrix.arch }}
+          path: |
+            controller/dist/*.exe
+            controller/dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/controller-v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: controller-*
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          body: |
+            售後 AI 控制中心（控制端）Windows installers — per-user, no administrator rights needed.
+            - x64: AfterSaleController-*-x64-setup.exe
+            - ARM64: AfterSaleController-*-arm64-setup.exe
+            Bundles the official, unmodified RustDesk 1.5.3 (AGPL-3.0, source: https://github.com/rustdesk/rustdesk/tree/1.5.3).

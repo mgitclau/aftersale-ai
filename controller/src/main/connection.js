@@ -1,0 +1,476 @@
+'use strict';
+// One customer tab = one Connection (contract §4). Owns: the tunnel port, the /__as/v1 session,
+// 5 s status polling, the embedded RustDesk remote window and the OpenCode WebContentsView.
+
+const { EventEmitter } = require('events');
+const { WebContentsView, BrowserWindow, session: electronSession, shell } = require('electron');
+const { call, findFreePort } = require('./net');
+const rdConfig = require('./rustdesk/config');
+
+const STEPS = ['建立 Agent 通道（RustDesk 隧道）', '開始遠端協助', '開啟遠端畫面', '送出模型 API 與設定'];
+const PORT_BASE = 47400;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let partitionSeq = 0;
+
+class Connection extends EventEmitter {
+  // ctx: { app, store, rustdesk (RustDeskManager|null), direct (dev: port number|null), win (BrowserWindow),
+  //        log(fn), agentConfig() → AgentConfig|null, serverConfig() → {host,relay,key}, usedPorts() → number[],
+  //        otherTunnels() → [{id,password}], controllerVersion }
+  constructor(ctx, { rid, password, name }) {
+    super();
+    this.ctx = ctx;
+    this.rid = rid;
+    this.password = password; // memory only (contract §4)
+    this.name = name || '';
+    this.state = 'connecting'; // connecting | connected | lost | closed | failed
+    this.step = 0;
+    this.error = null;
+    this.port = null;
+    this.token = null;
+    this.heartbeatMs = 5000;
+    this.info = null;
+    this.status = null;
+    this.statusAt = null;
+    this.fails = 0;
+    this.noApi = false;
+    this.configPushed = false;
+    this.configError = null;
+    this.remote = { hwnd: 0, state: 'none', error: null }; // none | opening | embedded | separate | failed | dev
+    this.view = null;
+    this.viewState = 'none'; // none | pairing | loading | ready | failed
+    this.viewError = null;
+    this.partition = null;
+    this.oc = { active: [], pending: 0, probedAt: 0 };
+    this.logId = null;
+    this.cancelled = false;
+    this.updating = null;
+    this.layout = null;
+    this.popouts = new Set();
+  }
+
+  log(m) { this.ctx.log(`[${this.rid}] ${m}`); }
+  changed() { this.emit('changed', this.snapshot()); }
+
+  snapshot() {
+    const st = this.status;
+    return {
+      rid: this.rid, name: this.name, state: this.state, step: this.step, steps: STEPS, error: this.error,
+      port: this.port, info: this.info, status: st, statusAt: this.statusAt,
+      noApi: this.noApi, configPushed: this.configPushed, configError: this.configError,
+      remote: { state: this.remote.state, error: this.remote.error },
+      view: { state: this.viewState, error: this.viewError },
+      oc: { running: this.oc.active.length > 0, pending: this.oc.pending },
+      updating: this.updating
+    };
+  }
+
+  async api(method, p, body, timeout) {
+    return call(this.port, method, p, { token: this.token, body, timeout });
+  }
+
+  // ---------- connect (contract §4) ----------
+  async connect() {
+    const rd = this.ctx.rustdesk;
+    try {
+      // 1–4: tunnel
+      this.step = 0; this.changed();
+      if (this.ctx.direct) {
+        this.port = this.ctx.direct(this.rid);
+      } else {
+        rdConfig.ensureServer(this.ctx.serverConfig());
+        rdConfig.ensureLocalOptions();
+        let prefer = null;
+        try { prefer = rdConfig.readPeerPort(this.rid); } catch (_) {}
+        if (prefer && (prefer < PORT_BASE || prefer > PORT_BASE + 600)) prefer = null;
+        this.port = await findFreePort(PORT_BASE, this.ctx.usedPorts(), prefer);
+        rdConfig.writePeer(this.rid, this.port, {});
+        rd.startJanitor();
+        rd.portForward(this.rid, this.password);
+      }
+      this.log('tunnel port ' + this.port);
+      const deadline = Date.now() + 60000;
+      for (;;) {
+        if (this.cancelled) throw new Error('已取消');
+        try {
+          const r = await call(this.port, 'GET', '/info', { timeout: 6000 });
+          if (r.status === 200 && r.json && r.json.product === 'aftersale-controlled') { this.info = r.json; break; }
+        } catch (_) {}
+        if (Date.now() > deadline) throw new Error('連線失敗：請確認 ID 與密碼，或客戶程式是否開著');
+        await sleep(1000);
+      }
+      if (this.info.machineName && !this.name) this.name = this.info.machineName;
+
+      // 5: session
+      this.step = 1; this.changed();
+      const r = await call(this.port, 'POST', '/session/open', { body: { staffName: this.ctx.staffName(), controllerVersion: this.ctx.controllerVersion }, timeout: 10000 });
+      if (r.status === 409) throw new Error('這台電腦正在接受其他客服的協助，請稍後再試');
+      if (r.status !== 200 || !r.json || !r.json.token) throw new Error(`開始遠端協助失敗（${r.status}）`);
+      this.token = r.json.token;
+      this.heartbeatMs = Math.min(Math.max(Number(r.json.heartbeatMs) || 5000, 2000), 10000);
+      this.state = 'connected';
+      this.logId = this.ctx.store.logConnectionStart(this.rid);
+      this.startPolling();
+
+      // 6: remote screen (do not fail the whole connection when only the window is missing)
+      this.step = 2; this.changed();
+      this.openRemote();
+
+      // 7: model API + settings
+      this.step = 3; this.changed();
+      await this.pushConfig();
+      this.step = 4; this.changed();
+      return true;
+    } catch (e) {
+      this.log('connect failed: ' + e.message);
+      this.error = e.message;
+      const wasConnected = this.state === 'connected';
+      await this.teardown({ closeSession: wasConnected });
+      this.state = 'failed';
+      this.changed();
+      return false;
+    }
+  }
+
+  async openRemote() {
+    const rd = this.ctx.rustdesk;
+    if (this.ctx.direct || !rd) { this.remote = { hwnd: 0, state: 'dev', error: null }; this.changed(); return; }
+    this.remote = { hwnd: 0, state: 'opening', error: null }; this.changed();
+    try {
+      rd.connect(this.rid, this.password);
+      const w = await rd.waitWindow('remote', this.rid, 45000, () => this.state !== 'connected');
+      if (this.state !== 'connected') { if (w) rd.closeRemote(w.hwnd); return; }
+      if (!w) throw new Error('遠端畫面視窗沒有出現');
+      this.remote.hwnd = w.hwnd;
+      if (this.ctx.embedMode() === 'separate') {
+        this.remote.state = 'separate';
+      } else {
+        rd.attach(w.hwnd, this.ctx.parentHwnd());
+        this.remote.state = 'embedded';
+      }
+      this.log('remote window ' + w.hwnd + ' ' + this.remote.state);
+      this.changed();
+      this.ctx.relayout();
+    } catch (e) {
+      this.remote = { hwnd: 0, state: 'failed', error: e.message };
+      this.changed();
+    }
+  }
+
+  async reopenRemote() {
+    if (this.state !== 'connected') return;
+    const rd = this.ctx.rustdesk;
+    if (rd && this.remote.hwnd) await rd.closeRemote(this.remote.hwnd);
+    await this.openRemote();
+  }
+
+  // ---------- agent config (PRD 2.3) ----------
+  async pushConfig() {
+    if (this.state !== 'connected') return;
+    const cfg = this.ctx.agentConfig();
+    if (!cfg) { this.noApi = true; this.changed(); return; }
+    this.noApi = false;
+    try {
+      const r = await this.api('PUT', '/agent/config', cfg, 15000);
+      if (r.status !== 200) throw new Error(`送出設定失敗（${r.status}）${r.json && r.json.error ? '：' + r.json.error : ''}`);
+      this.configPushed = true; this.configError = null;
+      this.destroyView(); // the agent restarts with the new config
+    } catch (e) {
+      this.configError = e.message;
+    }
+    this.changed();
+  }
+
+  async agentAction(kind) {
+    if (this.state !== 'connected') return { ok: false, message: '未連線' };
+    try {
+      let r;
+      if (kind === 'update') {
+        const version = this.ctx.targetVersion();
+        r = await this.api('POST', '/agent/update', { version }, 15000);
+        if (r.status === 200) { this.updating = version; this.destroyView(); }
+      } else if (kind === 'start') {
+        r = await this.api('POST', '/agent/start', {}, 15000);
+      } else if (kind === 'stop') {
+        r = await this.api('POST', '/agent/stop', {}, 15000);
+        if (r.status === 200) this.destroyView();
+      } else if (kind === 'config') {
+        await this.pushConfig();
+        return { ok: !this.configError, message: this.configError };
+      }
+      this.changed();
+      if (r && r.status === 200) return { ok: true };
+      return { ok: false, message: (r && r.json && r.json.error) || `失敗（${r && r.status}）` };
+    } catch (e) {
+      return { ok: false, message: e.message };
+    }
+  }
+
+  // ---------- status polling (heartbeat) ----------
+  startPolling() {
+    this.stopPolling();
+    const tick = async () => {
+      if (this.state !== 'connected') return;
+      try {
+        const r = await this.api('GET', '/status', undefined, 6000);
+        if (r.status === 401) {
+          await this.reopenSession();
+        } else if (r.status === 200 && r.json) {
+          this.fails = 0;
+          this.onStatus(r.json);
+        } else {
+          throw new Error('status ' + r.status);
+        }
+      } catch (e) {
+        this.fails++;
+        this.log('status failed (' + this.fails + '): ' + e.message);
+        if (this.fails >= 3) { this.lost(); return; }
+        this.changed();
+      }
+      if (this.state === 'connected') this.pollTimer = setTimeout(tick, this.heartbeatMs);
+    };
+    this.pollTimer = setTimeout(tick, 200);
+  }
+
+  stopPolling() {
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    this.pollTimer = null;
+  }
+
+  // Our session timed out on the customer side (it deleted the model config); start a new one.
+  async reopenSession() {
+    const r = await call(this.port, 'POST', '/session/open', { body: { staffName: this.ctx.staffName(), controllerVersion: this.ctx.controllerVersion }, timeout: 8000 });
+    if (r.status !== 200 || !r.json || !r.json.token) throw new Error('session reopen ' + r.status);
+    this.token = r.json.token;
+    this.log('session reopened');
+    this.destroyView();
+    await this.pushConfig();
+  }
+
+  onStatus(st) {
+    const prev = this.status;
+    this.status = st;
+    this.statusAt = Date.now();
+    const a = st.agent || {};
+    if (this.updating && a.version === this.updating && a.state === 'running') this.updating = null;
+    if (this.updating && a.state === 'error') this.updating = null;
+    if (a.state === 'running') {
+      if (this.viewState === 'none' || this.viewState === 'failed') this.openView();
+    } else if (prev && prev.agent && prev.agent.state === 'running' && this.view) {
+      this.destroyView();
+    }
+    this.ctx.onStatus(this);
+    this.changed();
+  }
+
+  // ---------- OpenCode web UI (research/opencode.md "在 Electron 裡嵌入") ----------
+  async openView() {
+    if (this.viewState === 'pairing' || this.viewState === 'loading') return;
+    this.viewState = 'pairing'; this.viewError = null; this.changed();
+    try {
+      const r = await this.api('POST', '/agent/pair', {}, 15000);
+      if (r.status !== 200 || !r.json || !r.json.path) throw new Error(`配對失敗（${r.status}）`);
+      if (this.state !== 'connected') return;
+      this.createView();
+      this.viewState = 'loading'; this.changed();
+      await this.view.webContents.loadURL(`http://127.0.0.1:${this.port}${r.json.path}`);
+      this.viewState = 'ready'; this.changed();
+      this.ctx.relayout();
+      this.startProbe();
+    } catch (e) {
+      this.log('view: ' + e.message);
+      this.destroyView();
+      this.viewState = 'failed'; this.viewError = e.message;
+      this.changed();
+    }
+  }
+
+  origin() { return `http://127.0.0.1:${this.port}`; }
+
+  createView() {
+    this.destroyView();
+    this.partition = `oc-${this.rid}-${++partitionSeq}`; // no "persist:" → in-memory only
+    const ses = electronSession.fromPartition(this.partition);
+    ses.setPermissionRequestHandler((wc, perm, cb) => cb(perm === 'clipboard-sanitized-write'));
+    ses.setPermissionCheckHandler((wc, perm) => perm === 'clipboard-sanitized-write');
+    const view = new WebContentsView({
+      webPreferences: { partition: this.partition, contextIsolation: true, sandbox: true, nodeIntegration: false, spellcheck: false }
+    });
+    view.setBackgroundColor('#0d1219');
+    const wc = view.webContents;
+    const origin = this.origin();
+    wc.setWindowOpenHandler(({ url }) => {
+      if (url.startsWith(origin + '/')) this.popout(url);
+      else if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+      return { action: 'deny' };
+    });
+    wc.on('will-navigate', (e, url) => {
+      if (!url.startsWith(origin + '/') && url !== origin) { e.preventDefault(); if (/^https?:\/\//i.test(url)) shell.openExternal(url); }
+    });
+    wc.on('render-process-gone', () => { this.viewState = 'failed'; this.viewError = 'Agent 介面意外關閉'; this.changed(); });
+    wc.on('context-menu', (e, params) => this.ctx.contextMenu(wc, params));
+    view.setVisible(false);
+    this.ctx.win.contentView.addChildView(view);
+    this.view = view;
+  }
+
+  destroyView() {
+    this.stopProbe();
+    if (this.view) {
+      try { this.ctx.win.contentView.removeChildView(this.view); } catch (_) {}
+      try { this.view.webContents.close(); } catch (_) {}
+      this.view = null;
+    }
+    for (const w of this.popouts) { try { w.close(); } catch (_) {} }
+    this.popouts.clear();
+    if (this.partition) {
+      const p = this.partition;
+      electronSession.fromPartition(p).clearStorageData().catch(() => {});
+      this.partition = null;
+    }
+    if (this.viewState !== 'none') { this.viewState = 'none'; this.oc = { active: [], pending: 0, probedAt: 0 }; }
+  }
+
+  reloadView() {
+    this.destroyView();
+    this.changed();
+    if (this.status && this.status.agent && this.status.agent.state === 'running') this.openView();
+  }
+
+  popout(url) {
+    if (!this.partition) return;
+    const w = new BrowserWindow({
+      width: 1100, height: 800, title: `Agent — ${this.name || this.rid}`, backgroundColor: '#0d1219', autoHideMenuBar: true,
+      webPreferences: { partition: this.partition, contextIsolation: true, sandbox: true, nodeIntegration: false }
+    });
+    const origin = this.origin();
+    w.webContents.setWindowOpenHandler(({ url: u }) => { if (/^https?:\/\//i.test(u) && !u.startsWith(origin)) shell.openExternal(u); return { action: 'deny' }; });
+    w.webContents.on('will-navigate', (e, u) => { if (!u.startsWith(origin)) { e.preventDefault(); if (/^https?:\/\//i.test(u)) shell.openExternal(u); } });
+    w.on('closed', () => this.popouts.delete(w));
+    this.popouts.add(w);
+    w.loadURL(url || origin + '/');
+  }
+
+  // Agent 執行中 / 待你確認: asked from inside the OpenCode page (same origin, its own cookie).
+  startProbe() {
+    this.stopProbe();
+    const run = async () => {
+      if (!this.view || this.viewState !== 'ready') return;
+      const js = `(async () => {
+        const j = async u => { try { const r = await fetch(u, { credentials: 'same-origin', cache: 'no-store' }); return r.ok ? await r.json() : null; } catch (e) { return null; } };
+        const a = await j('/api/session/active');
+        const ids = a && a.data && typeof a.data === 'object' ? Object.keys(a.data) : [];
+        let pending = 0;
+        for (const id of ids) {
+          const p = await j('/api/session/' + encodeURIComponent(id) + '/permission');
+          if (p && Array.isArray(p.data)) pending += p.data.length;
+          const f = await j('/api/session/' + encodeURIComponent(id) + '/form');
+          if (f && Array.isArray(f.data)) pending += f.data.length;
+        }
+        return { ok: !!a, ids, pending };
+      })()`;
+      try {
+        const res = await Promise.race([this.view.webContents.executeJavaScript(js, true), sleep(5000).then(() => null)]);
+        if (res && res.ok) {
+          const before = JSON.stringify([this.oc.active, this.oc.pending]);
+          this.oc = { active: res.ids, pending: res.pending, probedAt: Date.now() };
+          if (before !== JSON.stringify([this.oc.active, this.oc.pending])) {
+            this.changed();
+            if (res.pending > 0) this.ctx.onPending(this);
+          }
+        }
+      } catch (_) {}
+    };
+    this.probeTimer = setInterval(run, 2500);
+    run();
+  }
+
+  stopProbe() {
+    if (this.probeTimer) clearInterval(this.probeTimer);
+    this.probeTimer = null;
+  }
+
+  async interruptAgent() {
+    if (!this.view || this.viewState !== 'ready') return { ok: false };
+    const js = `(async () => {
+      const r = await fetch('/api/session/active', { credentials: 'same-origin' }); const a = r.ok ? await r.json() : null;
+      const ids = a && a.data ? Object.keys(a.data) : [];
+      for (const id of ids) { try { await fetch('/api/session/' + encodeURIComponent(id) + '/interrupt', { method: 'POST', credentials: 'same-origin' }); } catch (e) {} }
+      return ids.length;
+    })()`;
+    try {
+      const n = await Promise.race([this.view.webContents.executeJavaScript(js, true), sleep(6000).then(() => -1)]);
+      this.oc.active = [];
+      this.changed();
+      return { ok: n >= 0, count: n };
+    } catch (e) { return { ok: false, message: e.message }; }
+  }
+
+  // ---------- native placement ----------
+  applyLayout(l) {
+    this.layout = l;
+    const active = l && l.page === 'work' && l.activeRid === this.rid && !l.overlay;
+    // Agent view
+    if (this.view) {
+      const r = active && !l.popover && !l.big && l.agentRect && this.viewState === 'ready' ? l.agentRect : null;
+      if (r) { this.view.setBounds(r); this.view.setVisible(true); } else this.view.setVisible(false);
+    }
+    // RustDesk window
+    const rd = this.ctx.rustdesk;
+    if (rd && this.remote.hwnd && this.remote.state === 'embedded') {
+      const css = active ? (l.big ? l.bigRect : l.remoteRect) : null;
+      if (css) rd.place(this.remote.hwnd, this.ctx.toPhysical(css), { interactive: !!l.big });
+      else rd.hideEmbedded(this.remote.hwnd);
+    }
+  }
+
+  focusRemote() {
+    const rd = this.ctx.rustdesk;
+    if (rd && this.remote.hwnd) rd.focus(this.remote.hwnd);
+  }
+
+  fileTransfer() {
+    if (this.state !== 'connected') return { ok: false, message: '未連線' };
+    if (this.ctx.direct || !this.ctx.rustdesk) return { ok: false, message: '開發模式沒有 RustDesk' };
+    this.ctx.rustdesk.fileTransfer(this.rid, this.password);
+    return { ok: true };
+  }
+
+  // ---------- disconnect / lost ----------
+  async teardown({ closeSession }) {
+    this.stopPolling();
+    this.destroyView();
+    if (closeSession && this.token) {
+      try { await this.api('POST', '/session/close', {}, 2500); } catch (_) {}
+    }
+    this.token = null;
+    const rd = this.ctx.rustdesk;
+    if (rd && !this.ctx.direct) {
+      if (this.remote.hwnd) await rd.closeRemote(this.remote.hwnd);
+      try { rd.closeFileTransfer(this.rid); } catch (_) {}
+      await rd.closeTunnels(this.ctx.otherTunnels(this));
+    }
+    this.remote = { hwnd: 0, state: 'none', error: null };
+    if (this.logId) { this.ctx.store.logConnectionEnd(this.logId); this.logId = null; }
+    this.ctx.relayout();
+  }
+
+  async lost() {
+    if (this.state !== 'connected') return;
+    this.state = 'lost';
+    this.error = '連線中斷';
+    this.changed();
+    await this.teardown({ closeSession: false });
+    this.changed();
+  }
+
+  async disconnect() {
+    this.cancelled = true;
+    const was = this.state;
+    this.state = 'closed';
+    this.changed();
+    await this.teardown({ closeSession: was === 'connected' });
+    this.changed();
+  }
+}
+
+module.exports = { Connection, STEPS };

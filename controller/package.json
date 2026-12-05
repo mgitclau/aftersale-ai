@@ -1,0 +1,85 @@
+{
+  "name": "aftersale-controller",
+  "productName": "售後 AI 控制中心",
+  "version": "3.2.1",
+  "description": "AfterSale AI controller (控制端) for support staff",
+  "author": "AfterSale",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "mock": "node dev/mock-controlled.js",
+    "test": "node --test test/",
+    "prepare-resources": "node scripts/prepare-resources.js",
+    "dist": "node scripts/prepare-resources.js && electron-builder --win nsis --publish never",
+    "icon": "node scripts/make-icon.js"
+  },
+  "dependencies": {
+    "koffi": "3.3.8"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.1"
+  },
+  "build": {
+    "appId": "com.aftersale.controller",
+    "productName": "售後 AI 控制中心",
+    "executableName": "AfterSaleController",
+    "artifactName": "AfterSaleController-${version}-${arch}-setup.${ext}",
+    "copyright": "AfterSale",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "!**/*.map"
+    ],
+    "extraResources": [
+      {
+        "from": "vendor/manifest.json",
+        "to": "manifest.json"
+      },
+      {
+        "from": "vendor/rustdesk/${arch}",
+        "to": "rustdesk"
+      },
+      {
+        "from": "vendor/licenses",
+        "to": "licenses"
+      }
+    ],
+    "asarUnpack": [
+      "node_modules/koffi/**",
+      "node_modules/@koromix/**"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis"
+        }
+      ],
+      "icon": "assets/icon.ico",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "售後 AI 控制中心",
+      "uninstallDisplayName": "售後 AI 控制中心",
+      "language": "1028",
+      "installerLanguages": [
+        "zh_TW"
+      ],
+      "deleteAppDataOnUninstall": false
+    },
+    "npmRebuild": false,
+    "nodeGypRebuild": false
+  }
+}
