@@ -5,7 +5,7 @@
    Usage (PowerShell 5.1): .\controlled-vm-test.ps1 -Pw <8-digit password shown in the UI> -Key <model API key>
           -Steps 'tunnel,open,config,pair,proxy,direct,restore,ws,chat,close'
    The API key is only sent in the HTTP body to the controlled program; never store it in a file. #>
-param([string]$Pw, [string]$Key, [int]$P = 47401, [string]$Steps = 'tunnel,open,config,pair,proxy,chat,close', [int]$Danger = 1200)
+param([string]$Pw, [string]$Key, [int]$P = 47401, [string]$Steps = 'tunnel,open,config,pair,proxy,chat,close', [int]$Danger = 1200, [switch]$PfElevated)
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $OutputEncoding = New-Object Text.UTF8Encoding $false   # UTF-8 (no BOM) when piping to curl.exe
@@ -34,9 +34,12 @@ if ($Steps -match 'tunnel') {
   New-Item -ItemType Directory -Force "$cfg\peers" | Out-Null
   $peer = "port_forwards = [[$P, '127.0.0.1', 47321]]`n`n[options]`nalias = 'AS-$id'`nhide-toolbar = 'Y'`n`n[info]`nusername = ''`nhostname = ''`nplatform = 'Windows'`n"
   [IO.File]::WriteAllText("$cfg\peers\$id.toml", $peer, $utf8)
-  powershell -NoProfile -ExecutionPolicy Bypass -File C:\research\rustdesk\runi.ps1 -Name ctlpf -Exe $inner -Arguments "--port-forward $id --password $Pw" | Out-Null
+  # The RustDesk CLI forwards to the running instance with WM_COPYDATA; UIPI blocks that when the
+  # controlled program (and so RustDesk) runs elevated -> then the CLI must run elevated too.
+  if ($PfElevated) { powershell -NoProfile -ExecutionPolicy Bypass -File C:\research\ctl\runi2.ps1 -Name ctlpf -Exe $inner -Arguments "--port-forward $id --password $Pw" -Highest | Out-Null }
+  else { powershell -NoProfile -ExecutionPolicy Bypass -File C:\research\rustdesk\runi.ps1 -Name ctlpf -Exe $inner -Arguments "--port-forward $id --password $Pw" | Out-Null }
   $t0 = Get-Date
-  for ($i = 0; $i -lt 60; $i++) { $r = Call GET '/__as/v1/info' $null ''; if ($r.code -eq '200') { break }; Start-Sleep 1 }
+  for ($i = 0; $i -lt 30; $i++) { $r = Call GET '/__as/v1/info' $null '' 5; if ($r.code -eq '200') { break }; Start-Sleep 1 }
   "tunnel info after $([int]((Get-Date)-$t0).TotalSeconds)s: $($r.code) $($r.text)"
 }
 if ($Steps -match 'open') {
@@ -62,6 +65,7 @@ if ($Steps -match 'config') {
   $t0 = Get-Date; $last = ''
   for ($i = 0; $i -lt 400; $i++) {
     $s = Call GET '/__as/v1/status'
+    if ($s.code -ne '200') { "status -> $($s.code), giving up"; break }
     $st = $s.text | ConvertFrom-Json
     $line = "$($st.agent.state) | $($st.agent.detail) | $($st.agent.error)"
     if ($line -ne $last) { "[{0,4}s] {1}" -f [int]((Get-Date)-$t0).TotalSeconds, $line; $last = $line }
@@ -109,6 +113,20 @@ if ($Steps -match 'restore') {
     Start-Sleep 3
   }
   "restore point after $([int]((Get-Date)-$t0).TotalSeconds)s: " + (J $st.restorePoint) + " admin=" + $st.admin
+}
+if ($Steps -match 'lifecycle') {
+  function WaitState([string]$want) {
+    for ($i = 0; $i -lt 60; $i++) { $st = ((Call GET '/__as/v1/status').text | ConvertFrom-Json).agent; if ($st.state -eq $want -or $st.state -eq 'error') { break }; Start-Sleep 1 }
+    return "$($st.state) $($st.detail) $($st.error)"
+  }
+  $r = Call POST '/__as/v1/agent/stop'; "agent/stop: $($r.code) -> " + (WaitState 'stopped')
+  $r = Call POST '/__as/v1/agent/pair'; "pair while stopped (expect 409): $($r.code) $($r.text)"
+  $r = Call POST '/__as/v1/agent/start'; "agent/start: $($r.code) -> " + (WaitState 'running')
+  $r = Call POST '/__as/v1/agent/update' @{ version = '9.9.9' }; "update unknown (expect 400): $($r.code) $($r.text)"
+  $r = Call POST '/__as/v1/agent/update' @{ version = '2.4.3' }; "update 2.4.3: $($r.code) -> " + (WaitState 'running')
+  $r = Call PUT '/__as/v1/agent/config' @{ model = @{ format = 'openai'; baseUrl = 'ftp://x'; apiKey = 'k'; model = 'm' } }; "bad config (expect 400): $($r.code) $($r.text)"
+  $r = Call GET '/__as/v1/agent/config'; "GET on PUT route (expect 405): $($r.code)"
+  $r = Call GET '/__as/v1/nope'; "unknown route (expect 404): $($r.code)"
 }
 if ($Steps -match 'ws') {
   & curl.exe -s -m 20 -b "$out\cookies.txt" -o "$out\openapi.json" "$base/openapi.json"

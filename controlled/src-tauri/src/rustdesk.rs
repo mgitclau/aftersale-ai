@@ -239,8 +239,12 @@ fn monitor(cx: &mut Ctx) {
         hide_main_window(main_pid);
         cx.last_hide_check = Instant::now();
     }
-    // A second rustdesk.exe (the `--cm` connection window) exists while someone is connected.
-    let others = our_pids(&app.paths.rd_inner_exe).into_iter().filter(|p| *p != main_pid).count();
+    // The connection window (`rustdesk.exe --cm`, a child of the main process) exists while someone is
+    // connected. (When elevated, RustDesk also runs a SYSTEM "portable service" rustdesk.exe — not a child.)
+    let others = win::list_processes()
+        .into_iter()
+        .filter(|p| p.parent == main_pid && is_rustdesk_name(&p.name))
+        .count();
     let offline = {
         let mut s = app.rd.lock().unwrap();
         s.connections = others > 0;
