@@ -107,25 +107,34 @@ class RustDeskManager {
 
   // ---------- embedding the remote-desktop window ----------
   // mode 'child': WS_CHILD of our window (moves/minimises with it, clipped to its client area).
-  attach(hwnd, parentHwnd) {
+  // mode 'owned': borderless top-level window owned by ours, following the area in screen coordinates
+  //               (compatibility fallback; stays interactive because a disabled top-level window eats clicks).
+  attach(hwnd, parentHwnd, mode) {
     if (this.embeds.has(hwnd)) return true;
     const C = w32.C;
+    const m = mode === 'owned' ? 'owned' : 'child';
     const style = w32.getStyle(hwnd);
     const ex = w32.getExStyle(hwnd);
-    this.embeds.set(hwnd, { style, ex, parent: parentHwnd, enabled: true });
+    this.embeds.set(hwnd, { style, ex, parent: parentHwnd, enabled: true, mode: m });
     if (w32.isZoomed(hwnd) || w32.isIconic(hwnd)) w32.show(hwnd, C.SW_RESTORE);
     w32.hide(hwnd);
-    const ns = ((style | C.WS_CHILD | C.WS_CLIPSIBLINGS) & ~(C.WS_POPUP | C.WS_CAPTION | C.WS_THICKFRAME | C.WS_MINIMIZEBOX | C.WS_MAXIMIZEBOX | C.WS_SYSMENU));
-    w32.setStyle(hwnd, ns);
-    w32.setExStyle(hwnd, ex & ~(C.WS_EX_APPWINDOW | C.WS_EX_TOPMOST));
-    w32.setParent(hwnd, parentHwnd);
+    const frame = C.WS_CAPTION | C.WS_THICKFRAME | C.WS_MINIMIZEBOX | C.WS_MAXIMIZEBOX | C.WS_SYSMENU;
+    if (m === 'child') {
+      w32.setStyle(hwnd, (style | C.WS_CHILD | C.WS_CLIPSIBLINGS) & ~(C.WS_POPUP | frame));
+      w32.setExStyle(hwnd, ex & ~(C.WS_EX_APPWINDOW | C.WS_EX_TOPMOST));
+      w32.setParent(hwnd, parentHwnd);
+    } else {
+      w32.setStyle(hwnd, (style | C.WS_POPUP) & ~(C.WS_CHILD | frame));
+      w32.setExStyle(hwnd, (ex | C.WS_EX_TOOLWINDOW) & ~(C.WS_EX_APPWINDOW | C.WS_EX_TOPMOST));
+      w32.setOwner(hwnd, parentHwnd);
+    }
     w32.setPos(hwnd, 0, 0, 10, 10, C.SWP_NOACTIVATE | C.SWP_FRAMECHANGED | C.SWP_NOZORDER);
     return true;
   }
 
   isAttached(hwnd) {
     const e = this.embeds.get(hwnd);
-    return !!(e && w32.isWindow(hwnd) && w32.getParent(hwnd) === e.parent);
+    return !!(e && w32.isWindow(hwnd) && (e.mode === 'owned' || w32.getParent(hwnd) === e.parent));
   }
 
   // rect = physical pixels relative to the parent's client area; interactive=false → preview only
@@ -134,22 +143,25 @@ class RustDeskManager {
     const C = w32.C;
     const e = this.embeds.get(hwnd);
     if (!e || !w32.isWindow(hwnd)) return false;
-    if (w32.getParent(hwnd) !== e.parent) w32.setParent(hwnd, e.parent);
+    if (e.mode === 'child' && w32.getParent(hwnd) !== e.parent) w32.setParent(hwnd, e.parent);
     if (!rect || rect.width < 20 || rect.height < 20) {
       if (w32.isVisible(hwnd)) w32.hide(hwnd);
       return true;
     }
     const strip = Math.round(TAB_STRIP_DIP * w32.dpiScale(hwnd));
-    const x = rect.x, y = rect.y - strip, w = rect.width, h = rect.height + strip;
+    let x = rect.x, y = rect.y - strip;
+    const w = rect.width, h = rect.height + strip;
+    if (e.mode === 'owned') { const p = w32.clientToScreen(e.parent, x, y); x = p.x; y = p.y; }
     // Always re-assert position (RustDesk restores its own saved geometry after opening);
     // re-apply the clip region only when the size changed (it triggers a repaint).
-    w32.setPos(hwnd, x, y, w, h, C.SWP_NOACTIVATE | C.SWP_SHOWWINDOW, C.HWND_TOP);
+    if (e.mode === 'child') w32.setPos(hwnd, x, y, w, h, C.SWP_NOACTIVATE | C.SWP_SHOWWINDOW, C.HWND_TOP);
+    else w32.setPos(hwnd, x, y, w, h, C.SWP_NOACTIVATE | C.SWP_SHOWWINDOW | C.SWP_NOZORDER);
     const key = [w, h, strip].join(',');
     if (e.lastKey !== key) {
       w32.clipTop(hwnd, w, h, strip);
       e.lastKey = key;
     }
-    const interactive = !!(opts && opts.interactive);
+    const interactive = e.mode === 'owned' || !!(opts && opts.interactive);
     if (e.enabled !== interactive) {
       w32.enable(hwnd, interactive);
       e.enabled = interactive;
@@ -172,7 +184,7 @@ class RustDeskManager {
       w32.hide(hwnd);
       w32.enable(hwnd, true);
       w32.clipTop(hwnd, 0, 0, 0);
-      w32.setParent(hwnd, 0);
+      if (e.mode === 'owned') w32.setOwner(hwnd, 0); else w32.setParent(hwnd, 0);
       w32.setStyle(hwnd, e.style & ~C.WS_VISIBLE);
       w32.setExStyle(hwnd, e.ex);
       w32.setPos(hwnd, 0, 0, 0, 0, C.SWP_NOMOVE | C.SWP_NOSIZE | C.SWP_NOZORDER | C.SWP_NOACTIVATE | C.SWP_FRAMECHANGED);

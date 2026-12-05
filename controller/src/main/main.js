@@ -123,7 +123,7 @@ function cssToDip(r) {
 function relayout() {
   if (!win || win.isDestroyed()) return;
   const l = lastLayout ? { ...lastLayout, agentRect: cssToDip(lastLayout.agentRect) } : null;
-  if (l && win.isMinimized()) l.overlay = true;
+  if (l && (win.isMinimized() || !win.isVisible())) l.overlay = true;
   for (const c of conns.values()) {
     try { c.applyLayout(l); } catch (e) { log('layout: ' + e.message); }
   }
@@ -135,7 +135,7 @@ function ctxFor() {
     app, store, rustdesk: direct ? null : rustdesk, direct, win, log,
     controllerVersion: app.getVersion(),
     staffName, agentConfig, serverConfig, targetVersion,
-    embedMode: () => (store.settings.embedMode === 'separate' ? 'separate' : 'child'),
+    embedMode: () => (['separate', 'owned'].includes(store.settings.embedMode) ? store.settings.embedMode : 'child'),
     parentHwnd, toPhysical, relayout,
     hwndInUse: (hwnd, self) => Array.from(conns.values()).some(c => c !== self && c.remote && c.remote.hwnd === hwnd),
     usedPorts: () => Array.from(conns.values()).map(c => c.port).filter(Boolean),
@@ -296,7 +296,7 @@ function registerIpc() {
       if (typeof p.rustdesk.fileTransfer === 'boolean') s.rustdesk.fileTransfer = p.rustdesk.fileTransfer;
     }
     if (typeof p.uiLanguage === 'string') s.uiLanguage = p.uiLanguage;
-    if (p.embedMode === 'child' || p.embedMode === 'separate') s.embedMode = p.embedMode;
+    if (['child', 'owned', 'separate'].includes(p.embedMode)) s.embedMode = p.embedMode;
     store.saveSettings();
     const pub = store.publicSettings();
     send('settings', { settings: pub, targetVersion: targetVersion() });

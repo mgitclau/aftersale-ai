@@ -142,10 +142,11 @@ class Connection extends EventEmitter {
       if (!w) throw new Error('遠端畫面視窗沒有出現');
       if (this.ctx.hwndInUse(w.hwnd, this)) throw new Error('RustDesk 把這台電腦的畫面開在另一個分頁的視窗裡。請關閉所有分頁、結束 RustDesk 後再連線。');
       this.remote.hwnd = w.hwnd;
-      if (this.ctx.embedMode() === 'separate') {
+      const mode = this.ctx.embedMode();
+      if (mode === 'separate') {
         this.remote.state = 'separate';
       } else {
-        rd.attach(w.hwnd, this.ctx.parentHwnd());
+        rd.attach(w.hwnd, this.ctx.parentHwnd(), mode);
         this.remote.state = 'embedded';
       }
       this.log('remote window ' + w.hwnd + ' ' + this.remote.state);

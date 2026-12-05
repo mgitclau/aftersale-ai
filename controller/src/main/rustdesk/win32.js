@@ -12,6 +12,7 @@ function load() {
   const user32 = koffi.load('user32.dll');
   const gdi32 = koffi.load('gdi32.dll');
   const RECT = koffi.struct('AS_RECT', { left: 'int32_t', top: 'int32_t', right: 'int32_t', bottom: 'int32_t' });
+  const POINT = koffi.struct('AS_POINT', { x: 'int32_t', y: 'int32_t' });
   const EnumProc = koffi.proto('bool __stdcall AS_EnumWindowsProc(intptr_t hwnd, intptr_t lParam)');
   api = {
     RECT,
@@ -32,6 +33,7 @@ function load() {
     SetWindowLongPtrW: user32.func('intptr_t __stdcall SetWindowLongPtrW(intptr_t hWnd, int index, intptr_t value)'),
     GetWindowRect: user32.func('bool __stdcall GetWindowRect(intptr_t hWnd, _Out_ AS_RECT *rect)'),
     GetClientRect: user32.func('bool __stdcall GetClientRect(intptr_t hWnd, _Out_ AS_RECT *rect)'),
+    ClientToScreen: user32.func('bool __stdcall ClientToScreen(intptr_t hWnd, _Inout_ AS_POINT *pt)'),
     GetDpiForWindow: user32.func('uint32_t __stdcall GetDpiForWindow(intptr_t hWnd)'),
     SetWindowRgn: user32.func('int __stdcall SetWindowRgn(intptr_t hWnd, intptr_t hRgn, bool redraw)'),
     SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(intptr_t hWnd)'),
@@ -127,6 +129,7 @@ function clipTop(hwnd, w, h, top) {
   if (!a.SetWindowRgn(hwnd, rgn, true)) a.DeleteObject(rgn); // on success the system owns the region
 }
 
+function clientToScreen(hwnd, x, y) { const p = { x: Math.round(x), y: Math.round(y) }; load().ClientToScreen(hwnd, p); return p; }
 function setParent(child, parent) { return load().SetParent(child, parent || 0); }
 function getParent(hwnd) { return load().GetParent(hwnd); }
 function setOwner(hwnd, owner) { return load().SetWindowLongPtrW(hwnd, C.GWLP_HWNDPARENT, owner || 0); }
@@ -152,5 +155,5 @@ function hwndFromBuffer(buf) {
 module.exports = {
   C, available, listWindows, info, isWindow, show, hide, isVisible, close, rect, dpiScale,
   getStyle, getExStyle, setStyle, setExStyle, setPos, clipTop, setParent, getParent, setOwner,
-  focus, enable, isEnabled, isIconic, isZoomed, hwndFromBuffer
+  clientToScreen, focus, enable, isEnabled, isIconic, isZoomed, hwndFromBuffer
 };
