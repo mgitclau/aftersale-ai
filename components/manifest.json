@@ -34,13 +34,13 @@
     "version": "0.9.1",
     "x64": {
       "url": "https://github.com/mgitclau/aftersale-ai/releases/download/wmcp-v0.9.1/windows-mcp-0.9.1-py3.14.10-win-amd64.zip",
-      "sha256": "TBD",
-      "size": 0
+      "sha256": "a3cd2c654c74d3a50ec4f08189db37897124094b72ccc818dfb3b086f65a607d",
+      "size": 88946021
     },
     "arm64": {
       "url": "https://github.com/mgitclau/aftersale-ai/releases/download/wmcp-v0.9.1/windows-mcp-0.9.1-py3.14.10-win-arm64.zip",
-      "sha256": "TBD",
-      "size": 0
+      "sha256": "6ae0b68e422c3cf733473f57d0d5d8dd5b64730f93e2c0fce136afae1521d2ad",
+      "size": 65306648
     }
   },
   "rustdeskServer": {
