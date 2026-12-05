@@ -141,6 +141,7 @@ Both programs may run on the same Windows user and therefore share **one RustDes
 - Controller writes only: server/key keys in `RustDesk2.toml` (same values), `RustDesk_local.toml` options `enable-open-new-connections-in-tabs='N'`, `enable-confirm-closing-tabs='N'`, `enable-check-update='N'`, and `peers/<ID>.toml`. It must not write `approve-mode`/password keys and must never kill `rustdesk.exe`; it closes only its own windows (WM_CLOSE).
 - If RustDesk is already running, the controller just invokes the exe with CLI args (the running instance handles it).
 - Controlled program owns the RustDesk process lifecycle on the customer side.
+- Integrity levels (VM-verified): when the controlled program runs elevated, its RustDesk runs elevated (plus a SYSTEM "portable service" rustdesk.exe that lets staff handle UAC prompts). A non-elevated `rustdesk.exe --port-forward/--connect` from the controller is then silently dropped (the CLI hands the request to the running instance via WM_COPYDATA, which UIPI blocks). In single-VM tests start the controlled program with `--no-elevate` (or run the controller elevated). On real customer PCs the two sides are different machines, so this does not apply.
 
 ## 7. Repo, build, release
 - Repo root = this folder (`V3.2.01`). Paths: `controller/` (Electron), `controlled/` (Tauri), `components/manifest.json`, `scripts/`, `.github/workflows/`.
