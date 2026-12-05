@@ -39,7 +39,9 @@
 
   function render() {
     if (!st) return;
-    const active = st.sessionActive;
+    // "Connected" = RustDesk really has somebody connected, with or without an API session (BUG-2).
+    const active = st.remoteActive;
+    const usable = st.credentialsUsable;
     // header status
     let txt = '已就緒', color = 'var(--green)';
     if (active) { txt = '已連線'; }
@@ -53,8 +55,18 @@
     const alertMsg = st.httpError || ((st.phase === 'error' || st.phase === 'offline') ? st.message : null);
     $('alert').classList.toggle('hidden', !alertMsg);
     $('alert').classList.toggle('info', !st.httpError && st.phase === 'offline');
-    $('alertText').textContent = alertMsg || '';
-    $('retryBtn').classList.toggle('hidden', st.phase !== 'error' || !!st.httpError);
+    $('alertText').textContent = st.httpError
+      ? st.httpError + '\n請關閉佔用這個埠的程式，再按「重試」。在那之前 ID 和密碼先不顯示，因為客服現在連不上。'
+      : (alertMsg || '');
+    $('retryBtn').classList.toggle('hidden', !(st.phase === 'error' || st.httpError));
+
+    // one-time notices that stay until dismissed (e.g. we closed the customer's own RustDesk)
+    const notes = st.stickyNotices || [];
+    $('notices').classList.toggle('hidden', notes.length === 0);
+    $('noticesText').textContent = notes.join('\n');
+
+    // ID / password are useless while the staff could not connect with them (port busy, RustDesk failed)
+    $('credsBlock').classList.toggle('hidden', !usable);
 
     // credentials
     $('rdId').textContent = st.idDisplay || '--- --- ---';
@@ -72,13 +84,18 @@
     $('nextRefresh').textContent = st.expiresAt ? '下次更新：' + new Date(st.expiresAt).toLocaleString('zh-TW', { hour12: false }) : '';
 
     // waiting vs connected
-    $('waitingPanel').classList.toggle('hidden', active);
+    $('waitingPanel').classList.toggle('hidden', active || !usable);
     $('sessionPanel').classList.toggle('hidden', !active);
     if (active) {
-      const name = st.staffName || '客服';
-      $('avatar').textContent = name.trim().charAt(0) || '客';
-      $('staffName').textContent = '售後工程師 · ' + name;
-      $('staffSub').textContent = '遠端協助';
+      const name = (st.staffName || '').trim();
+      const api = st.sessionActive;
+      $('avatar').textContent = name.charAt(0) || '客';
+      // No API session (controller crashed / lost): the staff name is unknown, keep the line neutral.
+      $('staffName').textContent = api && name ? '售後工程師 · ' + name : '遠端連線中';
+      $('staffSub').textContent = api ? '遠端協助' : '客服的遠端畫面仍連著這台電腦';
+      $('requestDescription').textContent = api
+        ? '客服和 AI 正在查看並操作這台電腦，你可以隨時斷開連線。'
+        : '客服端的連線仍在，AI 助手已停止。如果不需要繼續協助，請按「斷開連線」。';
       const secs = st.sinceMs ? Math.max(0, Math.floor((now - st.sinceMs) / 1000)) : 0;
       $('sessionTime').textContent = '已連線 · ' + Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒';
       $('agentLine').classList.toggle('hidden', !st.agentLine);
@@ -204,7 +221,8 @@
   $('copyId').onclick = () => st && st.id && copyText(st.id);
   $('copyPw').onclick = () => st && copyText(st.password);
   $('copyAll').onclick = () => st && st.id && copyText('遠端連線 ID：' + st.id + '\n連線密碼：' + st.password);
-  $('retryBtn').onclick = async () => { await invoke('retry_rustdesk'); toast('正在重試…'); };
+  $('retryBtn').onclick = async () => { await invoke('retry_rustdesk'); toast('正在重試…'); await refresh(); };
+  $('noticesOk').onclick = async () => { await invoke('dismiss_notices'); await refresh(); };
   $('disconnectBtn').onclick = async () => {
     $('disconnectBtn').disabled = true;
     try {

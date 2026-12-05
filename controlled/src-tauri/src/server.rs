@@ -58,12 +58,26 @@ fn bind() -> std::io::Result<tokio::net::TcpListener> {
 }
 
 pub async fn serve(app: Arc<App>) {
-    let listener = match bind() {
-        Ok(l) => l,
-        Err(e) => {
-            log::error!("cannot listen on 127.0.0.1:{PORT}: {e}");
-            *app.http_error.lock().unwrap() = Some(format!("連線服務啟動失敗（埠 {PORT} 被佔用）"));
-            return;
+    // Port busy (another program holds 47321): tell the customer (the UI hides ID/password then) and keep
+    // retrying — every few seconds and whenever the customer presses 重試 — until the port is free.
+    let mut logged = false;
+    let listener = loop {
+        match bind() {
+            Ok(l) => {
+                *app.http_error.lock().unwrap() = None;
+                break l;
+            }
+            Err(e) => {
+                if !logged {
+                    log::error!("cannot listen on 127.0.0.1:{PORT}: {e}");
+                    logged = true;
+                }
+                *app.http_error.lock().unwrap() = Some(format!("連線服務啟動失敗（埠 {PORT} 被佔用）"));
+                tokio::select! {
+                    _ = app.server_retry.notified() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
+            }
         }
     };
     log::info!("listening on 127.0.0.1:{PORT}");

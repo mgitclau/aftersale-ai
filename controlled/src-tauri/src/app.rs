@@ -5,6 +5,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aftersale_core::conn::{self, ConnTracker};
 use aftersale_core::manifest::{Arch, Manifest};
 use aftersale_core::rdconfig::ServerSettings;
 use aftersale_core::util;
@@ -14,6 +15,7 @@ use crate::agent::Agent;
 use crate::components::Components;
 use crate::paths::Paths;
 use crate::restore::RestoreStatus;
+use aftersale_core::restore_err::RestoreCause;
 use crate::rustdesk::RdCmd;
 use crate::store::{now_ms, Store, BUILTIN_ID};
 use crate::sysinfo::SystemSnapshot;
@@ -35,7 +37,7 @@ pub struct RdStatus {
     pub phase: RdPhase,
     pub id: Option<String>,
     pub message: Option<String>,
-    /// A RustDesk connection window (`--cm`) exists = somebody is connected.
+    /// A RustDesk connection window (`--cm`) exists = somebody is connected (raw sample, ≤ 1 s old).
     pub connections: bool,
     /// Password RustDesk was last started with.
     pub applied_password: Option<String>,
@@ -81,6 +83,12 @@ pub struct App {
     pub sys: Arc<Mutex<Option<SystemSnapshot>>>,
     pub http_error: Mutex<Option<String>>,
     notice: Mutex<Option<(String, Instant)>>,
+    /// Notices that stay until the customer dismisses them (BUG-4: something was stopped for them).
+    sticky: Mutex<Vec<String>>,
+    /// What the customer sees as connected: RustDesk connection and/or API session (BUG-2).
+    conn: Mutex<ConnTracker>,
+    /// Wakes the port-47321 listener retry loop (重試 button).
+    pub server_retry: tokio::sync::Notify,
     /// HTTP client for downloads (system proxy honoured).
     pub http: reqwest::Client,
     /// HTTP client for 127.0.0.1 (never proxied).
@@ -106,7 +114,7 @@ impl App {
         let restore = if admin {
             RestoreStatus::pending()
         } else {
-            RestoreStatus::skipped("沒有管理員權限，無法建立還原點")
+            RestoreStatus::skipped(RestoreCause::NoAdmin.message())
         };
         App {
             manifest,
@@ -125,6 +133,9 @@ impl App {
             sys: Arc::new(Mutex::new(None)),
             http_error: Mutex::new(None),
             notice: Mutex::new(None),
+            sticky: Mutex::new(Vec::new()),
+            conn: Mutex::new(ConnTracker::new()),
+            server_retry: tokio::sync::Notify::new(),
             http,
             local_http,
             exiting: AtomicBool::new(false),
@@ -139,8 +150,21 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_notice(&self, msg: &str) {
         *self.notice.lock().unwrap() = Some((msg.to_string(), Instant::now()));
+    }
+
+    /// A notice that stays visible until the customer dismisses it. Identical text is shown once.
+    pub fn add_sticky_notice(&self, msg: &str) {
+        let mut g = self.sticky.lock().unwrap();
+        if !g.iter().any(|m| m == msg) {
+            g.push(msg.to_string());
+        }
+    }
+
+    pub fn dismiss_sticky_notices(&self) {
+        self.sticky.lock().unwrap().clear();
     }
 
     fn current_notice(&self) -> Option<String> {
@@ -181,7 +205,14 @@ impl App {
     pub fn rotate_password(&self) {
         self.store.lock().unwrap().new_password();
         log::info!("password rotated");
+        self.forget_connections();
         self.rd_send(RdCmd::Restart);
+    }
+
+    /// RustDesk is about to be restarted: every connection ends, show idle at once.
+    pub fn forget_connections(&self) {
+        self.rd.lock().unwrap().connections = false;
+        self.conn.lock().unwrap().reset();
     }
 
     /// Ends the session: stop the agent, forget the model API config, back to idle.
@@ -201,12 +232,20 @@ impl App {
 
     /// Called every second.
     pub fn tick(self: &Arc<Self>) {
+        // Real RustDesk connection state (BUG-2): independent of the API session.
+        {
+            let present = self.rd.lock().unwrap().connections;
+            let since = self.session.lock().unwrap().as_ref().map(|s| s.since_ms);
+            self.conn.lock().unwrap().observe(present, since, now_ms());
+        }
         let timed_out = {
             let g = self.session.lock().unwrap();
             matches!(g.as_ref(), Some(s) if s.last_seen.elapsed() >= Duration::from_millis(SESSION_TIMEOUT_MS))
         };
         if timed_out {
-            log::warn!("session heartbeat timeout");
+            // Agent stopped, key deleted, API session ended. RustDesk is left alone: if the staff's remote window
+            // is still connected the customer sees that and can press 斷開 (new password, RustDesk restarted).
+            log::warn!("session heartbeat timeout (RustDesk connection stays; password not rotated)");
             let app = self.clone();
             self.rt.spawn(async move { app.close_session(CloseReason::Timeout).await });
         }
@@ -242,6 +281,9 @@ impl App {
         list.extend(servers.into_iter().map(|s| UiServer { id: s.id, name: s.name, host: s.host, key: s.key, builtin: false }));
         let active_name = list.iter().find(|s| s.id == active).map(|s| s.name.clone()).unwrap_or_default();
         let agent_line = if session.is_some() { crate::agent::ui_line(&agent) } else { None };
+        let view = self.conn.lock().unwrap().view(session.as_ref().map(|s| s.since_ms));
+        let http_error = self.http_error.lock().unwrap().clone();
+        let rd_failed = rd.phase == RdPhase::Error;
         UiState {
             version: env!("CARGO_PKG_VERSION"),
             phase: match rd.phase {
@@ -258,15 +300,18 @@ impl App {
             expires_at,
             rotate_pending: now_ms() >= expires_at,
             session_active: session.is_some(),
+            remote_active: view.active,
+            credentials_usable: conn::credentials_usable(rd_failed, http_error.is_some()),
             staff_name: session.as_ref().map(|s| s.staff_name.clone()),
-            since_ms: session.as_ref().map(|s| s.since_ms),
+            since_ms: view.since_ms,
             agent_line,
             servers: list,
             active,
             active_name,
             admin: self.admin,
-            http_error: self.http_error.lock().unwrap().clone(),
+            http_error,
             notice: self.current_notice(),
+            sticky_notices: self.sticky.lock().unwrap().clone(),
         }
     }
 }
@@ -293,7 +338,12 @@ pub struct UiState {
     pub password_display: String,
     pub expires_at: i64,
     pub rotate_pending: bool,
+    /// An API session (controller heartbeat) exists.
     pub session_active: bool,
+    /// Somebody is connected through RustDesk and/or an API session exists: show 客服正在遠端協助你.
+    pub remote_active: bool,
+    /// ID + password may be shown (RustDesk usable and port 47321 listening).
+    pub credentials_usable: bool,
     pub staff_name: Option<String>,
     pub since_ms: Option<i64>,
     pub agent_line: Option<String>,
@@ -303,4 +353,5 @@ pub struct UiState {
     pub admin: bool,
     pub http_error: Option<String>,
     pub notice: Option<String>,
+    pub sticky_notices: Vec<String>,
 }

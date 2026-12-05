@@ -25,6 +25,9 @@ use crate::win;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const FIREWALL_RULE: &str = "AfterSale-RustDesk";
+/// BUG-4: shown (until dismissed) when we had to close the customer's own RustDesk.
+const NOTICE_FOREIGN_STOPPED: &str = "偵測到電腦上原本開著 RustDesk，已暫時關閉它，才能讓售後客服連線。";
+const NOTICE_SERVICE_STOPPED: &str = "偵測到電腦上安裝了 RustDesk 服務，已暫時停止它，才能讓售後客服連線（關閉本程式後會自動恢復）。";
 
 static EMBEDDED: &[u8] = include_bytes!(env!("AS_RUSTDESK_EXE"));
 const EMBEDDED_SHA256: &str = env!("AS_RUSTDESK_SHA256");
@@ -56,6 +59,9 @@ struct Ctx {
     stopped_service: bool,
     firewall_rule: bool,
     last_hide_check: Instant,
+    /// The "we closed your RustDesk" notice is shown once per program run.
+    foreign_notified: bool,
+    service_notified: bool,
 }
 
 fn run(app: Arc<App>, rx: Receiver<RdCmd>) {
@@ -68,9 +74,11 @@ fn run(app: Arc<App>, rx: Receiver<RdCmd>) {
         stopped_service: false,
         firewall_rule: false,
         last_hide_check: Instant::now(),
+        foreign_notified: false,
+        service_notified: false,
     };
     loop {
-        match rx.recv_timeout(Duration::from_secs(2)) {
+        match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(RdCmd::Restart) => {
                 cx.desired = true;
                 restart(&mut cx);
@@ -101,6 +109,8 @@ fn set_status(app: &App, phase: RdPhase, message: Option<String>) {
 
 fn restart(cx: &mut Ctx) {
     let app = cx.app.clone();
+    // Restarting RustDesk ends every connection.
+    app.rd.lock().unwrap().connections = false;
     set_status(&app, RdPhase::Starting, Some("正在啟動遠端連線元件…".into()));
     let shell = match ensure_shell(&app) {
         Ok(p) => p,
@@ -343,7 +353,10 @@ fn clear_foreign(cx: &mut Ctx) -> Result<(), String> {
             if svc.stop(Duration::from_secs(20)) {
                 cx.stopped_service = true;
                 log::info!("stopped the installed RustDesk service");
-                app.set_notice("已暫停電腦上安裝的 RustDesk 服務（關閉本程式後會恢復）");
+                if !cx.service_notified {
+                    cx.service_notified = true;
+                    app.add_sticky_notice(NOTICE_SERVICE_STOPPED);
+                }
             } else {
                 return Err("無法停止電腦上已安裝的 RustDesk 服務，請先手動停止它再重新開啟本程式。".into());
             }
@@ -362,8 +375,9 @@ fn clear_foreign(cx: &mut Ctx) -> Result<(), String> {
             return Err("偵測到另一個 RustDesk 正在執行，且無法自動關閉。請先關閉它（可在工作管理員中結束 RustDesk），再重新開啟本程式。".into());
         }
     }
-    if stopped > 0 {
-        app.set_notice("已關閉另一個正在執行的 RustDesk，以免連線衝突");
+    if stopped > 0 && !cx.foreign_notified {
+        cx.foreign_notified = true;
+        app.add_sticky_notice(NOTICE_FOREIGN_STOPPED);
     }
     Ok(())
 }

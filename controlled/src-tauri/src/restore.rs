@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use aftersale_core::restore_err::{parse_result, RestoreCause, RestoreOutcome};
 use serde::Serialize;
 
 use crate::app::App;
@@ -26,6 +27,7 @@ impl RestoreStatus {
     }
 }
 
+/// Prints exactly one `RESULT:` line (see `aftersale_core::restore_err`): language-independent identifiers only.
 const SCRIPT: &str = r#"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
@@ -37,9 +39,17 @@ try {
   $after = $null
   try { $after = Get-ComputerRestorePoint | Sort-Object SequenceNumber | Select-Object -Last 1 } catch {}
   if ($after -and ((-not $before) -or ($after.SequenceNumber -gt $before.SequenceNumber))) { 'RESULT:created' }
-  elseif ($w) { 'RESULT:skipped:' + (($w | Select-Object -First 1) -as [string]) }
-  else { 'RESULT:skipped:' }
-} catch { 'RESULT:failed:' + $_.Exception.Message }
+  else { 'RESULT:skipped:' + (($w | Select-Object -First 1) -as [string]) }
+} catch {
+  $e = $_.Exception
+  $hr = '0x{0:X8}' -f [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$e.HResult), 0)
+  $diag = @()
+  try { $p = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore' -ErrorAction Stop; if ($p.DisableSR -eq 1 -or $p.DisableConfig -eq 1) { $diag += 'policy' } } catch {}
+  foreach ($n in 'VSS', 'swprv', 'srservice') { try { if ((Get-Service $n -ErrorAction Stop).StartType -eq 'Disabled') { $diag += 'svc' } } catch {} }
+  try { if (@(Get-CimInstance Win32_ShadowStorage -ErrorAction Stop).Count -eq 0) { $diag += 'noshadow' } } catch {}
+  'RAW:' + ([string]$e.Message -replace '[\r\n]+', ' ')
+  'RESULT:failed:' + $_.FullyQualifiedErrorId + '|' + $hr + '|' + ($diag -join ',')
+}
 "#;
 
 /// Starts creating a restore point in the background (no-op if not admin or already running).
@@ -75,27 +85,23 @@ fn run() -> RestoreStatus {
         .output();
     let text = match out {
         Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        Err(e) => return RestoreStatus { state: "failed", at: None, message: Some(format!("無法執行 PowerShell：{e}")) },
+        Err(e) => {
+            log::warn!("restore point: cannot run PowerShell: {e}");
+            return status_for(RestoreOutcome::Failed(RestoreCause::Other));
+        }
     };
-    let line = text.lines().map(str::trim).find(|l| l.starts_with("RESULT:")).unwrap_or("RESULT:failed:沒有結果");
-    let rest = &line["RESULT:".len()..];
-    if rest == "created" {
-        return RestoreStatus { state: "created", at: Some(aftersale_core::util::iso_utc(now_ms())), message: None };
+    // Raw Windows text (possibly Simplified Chinese) only goes to the log.
+    for l in text.lines().map(str::trim).filter(|l| l.starts_with("RAW:") || l.starts_with("RESULT:")) {
+        log::info!("restore point detail: {l}");
     }
-    if let Some(msg) = rest.strip_prefix("skipped:") {
-        let detail = if msg.trim().is_empty() { String::new() } else { format!("（{}）", msg.trim()) };
-        return RestoreStatus {
-            state: "skipped",
-            at: None,
-            message: Some(format!("Windows 限制 24 小時內只建立一個還原點，這次沒有建立新的還原點{detail}")),
-        };
+    let line = text.lines().map(str::trim).find(|l| l.starts_with("RESULT:")).unwrap_or("");
+    status_for(parse_result(line))
+}
+
+fn status_for(outcome: RestoreOutcome) -> RestoreStatus {
+    match outcome {
+        RestoreOutcome::Created => RestoreStatus { state: "created", at: Some(aftersale_core::util::iso_utc(now_ms())), message: None },
+        RestoreOutcome::Skipped(c) => RestoreStatus { state: "skipped", at: None, message: Some(c.message().into()) },
+        RestoreOutcome::Failed(c) => RestoreStatus { state: "failed", at: None, message: Some(c.message().into()) },
     }
-    let msg = rest.strip_prefix("failed:").unwrap_or(rest).trim().to_string();
-    let lower = msg.to_lowercase();
-    let message = if lower.contains("disabled") || msg.contains("禁用") || msg.contains("停用") || msg.contains("关闭") {
-        format!("系統還原未啟用：{msg}")
-    } else {
-        msg
-    };
-    RestoreStatus { state: "failed", at: None, message: Some(message) }
 }

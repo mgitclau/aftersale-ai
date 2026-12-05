@@ -99,3 +99,22 @@ p{margin:0;color:var(--muted)}
 .modal-card b{font-size:15px;font-weight:600}
 .modal-card p{font-size:12px;margin:8px 0 16px;line-height:1.7}
 @media(max-width:440px){.credential-grid{grid-template-columns:1fr;gap:12px}.credential-item+.credential-item{padding-left:0;border-left:0;border-top:1px solid var(--line);padding-top:10px}header{padding:12px 16px}section{padding:16px}.footer{padding:0 16px 14px}}
+#noticesText,#alertText{white-space:pre-line}
+.alert .btn{flex:none}
+html{scrollbar-width:thin;scrollbar-color:#2a3544 transparent}
+/* Short windows (small screens / high DPI scaling): tighter layout; the page scrolls if still too tall. */
+@media(max-height:580px){
+  header{padding:8px 18px}
+  section{padding:10px 18px}
+  .credentials{padding:10px 14px}
+  .number{font-size:22px;margin-top:2px;line-height:1.4}
+  .password{font-size:21px;line-height:1.4}
+  .refresh{margin-top:8px;padding-top:8px}
+  .refresh-note{display:none}
+  .share-row{margin-top:8px}
+  .waiting,.request{margin-top:10px;padding:12px 14px}
+  .waiting-icon{width:34px;height:34px}
+  .alert{margin-bottom:8px;padding:8px 12px}
+  .footer{padding:0 18px 8px}
+  .actions{margin-top:10px}
+}

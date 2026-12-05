@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use tauri::Emitter;
 
-use crate::app::{App, CloseReason, UiState};
+use crate::app::{App, CloseReason, RdPhase, UiState};
 use crate::paths::Paths;
 use crate::rustdesk::RdCmd;
 use crate::store::{CustomServer, BUILTIN_ID};
@@ -141,15 +141,19 @@ fn run(paths: Paths, admin: bool) {
             use_server,
             remove_server,
             retry_rustdesk,
+            dismiss_notices,
             exit_app
         ])
         .setup(move |tapp| {
             tauri::WebviewWindowBuilder::new(tapp, "main", tauri::WebviewUrl::App("index.html".into()))
                 .title(WINDOW_TITLE)
                 .inner_size(560.0, 600.0)
-                .min_inner_size(400.0, 480.0)
+                // Small enough for an 800×600 screen (BUG-8); the page scrolls / goes compact when short.
+                .min_inner_size(360.0, 260.0)
                 .resizable(true)
                 .maximizable(false)
+                // Never taller/wider than the monitor's work area (screen minus taskbar), with a small margin.
+                .prevent_overflow_with_margin(tauri::LogicalSize::new(24.0, 24.0))
                 .center()
                 .data_directory(webview_dir.clone())
                 .background_color(tauri::window::Color(17, 23, 32, 255))
@@ -303,7 +307,18 @@ fn remove_server(app: tauri::State<'_, Arc<App>>, id: String) -> Result<(), Stri
 
 #[tauri::command]
 fn retry_rustdesk(app: tauri::State<'_, Arc<App>>) {
-    app.rd_send(RdCmd::Restart);
+    // Port 47321 busy: try to bind again right now.
+    if app.http_error.lock().unwrap().is_some() {
+        app.server_retry.notify_one();
+    }
+    if app.rd.lock().unwrap().phase == RdPhase::Error {
+        app.rd_send(RdCmd::Restart);
+    }
+}
+
+#[tauri::command]
+fn dismiss_notices(app: tauri::State<'_, Arc<App>>) {
+    app.dismiss_sticky_notices();
 }
 
 #[tauri::command]
