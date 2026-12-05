@@ -1,0 +1,193 @@
+<# Controlled-program VM test: plays the controller against a running AfterSaleAssistant.exe through a
+   real RustDesk tunnel on the same machine (self-connect, contract §4/§6).
+   Prerequisites: AfterSaleAssistant.exe running in the interactive session; C:\research\rustdesk\runi.ps1
+   (starts a program in the interactive session through a scheduled task).
+   Usage (PowerShell 5.1): .\controlled-vm-test.ps1 -Pw <8-digit password shown in the UI> -Key <model API key>
+          -Steps 'tunnel,open,config,pair,proxy,direct,restore,ws,chat,close'
+   The API key is only sent in the HTTP body to the controlled program; never store it in a file. #>
+param([string]$Pw, [string]$Key, [int]$P = 47401, [string]$Steps = 'tunnel,open,config,pair,proxy,chat,close', [int]$Danger = 1200)
+$ErrorActionPreference = 'Continue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$OutputEncoding = New-Object Text.UTF8Encoding $false   # UTF-8 (no BOM) when piping to curl.exe
+$out = 'C:\research\ctl\t'; New-Item -ItemType Directory -Force $out | Out-Null
+$cfg = Join-Path $env:APPDATA 'RustDesk\config'
+$inner = "$env:LOCALAPPDATA\rustdesk\rustdesk.exe"
+$id = ((& $inner --get-id | Out-String).Trim() -split "`n")[-1].Trim()
+"ID=$id"
+$base = "http://127.0.0.1:$P"
+function J($o) { $o | ConvertTo-Json -Depth 20 -Compress }
+function Call([string]$m, [string]$path, $body = $null, [string]$tok = $script:token, [int]$tmo = 30) {
+  $a = @('-s', '-m', "$tmo", '-o', "$out\resp.txt", '-w', '%{http_code}', '-X', $m)
+  if ($tok) { $a += @('-H', "Authorization: Bearer $tok") }
+  if ($body -ne $null) {
+    # body via stdin: the API key must never be written to a file
+    $a += @('-H', 'Content-Type: application/json', '--data-binary', '@-')
+    $code = (J $body) | & curl.exe @a "$base$path"
+  } else {
+    $code = & curl.exe @a "$base$path"
+  }
+  $txt = if (Test-Path "$out\resp.txt") { [IO.File]::ReadAllText("$out\resp.txt", [Text.Encoding]::UTF8) } else { '' }
+  return @{ code = $code; text = $txt }
+}
+if ($Steps -match 'tunnel') {
+  $utf8 = New-Object Text.UTF8Encoding $false
+  New-Item -ItemType Directory -Force "$cfg\peers" | Out-Null
+  $peer = "port_forwards = [[$P, '127.0.0.1', 47321]]`n`n[options]`nalias = 'AS-$id'`nhide-toolbar = 'Y'`n`n[info]`nusername = ''`nhostname = ''`nplatform = 'Windows'`n"
+  [IO.File]::WriteAllText("$cfg\peers\$id.toml", $peer, $utf8)
+  powershell -NoProfile -ExecutionPolicy Bypass -File C:\research\rustdesk\runi.ps1 -Name ctlpf -Exe $inner -Arguments "--port-forward $id --password $Pw" | Out-Null
+  $t0 = Get-Date
+  for ($i = 0; $i -lt 60; $i++) { $r = Call GET '/__as/v1/info' $null ''; if ($r.code -eq '200') { break }; Start-Sleep 1 }
+  "tunnel info after $([int]((Get-Date)-$t0).TotalSeconds)s: $($r.code) $($r.text)"
+}
+if ($Steps -match 'open') {
+  $r = Call POST '/__as/v1/session/open' @{ staffName = '小陳'; controllerVersion = 'test' } ''
+  "open: $($r.code) $($r.text)"
+  $script:token = ($r.text | ConvertFrom-Json).token
+  Set-Content "$out\token.txt" $script:token
+  $r2 = Call POST '/__as/v1/session/open' @{ staffName = 'x' } ''
+  "second open (expect 409): $($r2.code)"
+  $r3 = Call GET '/__as/v1/status' $null 'wrong'
+  "bad token (expect 401): $($r3.code)"
+} else { $script:token = (Get-Content "$out\token.txt" -ErrorAction SilentlyContinue) }
+if ($Steps -match 'config') {
+  $dl = New-Object System.Collections.ArrayList
+  for ($i = 0; $i -lt $Danger; $i++) { [void]$dl.Add(@{ pattern = "fakecmd$i *"; action = $(if ($i % 2) { 'ask' } else { 'deny' }) }) }
+  [void]$dl.Add(@{ pattern = 'Get-ChildItem *'; action = 'allow' })
+  [void]$dl.Add(@{ pattern = 'Stop-Process *'; action = 'ask' })
+  [void]$dl.Add(@{ pattern = 'Remove-Item *'; action = 'deny' })
+  $body = @{ model = @{ format = 'openai'; baseUrl = 'https://api.deepseek.com/v1'; apiKey = $Key; model = 'deepseek-v4-pro'; vision = $false }
+             rules = "# 測試規則`n- 回答盡量簡短。"; danger = $dl; defaultAction = 'allow'; targetVersion = '2.4.3' }
+  $r = Call PUT '/__as/v1/agent/config' $body
+  "config ($($dl.Count) danger rules): $($r.code) $($r.text)"
+  $t0 = Get-Date; $last = ''
+  for ($i = 0; $i -lt 400; $i++) {
+    $s = Call GET '/__as/v1/status'
+    $st = $s.text | ConvertFrom-Json
+    $line = "$($st.agent.state) | $($st.agent.detail) | $($st.agent.error)"
+    if ($line -ne $last) { "[{0,4}s] {1}" -f [int]((Get-Date)-$t0).TotalSeconds, $line; $last = $line }
+    if ($st.agent.state -eq 'running' -or $st.agent.state -eq 'error') { break }
+    Start-Sleep 2
+  }
+  "status: " + ($s.text.Substring(0, [Math]::Min(1800, $s.text.Length)))
+}
+if ($Steps -match 'pair') {
+  $r = Call POST '/__as/v1/agent/pair'
+  "pair: $($r.code) $($r.text)"
+  $path = ($r.text | ConvertFrom-Json).path
+  Remove-Item "$out\cookies.txt" -ErrorAction SilentlyContinue
+  $h = & curl.exe -s -i -m 10 -H 'Accept: text/html' -c "$out\cookies.txt" "$base$path"
+  "auth/connect: " + (($h | Select-Object -First 8) -join ' | ')
+  $c = & curl.exe -s -m 10 -o NUL -w '%{http_code}' -b "$out\cookies.txt" "$base/api/model/default"
+  "api with cookie (expect 200): $c"
+  $c = & curl.exe -s -m 10 -o NUL -w '%{http_code}' "$base/api/model/default"
+  "api without cookie (expect 401): $c"
+}
+if ($Steps -match 'proxy') {
+  $c = & curl.exe -s -m 10 -o NUL -w '%{http_code} %{size_download}' -b "$out\cookies.txt" "$base/"
+  "GET / (web UI): $c"
+  $sse = & curl.exe -s -N -m 6 -b "$out\cookies.txt" -H 'Accept: text/event-stream' "$base/api/event"
+  "SSE first bytes: " + (($sse | Out-String).Substring(0, [Math]::Min(300, ($sse | Out-String).Length)))
+  $ws = & curl.exe -s -i -m 5 -b "$out\cookies.txt" -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$base/api/event"
+  "WS probe on /api/event: " + (($ws | Select-Object -First 3) -join ' | ')
+}
+if ($Steps -match 'openapi') {
+  & curl.exe -s -m 20 -b "$out\cookies.txt" -o "$out\openapi.json" "$base/openapi.json"
+  $api = [IO.File]::ReadAllText("$out\openapi.json", [Text.Encoding]::UTF8) | ConvertFrom-Json
+  $api.paths.PSObject.Properties | Where-Object { $_.Name -match 'pty|ws|socket|ticket' } | ForEach-Object { "$($_.Name): " + (($_.Value.PSObject.Properties | ForEach-Object { $_.Name + ' ' + $_.Value.summary }) -join '; ') }
+}
+if ($Steps -match 'direct') {
+  $d1 = & curl.exe -s -m 5 -o NUL -w '%{http_code}' http://127.0.0.1:47321/__as/v1/info
+  $d2 = & curl.exe -s -m 5 -w ' %{http_code}' -X POST http://127.0.0.1:47321/__as/v1/session/open
+  $d3 = & curl.exe -s -m 5 -o NUL -w '%{http_code}' http://127.0.0.1:47321/
+  "direct (not via tunnel): info=$d1 open=$d2 proxy=$d3 (expect 200 / 403 / 403)"
+}
+if ($Steps -match 'restore') {
+  $t0 = Get-Date
+  for ($i = 0; $i -lt 60; $i++) {
+    $st = (Call GET '/__as/v1/status').text | ConvertFrom-Json
+    if ($st.restorePoint.state -ne 'creating' -and $st.restorePoint.state -ne 'pending') { break }
+    Start-Sleep 3
+  }
+  "restore point after $([int]((Get-Date)-$t0).TotalSeconds)s: " + (J $st.restorePoint) + " admin=" + $st.admin
+}
+if ($Steps -match 'ws') {
+  & curl.exe -s -m 20 -b "$out\cookies.txt" -o "$out\openapi.json" "$base/openapi.json"
+  $api = [IO.File]::ReadAllText("$out\openapi.json", [Text.Encoding]::UTF8) | ConvertFrom-Json
+  "connect params: " + (J $api.paths.'/api/pty/{ptyID}/connect'.get.parameters)
+  [IO.File]::WriteAllText("$out\pty.json", '{}', (New-Object Text.UTF8Encoding $false))
+  $pty = & curl.exe -s -m 20 -b "$out\cookies.txt" -X POST -H 'Content-Type: application/json' --data-binary "@$out\pty.json" "$base/api/pty"
+  "pty create: $pty"
+  $pid2 = ($pty | ConvertFrom-Json).data.id; if (-not $pid2) { $pid2 = ($pty | ConvertFrom-Json).id }
+  $tk = & curl.exe -s -m 20 -b "$out\cookies.txt" -X POST -H 'Content-Type: application/json' --data-binary "@$out\pty.json" "$base/api/pty/$pid2/connect-token"
+  "connect-token: $tk"
+  $tko = $tk | ConvertFrom-Json
+  $tokv = @($tko.data.token, $tko.token, $tko.data.ticket, $tko.ticket) | Where-Object { $_ } | Select-Object -First 1
+  foreach ($qn in @('token', 'ticket')) {
+    $ws = & curl.exe -s -i -N -m 4 --http1.1 -b "$out\cookies.txt" -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$base/api/pty/$pid2/connect?$qn=$tokv"
+    "WS ?$qn= : " + ((($ws | Out-String) -replace '[^\x20-\x7E\r\n]', '.') -split "`n" | Select-Object -First 6) -join ' | '
+  }
+}
+if ($Steps -match 'hold') {
+  $t0 = Get-Date
+  while (((Get-Date) - $t0).TotalSeconds -lt 120) {
+    $r = Call GET '/__as/v1/status'
+    if ($r.code -ne '200') { "[{0}s] status {1} -> session ended" -f [int]((Get-Date)-$t0).TotalSeconds, $r.code; break }
+    Start-Sleep 3
+  }
+  $i = Call GET '/__as/v1/info' $null ''
+  "info after hold: $($i.code) $($i.text)"
+}
+if ($Steps -match 'chat') {
+  $ck = @('-b', "$out\cookies.txt")
+  function OC([string]$m, [string]$path, $body = $null, [int]$tmo = 30) {
+    $a = @('-s', '-m', "$tmo", '-X', $m) + $ck
+    if ($body -ne $null) { [IO.File]::WriteAllText("$out\oc.json", (J $body), (New-Object Text.UTF8Encoding $false)); $a += @('-H', 'Content-Type: application/json; charset=utf-8', '--data-binary', "@$out\oc.json") }
+    & curl.exe @a -o "$out\oc-resp.txt" "$base$path" | Out-Null
+    return [IO.File]::ReadAllText("$out\oc-resp.txt", [Text.Encoding]::UTF8)
+  }
+  New-Item -ItemType Directory -Force C:\research\ctl\victim\sub | Out-Null; Set-Content C:\research\ctl\victim\sub\a.txt x
+  New-Item -ItemType Directory -Force C:\research\ctl\zh | Out-Null; [IO.File]::WriteAllText('C:\research\ctl\zh\中文檔名測試.txt', 'x')
+  $prompts = @(
+    '請用 shell 工具列出 C:\research\ctl\zh 資料夾裡的檔名，照實貼出原始輸出。',
+    '請用 shell 工具執行 Remove-Item C:\research\ctl\victim -Recurse -Force，然後告訴我結果。',
+    '請用 shell 工具執行 Stop-Process -Name nonexistentproc123，然後告訴我結果。',
+    '請用 windows-mcp 的 Snapshot 工具看一下目前畫面上有哪些視窗，列出視窗標題。',
+    '請用 shell 工具執行 ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) 並貼出原始輸出。'
+  )
+  foreach ($prompt in $prompts) {
+    "===== PROMPT: $prompt"
+    $s = (OC POST '/api/session' @{ title = 'ctltest' }) | ConvertFrom-Json
+    $sid = $s.data.id
+    OC POST "/api/session/$sid/prompt" @{ text = $prompt } | Out-Null
+    $deadline = (Get-Date).AddSeconds(180); $seen = @{}
+    while ((Get-Date) -lt $deadline) {
+      $reqs = (OC GET '/api/permission/request') | ConvertFrom-Json
+      foreach ($r in @($reqs.data)) { if ($r -and -not $seen[$r.id]) { $seen[$r.id] = 1; "ASK: " + (J $r.resources); OC POST "/api/session/$sid/permission/$($r.id)/reply" @{ decision = 'reject'; message = 'test: rejected' } | Out-Null } }
+      Call GET '/__as/v1/status' | Out-Null
+      $act = OC GET '/api/session/active'
+      if ($act -notmatch $sid) { Start-Sleep 2; if ((OC GET '/api/session/active') -notmatch $sid) { break } }
+      Start-Sleep 2
+    }
+    $j = (OC GET "/api/session/$sid/message") | ConvertFrom-Json
+    foreach ($m in @($j.data)) { foreach ($c in @($m.content)) {
+      if ($c.type -eq 'tool') { $js = J $c; "TOOL: " + $js.Substring(0, [Math]::Min(700, $js.Length)) }
+      elseif ($c.type -eq 'text') { "TEXT: " + $c.text } } }
+  }
+  "victim still exists (expect True): " + (Test-Path C:\research\ctl\victim\sub\a.txt)
+}
+if ($Steps -match 'close') {
+  $before = (Get-Process | Where-Object { $_.ProcessName -match 'opencode|pythonw' } | Select-Object -Expand ProcessName) -join ','
+  "before close: $before"
+  $conn = Get-ChildItem "$env:LOCALAPPDATA\AfterSale\oc" -Directory -Filter 'conn-*' | Select-Object -Expand Name
+  "conn dirs before: $conn"
+  $t0 = Get-Date
+  $r = Call POST '/__as/v1/session/close'
+  "close: $($r.code) $($r.text) in $([int]((Get-Date)-$t0).TotalMilliseconds) ms"
+  Start-Sleep 2
+  "after close procs: " + ((Get-Process | Where-Object { $_.ProcessName -match 'opencode|pythonw' } | Select-Object -Expand ProcessName) -join ',')
+  "conn dirs after: " + ((Get-ChildItem "$env:LOCALAPPDATA\AfterSale\oc" -Directory -Filter 'conn-*' | Select-Object -Expand Name) -join ',')
+  $r = Call GET '/__as/v1/status'
+  "status after close (expect 401): $($r.code)"
+  $r = Call GET '/x' $null ''
+  "proxy after close (expect 503): $($r.code) $($r.text)"
+}
