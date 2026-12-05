@@ -56,7 +56,7 @@
     $('alert').classList.toggle('hidden', !alertMsg);
     $('alert').classList.toggle('info', !st.httpError && st.phase === 'offline');
     $('alertText').textContent = st.httpError
-      ? st.httpError + '\n請關閉佔用這個埠的程式，再按「重試」。在那之前 ID 和密碼先不顯示，因為客服現在連不上。'
+      ? st.httpError + '\n請先關閉佔用這個埠的程式，再按「重試」。客服現在連不上，所以先不顯示 ID 和密碼。'
       : (alertMsg || '');
     $('retryBtn').classList.toggle('hidden', !(st.phase === 'error' || st.httpError));
 

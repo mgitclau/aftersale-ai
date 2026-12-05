@@ -103,9 +103,15 @@ mod tests {
     #[test]
     fn disabled_service_from_the_qa_vm_is_recognised_without_looking_at_text() {
         // Checkpoint-Computer on the zh-CN VM: FQID ServiceDisabled, HResult 0x80070057 (ArgumentException).
-        let o = parse_result("RESULT:failed:ServiceDisabled,Microsoft.PowerShell.Commands.CheckpointComputerCommand|0x80070057|");
+        let o = parse_result("RESULT:failed:ServiceDisabled,Microsoft.PowerShell.Commands.CheckpointComputerCommand|0x80070057|noshadow");
         assert_eq!(o, RestoreOutcome::Failed(RestoreCause::Disabled));
         assert_eq!(RestoreCause::Disabled.message(), "系統還原未啟用（Windows 的系統保護已關閉）");
+    }
+
+    #[test]
+    fn disabled_service_id_alone_is_enough() {
+        let o = parse_result("RESULT:failed:ServiceDisabled,Microsoft.PowerShell.Commands.CheckpointComputerCommand|0x80070057|");
+        assert_eq!(o, RestoreOutcome::Failed(RestoreCause::Disabled));
     }
 
     #[test]
