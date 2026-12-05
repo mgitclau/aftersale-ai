@@ -10,7 +10,7 @@
   "scripts": {
     "start": "electron .",
     "mock": "node dev/mock-controlled.js",
-    "test": "node --test test/",
+    "test": "node --test \"test/*.test.js\"",
     "prepare-resources": "node scripts/prepare-resources.js",
     "dist": "node scripts/prepare-resources.js && electron-builder --win nsis --publish never",
     "icon": "node scripts/make-icon.js"
