@@ -140,6 +140,7 @@ class Connection extends EventEmitter {
       const w = await rd.waitWindow('remote', this.rid, 45000, () => this.state !== 'connected');
       if (this.state !== 'connected') { if (w) rd.closeRemote(w.hwnd); return; }
       if (!w) throw new Error('遠端畫面視窗沒有出現');
+      if (this.ctx.hwndInUse(w.hwnd, this)) throw new Error('RustDesk 把這台電腦的畫面開在另一個分頁的視窗裡。請關閉所有分頁、結束 RustDesk 後再連線。');
       this.remote.hwnd = w.hwnd;
       if (this.ctx.embedMode() === 'separate') {
         this.remote.state = 'separate';
@@ -292,6 +293,13 @@ class Connection extends EventEmitter {
     const ses = electronSession.fromPartition(this.partition);
     ses.setPermissionRequestHandler((wc, perm, cb) => cb(perm === 'clipboard-sanitized-write'));
     ses.setPermissionCheckHandler((wc, perm) => perm === 'clipboard-sanitized-write');
+    // OpenCode's workbox service worker breaks later top-level navigations in the same partition
+    // (pop-out window, reload → net::ERR_FAILED). It only adds offline caching, so never let it register.
+    ses.webRequest.onBeforeRequest((details, cb) => {
+      let block = false;
+      try { block = new URL(details.url).pathname === '/sw.js'; } catch (_) {}
+      cb(block ? { cancel: true } : {});
+    });
     const view = new WebContentsView({
       webPreferences: { partition: this.partition, contextIsolation: true, sandbox: true, nodeIntegration: false, spellcheck: false }
     });

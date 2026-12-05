@@ -137,6 +137,7 @@ function ctxFor() {
     staffName, agentConfig, serverConfig, targetVersion,
     embedMode: () => (store.settings.embedMode === 'separate' ? 'separate' : 'child'),
     parentHwnd, toPhysical, relayout,
+    hwndInUse: (hwnd, self) => Array.from(conns.values()).some(c => c !== self && c.remote && c.remote.hwnd === hwnd),
     usedPorts: () => Array.from(conns.values()).map(c => c.port).filter(Boolean),
     otherTunnels: self => Array.from(conns.values()).filter(c => c !== self && c.state === 'connected' && !direct).map(c => ({ id: c.rid, password: c.password })),
     contextMenu,

@@ -56,6 +56,7 @@ jobs:
           cache-dependency-path: controller/package-lock.json
       - run: npm ci
       - name: Unit tests (Windows)
+        timeout-minutes: 5
         run: npm test
       - name: Check koffi loads on this architecture
         run: node -e "const k=require('koffi');const u=k.load('user32.dll');console.log('koffi',k.version||'',process.arch,typeof u.func)"

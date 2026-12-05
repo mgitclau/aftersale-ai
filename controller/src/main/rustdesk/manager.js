@@ -141,9 +141,11 @@ class RustDeskManager {
     }
     const strip = Math.round(TAB_STRIP_DIP * w32.dpiScale(hwnd));
     const x = rect.x, y = rect.y - strip, w = rect.width, h = rect.height + strip;
-    const key = [x, y, w, h].join(',');
-    if (e.lastKey !== key || !w32.isVisible(hwnd)) {
-      w32.setPos(hwnd, x, y, w, h, C.SWP_NOACTIVATE | C.SWP_SHOWWINDOW, C.HWND_TOP);
+    // Always re-assert position (RustDesk restores its own saved geometry after opening);
+    // re-apply the clip region only when the size changed (it triggers a repaint).
+    w32.setPos(hwnd, x, y, w, h, C.SWP_NOACTIVATE | C.SWP_SHOWWINDOW, C.HWND_TOP);
+    const key = [w, h, strip].join(',');
+    if (e.lastKey !== key) {
       w32.clipTop(hwnd, w, h, strip);
       e.lastKey = key;
     }
