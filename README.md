@@ -2,6 +2,15 @@
 
 Customer-support remote assistance for Windows: staff connect to a customer PC with RustDesk ID + password, and an AI agent (OpenCode) running on the customer PC diagnoses and fixes problems under the staff's supervision.
 
+## Download 3.2.2
+
+| | Windows x64 (most PCs) | Windows ARM64 |
+|---|---|---|
+| **控制端 Controller** (staff, installer) | [AfterSaleController-3.2.2-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.2.2/AfterSaleController-3.2.2-x64-setup.exe) | [AfterSaleController-3.2.2-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.2.2/AfterSaleController-3.2.2-arm64-setup.exe) |
+| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.2.2/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.2.2/AfterSaleAssistant-arm64.exe) |
+
+SHA256 files and release notes: [controller-v3.2.2](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.2.2) · [controlled-v3.2.2](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.2.2). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
+
 | Folder | What |
 |---|---|
 | `controller/` | 控制端 — Electron app for support staff (Windows x64 / ARM64) |
