@@ -43,7 +43,10 @@ function world() {
     { hwnd: 12, className: 'RustdeskMultiWindow', title: 'AS-297823200 - Port Forward - RustDesk', alive: true, visible: false, style: 0x04CF0000, ex: 0x100, reshow: true },
     { hwnd: 13, className: 'RustdeskMultiWindow', title: 'AS-555666777 - File Transfer - RustDesk', alive: true, visible: true, style: 0x14CF0000, ex: 0x100 },
     { hwnd: 14, className: 'RustdeskMultiWindow', title: '123123123 - Remote Desktop - RustDesk', alive: true, visible: true, style: 0x14CF0000, ex: 0x100 }, // staff's own RustDesk use
-    { hwnd: 15, className: 'RustdeskMultiWindow', title: 'AS-888777666 - Remote Desktop - RustDesk', alive: true, visible: true, style: POPUP_STYLE, ex: POPUP_EX }
+    { hwnd: 15, className: 'RustdeskMultiWindow', title: 'AS-888777666 - Remote Desktop - RustDesk', alive: true, visible: true, style: POPUP_STYLE, ex: POPUP_EX },
+    // emptied by RustDesk earlier (hidden, normal styles) / hidden but still in our popup styles (crash while on another page)
+    { hwnd: 16, className: 'RustdeskMultiWindow', title: 'AS-297823200 - File Transfer - RustDesk', alive: true, visible: false, style: 0x04CF0000, ex: 0x100 },
+    { hwnd: 17, className: 'RustdeskMultiWindow', title: 'AS-297823200@pc - Remote Desktop - RustDesk', alive: true, visible: false, style: (C.WS_POPUP | C.WS_CLIPSIBLINGS) >>> 0, ex: POPUP_EX }
   ];
 }
 const rd = () => new RustDeskManager({ exePath: 'C:\\rustdesk.exe', log: () => {} });
@@ -53,11 +56,11 @@ test('start-up: every AS- window (remote, port forward, file transfer) is closed
   const m = rd();
   const n = await m.closeLeftovers({ id: null });
   m.stopJanitor();
-  assert.strictEqual(n, 4);
+  assert.strictEqual(n, 6);
   const closed = calls.filter(c => c[0] === 'close').map(c => c[1]).sort();
-  assert.deepStrictEqual(closed, [11, 12, 13, 15]);
+  assert.deepStrictEqual(closed, [11, 12, 13, 15, 16, 17]); // start-up: hidden ones too
   assert.ok(!byHwnd(14).closed, 'not our window');
-  for (const h of [11, 12, 13, 15]) assert.strictEqual(byHwnd(h).visible, false, 'still visible: ' + h);
+  for (const h of [11, 12, 13, 15, 16, 17]) assert.strictEqual(byHwnd(h).visible, false, 'still visible: ' + h);
   // the floating remote window got normal styles back (RustDesk re-uses it for the next session)
   const w = byHwnd(11);
   assert.strictEqual(w.style & C.WS_POPUP, 0);
@@ -70,12 +73,13 @@ test('per customer: only that ID\'s remote / file windows; windows of live tabs 
   world();
   const m = rd();
   const n = await m.closeLeftovers({ id: '297823200', inUse: h => h === 15 });
-  assert.strictEqual(n, 1);
-  assert.deepStrictEqual(calls.filter(c => c[0] === 'close').map(c => c[1]), [11]);
+  assert.strictEqual(n, 2);
+  // 11 (visible) and 17 (hidden, our styles); 16 is an emptied window (hidden, normal styles) → skipped, no extra wait
+  assert.deepStrictEqual(calls.filter(c => c[0] === 'close').map(c => c[1]).sort(), [11, 17]);
   // a window this process has attached (embeds) is never a leftover
   world();
   const m2 = rd();
-  m2.embeds.set(11, {});
+  m2.embeds.set(11, {}); m2.embeds.set(17, {});
   assert.strictEqual(await m2.closeLeftovers({ id: '297823200' }), 0);
   assert.strictEqual(calls.length, 0);
 });

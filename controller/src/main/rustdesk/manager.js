@@ -115,7 +115,16 @@ class RustDeskManager {
     if (!this.available()) return 0;
     const kinds = forward ? ['remote', 'files', 'forward'] : ['remote', 'files'];
     const wins = [];
-    for (const k of kinds) for (const w of this.windows(k, id)) if (!this.embeds.has(w.hwnd) && !inUse(w.hwnd)) wins.push({ ...w, kind: k });
+    for (const k of kinds) {
+      for (const w of this.windows(k, id)) {
+        if (this.embeds.has(w.hwnd) || inUse(w.hwnd)) continue;
+        // Per customer: a hidden window with normal styles is one RustDesk already emptied (closed by us earlier and
+        // kept for re-use) — closing it again only costs time. Start-up closes everything (a crashed controller may
+        // have hidden a live window while the staff looked at another page).
+        if (id != null && !w.visible && !this.hasOurStyles(w.hwnd)) continue;
+        wins.push({ ...w, kind: k });
+      }
+    }
     if (!wins.length) return 0;
     if (wins.some(w => w.kind === 'forward')) this.startJanitor(); // the emptied port-forward window re-appears later
     for (const w of wins) {
@@ -133,12 +142,19 @@ class RustDeskManager {
 
   // Undo what attach() did to a window we no longer track: no owner, no clip region, a normal frame,
   // not layered / click-through / tool window. RustDesk re-uses the window for the next session of that customer.
-  normalize(hwnd) {
+  hasOurStyles(hwnd) {
     const C = w32.C;
-    if (!w32.isWindow(hwnd)) return;
+    if (!w32.isWindow(hwnd)) return false;
     const style = w32.getStyle(hwnd);
     const ex = w32.getExStyle(hwnd);
-    if (!(style & C.WS_POPUP) && !(style & C.WS_CHILD) && !(ex & (C.WS_EX_LAYERED | C.WS_EX_TRANSPARENT | C.WS_EX_TOOLWINDOW))) return;
+    return !!((style & C.WS_POPUP) || (style & C.WS_CHILD) || (ex & (C.WS_EX_LAYERED | C.WS_EX_TRANSPARENT | C.WS_EX_TOOLWINDOW)));
+  }
+
+  normalize(hwnd) {
+    const C = w32.C;
+    if (!this.hasOurStyles(hwnd)) return;
+    const style = w32.getStyle(hwnd);
+    const ex = w32.getExStyle(hwnd);
     w32.hide(hwnd);
     w32.setOwner(hwnd, 0);
     if (style & C.WS_CHILD) w32.setParent(hwnd, 0);
