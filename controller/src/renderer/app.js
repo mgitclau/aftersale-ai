@@ -509,6 +509,9 @@ ACT.doConnect = async () => {
   // dialog (fix the ID / password and press 連線 again). Tabs that were open before (e.g. 未連線 after a lost
   // connection) stay, with 重新連線.
   if (added && !isOn(rid)) dropTab(rid);
+  // Cancelled from anywhere (the dialog's 取消 / × / Esc, or the tab's 取消連線): same as the dialog's 取消 — the
+  // dialog closes, no error (3.2.3).
+  if (r.cancelled) { if (S.modal && el('cErr')) closeModal(); return; }
   if (S.modal && el('cErr')) { el('cErr').textContent = r.message || '連線失敗'; el('cGo').disabled = false; paintSteps(true); }
 };
 function dropTab(rid) {

@@ -92,6 +92,9 @@ class Connection extends EventEmitter {
   }
 
   log(m) { this.ctx.log(`[${this.rid}] ${m}`); }
+  // What the connect dialog gets back (3.2.3): a cancelled attempt (dialog 取消 / × / Esc, the tab's 取消連線) is not
+  // an error — the dialog just closes.
+  result(ok) { return { ok: !!ok, message: ok ? null : this.error, cancelled: !ok && this.cancelled }; }
   changed() { this.emit('changed', this.snapshot()); }
 
   snapshot() {

@@ -285,3 +285,32 @@ test('N-1: a stale port-forward tab (port never opens) → close the shared wind
   assert.deepStrictEqual(rec.closeTunnels[0].map(k => k.id), ['555666777', '123456789']); // others re-armed, ours re-opened
   c.stopPolling(); c.stopWatch();
 });
+
+// ---------- 3.2.3: a cancelled attempt is not an error (the connect dialog just closes) ----------
+test('cancel while connecting → result says cancelled, no error message', { timeout: 20000 }, async () => {
+  const port = await findFreePort(47850, []);
+  const ctx = { store: { logConnectionStart: () => 'x', logConnectionEnd: () => {} }, rustdesk: null, direct: () => port, log: () => {}, relayout: () => {}, otherTunnels: () => [] };
+  const c = new Connection(ctx, { rid: '123456789', password: '12345678' });
+  setTimeout(() => { c.disconnect(); }, 800); // the tab's 取消連線 / the dialog's 取消 → conn:cancel → disconnect()
+  const ok = await c.connect();
+  assert.strictEqual(ok, false);
+  assert.deepStrictEqual(c.result(ok), { ok: false, message: null, cancelled: true });
+  assert.strictEqual(c.state, 'closed');
+});
+
+test('a real failure → result carries the message and is not cancelled', { timeout: 20000 }, async () => {
+  const port = await findFreePort(47860, []);
+  const ctx = { store: { logConnectionStart: () => 'x', logConnectionEnd: () => {} }, rustdesk: null, direct: () => port, log: () => {}, relayout: () => {}, otherTunnels: () => [], connectTimeoutMs: 1500, probeTimeoutMs: 500 };
+  const c = new Connection(ctx, { rid: '123456789', password: '12345678' });
+  const ok = await c.connect();
+  assert.strictEqual(ok, false);
+  const r = c.result(ok);
+  assert.strictEqual(r.cancelled, false);
+  assert.ok(r.message && r.message.length > 0, 'failure reason for the dialog');
+  assert.strictEqual(c.state, 'failed');
+});
+
+test('success → ok, no message, not cancelled', () => {
+  const c = new Connection({ log: () => {} }, { rid: '123456789', password: '12345678' });
+  assert.deepStrictEqual(c.result(true), { ok: true, message: null, cancelled: false });
+});

@@ -203,7 +203,7 @@ async function startConnection({ rid, password, name, remember }) {
     return { ok, machineName: conn.info && conn.info.machineName };
   });
   if (ok) relayout();
-  return { ok, message: conn.error };
+  return conn.result(ok);
 }
 
 async function disconnectAll() {
