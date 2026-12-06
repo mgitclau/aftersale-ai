@@ -19,13 +19,18 @@ Used unmodified and downloaded from their official releases (or rebuilt from off
 - [OpenCode](https://github.com/anomalyco/opencode) 2.4.3 — MIT
 - [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 0.9.1 — MIT; bundled with python.org embeddable CPython 3.14.10 (PSF License)
 
-## Release 3.2.1 — tested
-End-to-end tested in a single Windows 11 ARM64 VM (RustDesk connecting to its own ID), x64 builds under emulation. Reports: `docs/test-report-2026-12-06.md`, `docs/test-report-2026-12-06-regression.md`.
+## Release 3.2.2 — tested
+End-to-end tested in a single Windows 11 ARM64 VM (RustDesk connecting to its own ID), x64 builds under emulation. Report: `docs/test-report-2026-12-06-v3.2.2.md` (3.2.1: `docs/test-report-2026-12-06.md`, `docs/test-report-2026-12-06-regression.md`).
 
-Known issues in 3.2.1:
-- After the controller crashes, reopening it and reconnecting with the same password fails (misleading "RustDesk 沒有建立隧道" message) until the leftover RustDesk windows are closed, or the customer presses 斷開 and reads out the new password.
-- A failed connection leaves its tab open (close it manually).
-- 測試連線 shows `無法連線：fetch failed` when the API server refuses the connection.
-- In the 遠端連線中 state (staff app gone, RustDesk still connected) the customer window still shows the line 客服正在遠端協助你 as well.
+Fixed in 3.2.2 (known issues of 3.2.1):
+- Controller crash → reopen → reconnect with the same password works again (~2.5 s to the remote screen, ~8 s to the agent, back in the same OpenCode conversation). The controller closes the RustDesk windows a crashed controller left behind, and the controlled program lets the same controller (`controllerId`) replace its own still-live session at once (contract §3, §4).
+- A failed or cancelled connection no longer leaves a tab; the reason stays in the connect dialog.
+- 測試連線 explains blocked ports (e.g. `:9`) in Chinese and never shows `fetch failed`.
+- The customer window's 遠端連線中 state (staff app gone, RustDesk still connected) reads 遠端連線中 / 客服的遠端畫面仍連著這台電腦 / AI 已停止 — no more 已連線 + 客服正在遠端協助你.
+
+Known issues in 3.2.2:
+- A failed or cancelled connection with 記住這台電腦 ticked still saves that ID as a remembered computer (shows in 最近連線過 / 客戶與裝置; delete it with 忘記). Same in 3.2.1.
+- After the staff presses 斷開, the customer window shows the 遠端連線中 state for ~4 s before 已就緒 (RustDesk closes its connection a moment after the session ends).
+- A 3.2.1 controlled program does not know `controllerId`: reconnecting to it within 20 s of a crash still says busy (wait 20 s).
 - Installers are not code-signed (SmartScreen warning). RustDesk shows a Windows Firewall prompt on the first incoming connection when not elevated.
 - The controlled program is ~32–35 MB (RustDesk alone is ~25 MB), above the PRD's 15 MB goal (D-6).
