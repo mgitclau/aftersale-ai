@@ -222,7 +222,16 @@ impl App {
 
     /// Ends the session: stop the agent, forget the model API config, back to idle.
     pub async fn close_session(self: &Arc<Self>, reason: CloseReason) {
-        let had = self.session.lock().unwrap().take();
+        let had = {
+            let mut g = self.session.lock().unwrap();
+            let had = g.take();
+            // Staff pressed 斷開: the customer sees 已就緒 at once, not the RustDesk connection that is still closing
+            // (3.2.3). Done under the session lock so tick() cannot feed the old session in between.
+            if reason == CloseReason::Staff && had.is_some() {
+                self.conn.lock().unwrap().staff_closed(now_ms());
+            }
+            had
+        };
         if let Some(s) = &had {
             log::info!("closing session of {:?} ({:?})", s.staff_name, reason);
         }
@@ -240,7 +249,9 @@ impl App {
         // Real RustDesk connection state (BUG-2): independent of the API session.
         {
             let present = self.rd.lock().unwrap().connections;
-            let since = self.session.lock().unwrap().as_ref().map(|s| s.since_ms);
+            // Lock order session → conn (as in close_session): the sample and the session belong together.
+            let g = self.session.lock().unwrap();
+            let since = g.as_ref().map(|s| s.since_ms);
             self.conn.lock().unwrap().observe(present, since, now_ms());
         }
         let timed_out = {

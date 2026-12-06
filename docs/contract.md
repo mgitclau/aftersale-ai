@@ -51,7 +51,7 @@ Auth: `POST /__as/v1/session/open` returns a `token`; every other call except `G
 | `POST /agent/stop` | – | `{"ok":true}` | Interrupt active OpenCode sessions, stop OpenCode. Keeps config. |
 | `POST /agent/start` | – | `{"ok":true}` | Start again with the stored config. |
 | `POST /agent/update` | `{"version":"2.4.3"}` | `{"ok":true}` | Download that OpenCode version (must exist in the built-in manifest, else `400`), verify, restart agent. |
-| `POST /session/close` | – | `{"ok":true}` | Staff disconnect: stop agent, delete model API config, end session, UI back to idle. Password NOT rotated. |
+| `POST /session/close` | – | `{"ok":true}` | Staff disconnect: stop agent, delete model API config, end session, UI back to idle at once (3.2.3: the staff's RustDesk connection, which closes right after this call, is not shown as 遠端連線中 for up to 10 s; still there after that → shown). Password NOT rotated. |
 
 Session timeout: if no authenticated call for `timeoutMs` (20 s) → same as `/session/close` (PRD: connection lost ⇒ stop agent, delete key).
 

@@ -13,6 +13,7 @@ app.commandLine.appendSwitch('lang', 'zh-TW');
 
 const { Store } = require('./store');
 const { Connection } = require('./connection');
+const { blankCustomer, connectWithCustomer } = require('./customers');
 const { RustDeskManager, findExe } = require('./rustdesk/manager');
 const w32 = require('./rustdesk/win32');
 const { testModel } = require('./net');
@@ -91,9 +92,6 @@ function agentConfig() {
 // ---------- customers ----------
 function getCustomer(rid) {
   return store.customers[rid] || transient.get(rid) || null;
-}
-function blankCustomer(rid) {
-  return { rid, name: '', device: '', remembered: false, tags: [], memo: '', records: [], lastSeen: null, lastStatus: null, issue: '' };
 }
 function putCustomer(c) {
   if (c.remembered) { transient.delete(c.rid); store.saveCustomer(c); }
@@ -179,8 +177,9 @@ function hookConn(conn) {
   conn.on('changed', snap => {
     send('conn', snap);
     if ((snap.state === 'closed' || snap.state === 'lost' || snap.state === 'failed')) {
+      // Only when we actually reached the customer's program: a cancelled attempt does not count as 最近連線.
       const c = getCustomer(conn.rid);
-      if (c && snap.state !== 'failed') { c.lastSeen = Date.now(); putCustomer(c); }
+      if (c && snap.state !== 'failed' && conn.info) { c.lastSeen = Date.now(); putCustomer(c); }
     }
   });
 }
@@ -193,20 +192,17 @@ async function startConnection({ rid, password, name, remember }) {
   const existing = conns.get(rid);
   if (existing && (existing.state === 'connected' || existing.state === 'connecting')) return { ok: false, message: '這台電腦已經在連線中' };
   if (existing) conns.delete(rid);
-  let c = getCustomer(rid) || blankCustomer(rid);
-  if (name) c.name = name;
-  if (remember) c.remembered = true;
-  putCustomer(c);
-  const conn = new Connection(ctxFor(), { rid, password, name: c.name });
-  conns.set(rid, conn);
-  hookConn(conn);
-  send('conn', conn.snapshot());
-  const ok = await conn.connect();
-  if (ok) {
-    const cu = getCustomer(rid);
-    if (cu && !cu.name && conn.info && conn.info.machineName) { cu.device = cu.device || conn.info.machineName; putCustomer(cu); }
-    relayout();
-  }
+  // The typed name and 記住這台電腦 are committed only after the connection succeeded (3.2.3, customers.js).
+  let conn = null;
+  const { ok } = await connectWithCustomer({ get: getCustomer, put: putCustomer }, rid, { name, remember }, async displayName => {
+    conn = new Connection(ctxFor(), { rid, password, name: displayName });
+    conns.set(rid, conn);
+    hookConn(conn);
+    send('conn', conn.snapshot());
+    const ok = await conn.connect();
+    return { ok, machineName: conn.info && conn.info.machineName };
+  });
+  if (ok) relayout();
   return { ok, message: conn.error };
 }
 

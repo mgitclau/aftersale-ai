@@ -15,6 +15,11 @@ pub const ABSENT_SAMPLES_TO_END: u32 = 3;
 /// Consecutive samples with a RustDesk connection before the UI shows it (when there is no API session).
 /// A rejected login (wrong password) can spawn the window for a moment; do not flash "客服正在遠端協助你".
 pub const PRESENT_SAMPLES_TO_START: u32 = 2;
+/// After the staff pressed 斷開 (`/session/close`) the controller closes its RustDesk windows right after the call,
+/// so the RustDesk connection here lingers for a moment (≈1 s, plus the debounce above ≈ 4 s of 遠端連線中 in 3.2.2).
+/// That connection is the staff leaving: show idle at once and ignore RustDesk for up to this long. If a connection
+/// is still there afterwards (the controller did not close its windows), it is shown again as 遠端連線中.
+pub const STAFF_CLOSE_GRACE_MS: i64 = 10_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct ConnTracker {
@@ -22,6 +27,8 @@ pub struct ConnTracker {
     since_ms: Option<i64>,
     present_run: u32,
     absent_run: u32,
+    /// Set by [`ConnTracker::staff_closed`]: RustDesk samples before this time are ignored (no API session).
+    ignore_rd_until_ms: Option<i64>,
 }
 
 /// What the customer UI shows.
@@ -44,6 +51,13 @@ impl ConnTracker {
     /// * `rd_present`: a RustDesk connection window exists right now.
     /// * `session_since_ms`: start time of the API session, if one is open.
     pub fn observe(&mut self, rd_present: bool, session_since_ms: Option<i64>, now_ms: i64) {
+        if let Some(until) = self.ignore_rd_until_ms {
+            if session_since_ms.is_none() && now_ms < until {
+                return; // the staff's RustDesk connection is still closing: stay idle
+            }
+            // a new session (reconnect) or the grace is over: back to normal, counting from zero
+            self.ignore_rd_until_ms = None;
+        }
         if rd_present {
             self.present_run = self.present_run.saturating_add(1);
             self.absent_run = 0;
@@ -71,6 +85,12 @@ impl ConnTracker {
     /// Forget everything (customer pressed 斷開 / RustDesk restarted: every connection is gone).
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// The staff ended the session (斷開 in the controller): idle at once; the RustDesk connection that is still
+    /// closing is not shown for [`STAFF_CLOSE_GRACE_MS`]. Call while the API session is being removed.
+    pub fn staff_closed(&mut self, now_ms: i64) {
+        *self = Self { ignore_rd_until_ms: Some(now_ms + STAFF_CLOSE_GRACE_MS), ..Self::default() };
     }
 
     pub fn view(&self, session_since_ms: Option<i64>) -> ConnView {
@@ -199,6 +219,73 @@ mod tests {
         // a stale sample right after reset must not bring it back at once
         t.observe(true, None, 99_000);
         assert!(!t.view(None).active);
+    }
+
+    /// 3.2.3: staff pressed 斷開 → idle at once, although RustDesk's connection window lingers a few seconds.
+    #[test]
+    fn staff_close_goes_idle_at_once_while_rustdesk_lingers() {
+        let mut t = ConnTracker::new();
+        t.observe(true, Some(5_000), 6_000);
+        t.observe(true, Some(5_000), 7_000);
+        t.staff_closed(8_000);
+        assert_eq!(t.view(None), ConnView { active: false, api_session: false, since_ms: None });
+        // the staff's RustDesk connection takes a few seconds to go away
+        for i in 0..4 {
+            t.observe(true, None, 8_500 + i * 1000);
+            assert!(!t.view(None).active, "lingering connection after 斷開 is not 遠端連線中");
+        }
+        for i in 0..10 {
+            t.observe(false, None, 12_500 + i * 1000);
+            assert!(!t.view(None).active);
+        }
+    }
+
+    /// If the controller did not close its RustDesk windows, the customer must still see it after the grace.
+    #[test]
+    fn staff_close_shows_a_connection_that_outlives_the_grace() {
+        let mut t = ConnTracker::new();
+        t.observe(true, Some(5_000), 6_000);
+        t.staff_closed(8_000);
+        let end = 8_000 + STAFF_CLOSE_GRACE_MS;
+        let mut now = 9_000;
+        while now < end {
+            t.observe(true, None, now);
+            assert!(!t.view(None).active);
+            now += 1000;
+        }
+        t.observe(true, None, end);
+        assert!(!t.view(None).active, "counts from zero after the grace: one sample is not enough");
+        t.observe(true, None, end + 1000);
+        let v = t.view(None);
+        assert!(v.active && !v.api_session, "still connected after the grace → 遠端連線中");
+        assert_eq!(v.since_ms, Some(end + 1000));
+    }
+
+    /// A reconnect right after 斷開 opens a new session: shown at once, the grace is dropped.
+    #[test]
+    fn new_session_during_grace_is_shown_immediately() {
+        let mut t = ConnTracker::new();
+        t.observe(true, Some(5_000), 6_000);
+        t.staff_closed(8_000);
+        t.observe(true, Some(9_000), 9_000);
+        let v = t.view(Some(9_000));
+        assert!(v.active && v.api_session);
+        assert_eq!(v.since_ms, Some(9_000));
+        // and that session later timing out with RustDesk still there is 遠端連線中 again (no grace left)
+        for i in 0..5 {
+            t.observe(true, None, 40_000 + i * 1000);
+        }
+        assert!(t.view(None).active);
+    }
+
+    #[test]
+    fn customer_reset_clears_the_grace() {
+        let mut t = ConnTracker::new();
+        t.staff_closed(8_000);
+        t.reset();
+        t.observe(true, None, 9_000);
+        t.observe(true, None, 10_000);
+        assert!(t.view(None).active, "after reset RustDesk samples count normally");
     }
 
     #[test]
