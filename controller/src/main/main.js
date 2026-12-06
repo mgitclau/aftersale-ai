@@ -32,6 +32,7 @@ const transient = new Map(); // customers that are not remembered (memory only)
 let lastLayout = null;
 let bigRestore = null;
 let quitting = false;
+let leftovers = Promise.resolve(); // start-up cleanup of RustDesk windows a crashed controller left behind (N-1)
 
 // ---------- logging (no passwords / keys ever reach this) ----------
 let logFile = null;
@@ -136,6 +137,8 @@ function ctxFor() {
   return {
     app, store, rustdesk: direct ? null : rustdesk, direct, win, log,
     controllerVersion: app.getVersion(),
+    controllerId: () => store.controllerId(),
+    leftovers: () => leftovers,
     staffName, agentConfig, serverConfig, targetVersion,
     embedMode: () => process.env.AS_EMBED_MODE || (store.settings.embedMode === 'separate' ? 'separate' : 'owned'),
     parentHwnd, toPhysical, relayout,
@@ -479,6 +482,15 @@ if (!app.requestSingleInstanceLock()) {
       log('dev direct mode (no RustDesk): default port ' + def);
     }
     log(`start v${app.getVersion()} ${process.platform}/${process.arch} rustdesk=${exe || 'missing'}`);
+    // N-1: a controller that crashed or was killed leaves its RustDesk windows behind, still connected to the customer
+    // (the remote window floats on the desktop, the hidden tunnel keeps its port). Nothing in this new process owns
+    // them yet, so every "AS-" RustDesk window is a leftover: close it. The customer side then shows 等待連線 and the
+    // staff reconnects with the same password; the first connect waits for this.
+    if (!direct) {
+      leftovers = rustdesk.closeLeftovers({ id: null })
+        .then(n => { if (n) log(`closed ${n} leftover RustDesk window(s)`); })
+        .catch(e => log('leftover cleanup: ' + e.message));
+    }
     if (process.platform === 'darwin') {
       Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' }]));
     } else {

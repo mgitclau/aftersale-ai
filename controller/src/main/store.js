@@ -78,6 +78,16 @@ class Store {
 
   saveSettings() { this._save('settings.json', this.settings); }
 
+  // Random, non-secret identity of this controller installation (3.2.2). Sent with /session/open so the controlled
+  // side can tell "the same controller reconnecting" (replace its own session) from another staff member (409 busy).
+  controllerId() {
+    if (typeof this.settings.controllerId !== 'string' || !/^[0-9a-f]{32}$/.test(this.settings.controllerId)) {
+      this.settings.controllerId = require('crypto').randomBytes(16).toString('hex');
+      this.saveSettings();
+    }
+    return this.settings.controllerId;
+  }
+
   // ---------- model API ----------
   // The key is decrypted once at start-up (async safeStorage) and kept in memory; only the encrypted form is on disk.
   async init() {

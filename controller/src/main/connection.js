@@ -36,6 +36,7 @@ const MSG = {
 };
 const CONNECT_TIMEOUT_MS = 20000; // BUG-3: a working tunnel answers /info within ~2-3 s
 const PROBE_TIMEOUT_MS = 6000;
+const HEAL_AFTER_MS = 5000; // N-1: a port-forward window exists but our port is still closed after 5 s → stale tab
 
 // OpenCode switches to its phone layout below 768 CSS px. The agent column is narrower than that, so the OpenCode view gets
 // its own zoom: logical width stays ~780 px while the column is wide enough, otherwise it follows the page zoom (BUG-8).
@@ -119,6 +120,10 @@ class Connection extends EventEmitter {
       if (this.ctx.direct) {
         this.port = this.ctx.direct(this.rid);
       } else {
+        // N-1: windows a crashed controller left behind (start-up cleanup first, then this customer's own leftovers).
+        if (this.ctx.leftovers) await this.ctx.leftovers();
+        try { await rd.closeLeftovers({ id: this.rid, inUse: h => this.ctx.hwndInUse(h, this) }); } catch (e) { this.log('leftovers: ' + e.message); }
+        if (this.cancelled) throw new Error('已取消');
         rdConfig.ensureServer(this.ctx.serverConfig());
         rdConfig.ensureLocalOptions();
         let prefer = null;
@@ -135,10 +140,12 @@ class Connection extends EventEmitter {
       const probeMs = this.ctx.probeTimeoutMs || PROBE_TIMEOUT_MS;
       let listener = !!this.ctx.direct; // did RustDesk open the local port at all?
       let hangs = 0, resets = 0;
+      let healed = false, waitFrom = started, deadline2 = deadline;
+      const healMs = this.ctx.healMs || HEAL_AFTER_MS;
       for (;;) {
         if (this.cancelled) throw new Error('已取消');
         try {
-          const r = await call(this.port, 'GET', '/info', { timeout: Math.max(1000, Math.min(probeMs, deadline - Date.now())) });
+          const r = await call(this.port, 'GET', '/info', { timeout: Math.max(1000, Math.min(probeMs, deadline2 - Date.now())) });
           listener = true;
           if (r.status === 200 && r.json && r.json.product === 'aftersale-controlled') { this.info = r.json; break; }
           resets++; // something answered, but not our program
@@ -147,16 +154,32 @@ class Connection extends EventEmitter {
           if (k !== 'refused') listener = true;
           if (k === 'timeout') hangs++; else if (k !== 'refused') resets++;
         }
-        // RustDesk never opened the port: typically an elevated RustDesk ignoring our non-elevated command line (UIPI).
-        if (!listener && Date.now() - started > 12000) throw new Error('本機的 RustDesk 沒有建立隧道。如果 RustDesk 以系統管理員身分執行，請以相同權限開啟控制中心，或結束 RustDesk 後再試。');
-        if (Date.now() >= deadline) throw new Error(hangs > 0 && resets === 0 ? MSG.wrongPassword : MSG.timeout);
+        // N-1: the port never opened. RustDesk keeps one port-forward window with a tab per customer; a stale tab for
+        // this ID (left by a crashed controller, or the mapping of an earlier port) swallows `--port-forward` and the new
+        // port is never opened. Close the shared window once and re-open every tunnel, ours included.
+        // Only when that window exists: no window at all = RustDesk is still starting, or ignored us (UIPI, below).
+        if (!listener && !healed && rd && Date.now() - started > healMs && rd.windows('forward', null).length > 0) {
+          healed = true;
+          this.log('tunnel port not open after ' + healMs + ' ms: re-opening the port-forward window');
+          if (this.ctx.holdOthers) this.ctx.holdOthers(this, 15000);
+          await rd.closeTunnels([...this.ctx.otherTunnels(this), { id: this.rid, password: this.password }]);
+          waitFrom = Date.now();
+          deadline2 = Math.max(deadline, waitFrom + 12000);
+          continue;
+        }
+        // RustDesk still did not open the port: typically an elevated RustDesk ignoring our non-elevated command line (UIPI).
+        if (!listener && Date.now() - waitFrom > 12000) throw new Error('本機的 RustDesk 沒有建立隧道。如果 RustDesk 以系統管理員身分執行，請以相同權限開啟控制中心，或結束 RustDesk 後再試。');
+        if (Date.now() >= deadline2) throw new Error(hangs > 0 && resets === 0 ? MSG.wrongPassword : MSG.timeout);
         await sleep(1000);
       }
       if (this.info.machineName && !this.name) this.name = this.info.machineName;
 
       // 5: session
       this.step = 1; this.changed();
-      const r = await call(this.port, 'POST', '/session/open', { body: { staffName: this.ctx.staffName(), controllerVersion: this.ctx.controllerVersion }, timeout: 10000 });
+      // controllerId (3.2.2): the controlled side lets the same controller replace its own live session at once
+      // (reconnect after a crash or a lost tunnel, PRD 2.3) instead of answering 409 busy for up to 20 s.
+      const r = await call(this.port, 'POST', '/session/open', { body: { staffName: this.ctx.staffName(), controllerVersion: this.ctx.controllerVersion, controllerId: this.ctx.controllerId ? this.ctx.controllerId() : undefined }, timeout: 10000 });
+      if (r.json && r.json.resumed) this.log('session: replaced our own previous session');
       if (r.status !== 200 || !r.json || !r.json.token) throw new Error(apiError(r, '開始遠端協助'));
       this.token = r.json.token;
       this.heartbeatMs = Math.min(Math.max(Number(r.json.heartbeatMs) || 5000, 2000), 10000);

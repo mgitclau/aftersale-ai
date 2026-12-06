@@ -8,6 +8,7 @@ pub mod manifest;
 pub mod rdconfig;
 pub mod rdpass;
 pub mod restore_err;
+pub mod session;
 pub mod util;
 
 /// Version of the controlled program (also reported by `GET /__as/v1/info`).

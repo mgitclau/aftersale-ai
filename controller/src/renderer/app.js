@@ -492,7 +492,8 @@ ACT.doConnect = async () => {
   el('cErr').textContent = ''; el('cGo').disabled = true;
   S.connecting = rid;
   el('cSteps').hidden = false; paintSteps();
-  if (!S.openTabs.includes(rid)) S.openTabs.push(rid);
+  const added = !S.openTabs.includes(rid); // this attempt opened the tab (it did not exist before)
+  if (added) S.openTabs.push(rid);
   saveTabs(); renderTabs();
   const r = reuse ? await window.as.invoke('conn:reconnect', rid) : await window.as.invoke('conn:connect', { rid, password: pw, name, remember });
   if (reuse && r.needPassword) { S.connecting = null; el('cErr').textContent = MSG.badPassword; el('cGo').disabled = false; el('cSteps').hidden = true; return; }
@@ -502,11 +503,21 @@ ACT.doConnect = async () => {
     S.activeId = rid; S.page = 'work'; saveTabs(); renderNav(); renderPage();
     const k = conn(rid);
     toast(k && k.noApi ? `已連上 ${nameOf(rid)}，但尚未設定模型 API，Agent 沒有啟動` : `已連上 ${nameOf(rid)}`);
-  } else if (S.modal && el('cErr')) {
-    el('cErr').textContent = r.message || '連線失敗'; el('cGo').disabled = false; paintSteps(true);
-    if (!S.customers.get(rid) || !conn(rid)) { /* keep the tab so the failure stays visible */ }
+    return;
   }
+  // N-3: failed or cancelled — a tab that only existed for this attempt goes away again. The reason stays in the
+  // dialog (fix the ID / password and press 連線 again). Tabs that were open before (e.g. 未連線 after a lost
+  // connection) stay, with 重新連線.
+  if (added && !isOn(rid)) dropTab(rid);
+  if (S.modal && el('cErr')) { el('cErr').textContent = r.message || '連線失敗'; el('cGo').disabled = false; paintSteps(true); }
 };
+function dropTab(rid) {
+  S.openTabs = S.openTabs.filter(x => x !== rid);
+  const wasActive = S.activeId === rid;
+  if (wasActive) S.activeId = S.openTabs[0] || null;
+  saveTabs(); renderNav();
+  if (wasActive && S.page === 'work') renderPage(); else renderTabs();
+}
 function paintSteps(failed) {
   const box = el('cSteps'); if (!box) return;
   const k = S.connecting ? conn(S.connecting) : null;

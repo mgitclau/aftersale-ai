@@ -88,7 +88,12 @@ test('network errors become friendly Traditional Chinese (BUG-11)', async () => 
   // AggregateError (IPv4 + IPv6 attempts) and unknown codes
   const agg = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new AggregateError([Object.assign(new Error('a'), { code: 'ECONNREFUSED' })]), {}) });
   assert.match(friendlyNetError(agg), /拒絕連線/);
-  assert.match(friendlyNetError(Object.assign(new Error('boom'), { cause: { code: 'EWEIRD' } })), /無法連線：EWEIRD/);
+  assert.match(friendlyNetError(Object.assign(new Error('boom'), { cause: { code: 'EWEIRD' } })), /^無法連線到 API 伺服器：.*（EWEIRD）$/);
+  // N-4: no code at all (fetch's "bad port", or anything unknown) never shows the English "fetch failed"
+  const bad = friendlyNetError(Object.assign(new TypeError('fetch failed'), { cause: new Error('bad port') }));
+  assert.match(bad, /埠號/); assert.ok(!/fetch failed|bad port/i.test(bad), bad);
+  const bare = friendlyNetError(new TypeError('fetch failed'));
+  assert.match(bare, /^無法連線到 API 伺服器：請檢查 API 地址/); assert.ok(!/fetch failed/i.test(bare), bare);
   assert.match(friendlyNetError(Object.assign(new Error('t'), { name: 'TimeoutError' }), 30), /逾時（30 秒/);
 });
 
@@ -96,6 +101,10 @@ test('a real refused connection and a real DNS failure give friendly text', asyn
   const port = await findFreePort(48100, []);
   const r1 = await testModel({ format: 'openai', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm', timeoutMs: 5000 });
   assert.match(r1.message, /拒絕連線/, r1.message);
+  // N-4: what QA hit — a port that fetch blocks (here :9, "discard") fails before connecting, without an error code
+  const r3 = await testModel({ format: 'openai', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'k', model: 'm', timeoutMs: 5000 });
+  assert.match(r3.message, /埠號/, r3.message);
+  assert.ok(!/fetch failed/i.test(r3.message), r3.message);
   const r2 = await testModel({ format: 'openai', baseUrl: 'https://no-such-host.invalid/v1', apiKey: 'k', model: 'm', timeoutMs: 8000 });
   assert.ok(!/ENOTFOUND|EAI_AGAIN/.test(r2.message), r2.message);
 });

@@ -13,7 +13,7 @@ function apiError(r, what) {
     forbidden: '被控端拒絕：只接受經過 RustDesk 隧道的連線',
     not_found: '客戶的被控端程式版本不相符',
     method_not_allowed: '客戶的被控端程式版本不相符',
-    busy: '這台電腦正在接受其他客服的協助，請稍後再試',
+    busy: '這台電腦正在接受其他客服的協助，請稍後再試（如果是你剛才的連線中斷，約 20 秒後就能重新連上）',
     agent_not_running: `Agent 沒有在執行${j.state ? '（目前：' + (AGENT_STATE_TXT[j.state] || j.state) + '）' : ''}`,
     no_config: '還沒有送出模型 API 設定',
     body_too_large: '送出的設定太大，被控端拒絕（超過 8 MB）',

@@ -166,7 +166,10 @@ function friendlyNetError(e, timeoutSec) {
   }
   const text = [e && e.message, e && e.cause && e.cause.message].filter(Boolean).join(' ');
   if (/invalid url/i.test(text)) return NET_ERR.ERR_INVALID_URL;
-  return '無法連線：' + (codes[0] || (e && e.message) || '未知錯誤');
+  // N-4: fetch refuses "bad ports" (1, 9, 25, 6000, …) before connecting — no error code, only "fetch failed" / "bad port".
+  if (/bad port/i.test(text)) return '不能使用這個埠號（網路安全規則封鎖了它），請檢查 API 地址的埠號';
+  // Anything else: never show the bare "fetch failed"; keep a known code for support.
+  return '無法連線到 API 伺服器：請檢查 API 地址（http / https、埠號）和網路' + (codes[0] ? `（${codes[0]}）` : '');
 }
 
 function shortErr(text) {

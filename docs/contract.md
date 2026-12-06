@@ -44,7 +44,7 @@ Auth: `POST /__as/v1/session/open` returns a `token`; every other call except `G
 | Method & path | Body | Response | Effect |
 |---|---|---|---|
 | `GET /info` | – | `Info` | Cheap; used by the controller to detect that the tunnel works. |
-| `POST /session/open` | `{"staffName":"小陳","controllerVersion":"0.1.0"}` | `{"token":"…","heartbeatMs":5000,"timeoutMs":20000}` | Starts a session: controlled UI shows `客服正在遠端協助你` + staff name + elapsed time + 斷開; creates restore point (async); ensures components (async download if missing). If a live session exists → `409 {"error":"busy"}`. If the previous session timed out it is replaced. |
+| `POST /session/open` | `{"staffName":"小陳","controllerVersion":"3.2.2","controllerId":"<32 hex>"}` | `{"token":"…","heartbeatMs":5000,"timeoutMs":20000,"resumed":false}` | Starts a session: controlled UI shows `客服正在遠端協助你` + staff name + elapsed time + 斷開; creates restore point (async); ensures components (async download if missing). If a live session exists → `409 {"error":"busy"}` — **unless it was opened with the same non-empty `controllerId`** (3.2.2): then it is replaced at once (closed like a timeout: agent stopped, key deleted; `"resumed": true`). If the previous session timed out it is replaced. |
 | `GET /status` | – | `Status` | Polled every 5 s by the controller (= heartbeat). |
 | `PUT /agent/config` | `AgentConfig` | `{"ok":true}` | Stores config in memory only and (re)starts the agent with it. Without this call the agent never starts (`agent.state = "waiting_config"`). |
 | `POST /agent/pair` | – | `{"path":"/auth/connect/<code>"}` | Calls OpenCode `POST /api/pair` (Basic auth, direct to A) and returns the one-time path. Controller loads `http://127.0.0.1:P` + path in the WebContentsView. `409` if agent not running. |
@@ -55,9 +55,11 @@ Auth: `POST /__as/v1/session/open` returns a `token`; every other call except `G
 
 Session timeout: if no authenticated call for `timeoutMs` (20 s) → same as `/session/close` (PRD: connection lost ⇒ stop agent, delete key).
 
+`controllerId` (3.2.2): a random id the controller creates once per installation (`settings.json`). It is not a secret — whoever reaches `/session/open` already passed RustDesk's password check — it only tells "the same controller reconnecting after a crash or a lost tunnel" (PRD 2.3: 重新連上後在原會話繼續; the conversation lives in OpenCode on the customer PC, the agent restarts with the config the controller sends again) from "another staff member" (still `409 busy`). Accepted: 8–64 chars `[0-9A-Za-z_-]`, anything else counts as no id. Logic: `controlled/core/src/session.rs`.
+
 Customer presses 斷開 in the controlled UI → same as `/session/close`, then **rotate password and restart RustDesk** (drops every RustDesk connection so the staff cannot silently reconnect).
 
-### Implementation notes (controlled 3.2.1 — verified in the VM unless marked)
+### Implementation notes (controlled 3.2.1 / 3.2.2 — verified in the VM unless marked)
 - Error bodies are `{"error":"<code>","message":"…"?}`. Codes: `400 invalid_json | invalid_config | unknown_version`, `401 unauthorized`, `404 not_found`, `405 method_not_allowed`, `409 busy | agent_not_running (+ "state") | no_config`, `413 body_too_large` (> 8 MB), `502 pair_failed | agent_unreachable`, proxy `503 agent_not_running (+ "state")`.
 - `POST /agent/start` without a stored config → `409 no_config`. `POST /agent/update` without a stored config only downloads (no start).
 - Right after `session/open` the controlled side prefetches missing components, so `agent.state` can be `downloading`/`installing` (with `detail`/`progress`) **before** `PUT /agent/config`; it returns to `waiting_config`.
@@ -113,8 +115,9 @@ Temperatures may be `null` (no admin / no sensor). Never block on sensors.
 
 ## 4. Controller connect sequence
 1. Staff enters ID + password (ID rules per PRD 3.1; password 8 digits).
+1a. (3.2.2) Close RustDesk windows a crashed controller left behind: at controller start every `AS-` window (remote, port forward, file transfer — nothing belongs to the new process yet); before each connect the remote / file-transfer windows of that ID that no live tab owns. Such windows are still connected to the customer; the hidden port-forward tab keeps the old port, and `--port-forward <ID>` with a new port only re-focuses that tab. Restore normal window styles, `WM_CLOSE`, then hide (RustDesk re-shows emptied windows).
 2. Write/merge RustDesk config (see §6), write `peers/<ID>.toml` with `port_forwards = [[P, '127.0.0.1', 47321]]`, `[options] alias = 'AS-<ID>'`, `hide-toolbar = 'Y'`, and `[info] platform = 'Windows'` (without it RustDesk deletes the file).
-3. `rustdesk.exe --port-forward <ID> --password <pw>`; find its window (class `RustdeskMultiWindow`, title starts with `AS-<ID>`, contains ` - Port Forward - `) and hide it.
+3. `rustdesk.exe --port-forward <ID> --password <pw>`; find its window (class `RustdeskMultiWindow`, title starts with `AS-<ID>`, contains ` - Port Forward - `) and hide it. (3.2.2) If a port-forward window exists but P is still closed after 5 s, a stale tab swallowed the request: close the shared window once and re-open every tunnel (other tabs + this one).
 4. Poll `GET http://127.0.0.1:P/__as/v1/info` (first TCP connect triggers the RustDesk login) until 200, timeout 60 s → `連線失敗：請確認 ID 與密碼，或客戶程式是否開著`.
 5. `POST /session/open` → token. Start 5 s `GET /status` polling.
 6. `rustdesk.exe --connect <ID> --password <pw>` → find window (title starts with `AS-<ID>`, contains ` - Remote Desktop - `) → attach to the right-hand screen area (PRD 3.4; fallback: separate window).
@@ -144,6 +147,6 @@ Both programs may run on the same Windows user and therefore share **one RustDes
 - Integrity levels (VM-verified): when the controlled program runs elevated, its RustDesk runs elevated (plus a SYSTEM "portable service" rustdesk.exe that lets staff handle UAC prompts). A non-elevated `rustdesk.exe --port-forward/--connect` from the controller is then silently dropped (the CLI hands the request to the running instance via WM_COPYDATA, which UIPI blocks). In single-VM tests start the controlled program with `--no-elevate` (or run the controller elevated). On real customer PCs the two sides are different machines, so this does not apply.
 
 ## 7. Repo, build, release
-- Repo root = this folder (`V3.2.01`). Paths: `controller/` (Electron), `controlled/` (Tauri), `components/manifest.json`, `scripts/`, `.github/workflows/`.
+- Repo root = this folder (`V3.2.2`; the previous release lives in `V3.2.01`). Paths: `controller/` (Electron), `controlled/` (Tauri), `components/manifest.json`, `scripts/`, `.github/workflows/`.
 - CI (GitHub Actions, public repo): `windows-2025` for x64 and `windows-11-arm` for arm64. Workflows filter on their own paths. Artifacts uploaded per arch; tags `controller-v*`, `controlled-v*`, `wmcp-v*` create releases.
 - Secrets never enter the repo (the DeepSeek key is only used as an env var during VM tests).

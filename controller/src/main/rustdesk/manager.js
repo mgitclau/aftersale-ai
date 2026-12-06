@@ -101,6 +101,55 @@ class RustDeskManager {
     }
   }
 
+  // ---------- windows left behind by a controller that crashed / was killed (N-1, VM-verified 3.2.2) ----------
+  // Nothing closes our RustDesk windows when the controller process dies (contract §6: we never kill rustdesk.exe):
+  //  - the remote window still shows the customer — borderless, click-through, owner gone, at its old place;
+  //  - the hidden port-forward tab keeps the old tunnel port, and `--port-forward <ID>` with a new port only
+  //    re-focuses that tab, so the new port never opens ("RustDesk 沒有建立隧道").
+  // WM_CLOSE ends such a session (the customer's `--cm` exits within ~1 s), but a remote window that still carries
+  // our popup/layered/transparent styles stays on screen: give it back normal styles first, then close and hide it.
+  // All our windows carry the alias AS-<ID>. `inUse(hwnd)` = a live tab of this process owns that window.
+  // id = null: every AS- window (start-up: nothing belongs to us yet); otherwise only that customer's
+  // remote / file-transfer windows (the shared port-forward window is handled by the caller).
+  async closeLeftovers({ id = null, inUse = () => false, forward = id == null } = {}) {
+    if (!this.available()) return 0;
+    const kinds = forward ? ['remote', 'files', 'forward'] : ['remote', 'files'];
+    const wins = [];
+    for (const k of kinds) for (const w of this.windows(k, id)) if (!this.embeds.has(w.hwnd) && !inUse(w.hwnd)) wins.push({ ...w, kind: k });
+    if (!wins.length) return 0;
+    if (wins.some(w => w.kind === 'forward')) this.startJanitor(); // the emptied port-forward window re-appears later
+    for (const w of wins) {
+      this.log(`closing leftover RustDesk window ${w.hwnd} (${w.kind}) "${w.title}"`);
+      try { this.normalize(w.hwnd); } catch (e) { this.log('normalize: ' + e.message); }
+      w32.close(w.hwnd);
+    }
+    // RustDesk keeps the emptied windows and sometimes shows them again (port forward always does).
+    for (const ms of [600, 900]) {
+      await new Promise(r => setTimeout(r, ms));
+      for (const w of wins) if (w32.isWindow(w.hwnd) && w32.isVisible(w.hwnd)) w32.hide(w.hwnd);
+    }
+    return wins.length;
+  }
+
+  // Undo what attach() did to a window we no longer track: no owner, no clip region, a normal frame,
+  // not layered / click-through / tool window. RustDesk re-uses the window for the next session of that customer.
+  normalize(hwnd) {
+    const C = w32.C;
+    if (!w32.isWindow(hwnd)) return;
+    const style = w32.getStyle(hwnd);
+    const ex = w32.getExStyle(hwnd);
+    if (!(style & C.WS_POPUP) && !(style & C.WS_CHILD) && !(ex & (C.WS_EX_LAYERED | C.WS_EX_TRANSPARENT | C.WS_EX_TOOLWINDOW))) return;
+    w32.hide(hwnd);
+    w32.setOwner(hwnd, 0);
+    if (style & C.WS_CHILD) w32.setParent(hwnd, 0);
+    w32.clipTop(hwnd, 0, 0, 0);
+    const frame = C.WS_CAPTION | C.WS_THICKFRAME | C.WS_MINIMIZEBOX | C.WS_MAXIMIZEBOX | C.WS_SYSMENU;
+    w32.setStyle(hwnd, ((style | frame | C.WS_CLIPSIBLINGS) & ~(C.WS_POPUP | C.WS_CHILD | C.WS_VISIBLE)));
+    w32.setExStyle(hwnd, ex & ~(C.WS_EX_LAYERED | C.WS_EX_TRANSPARENT | C.WS_EX_TOOLWINDOW | C.WS_EX_NOACTIVATE | C.WS_EX_TOPMOST));
+    w32.enable(hwnd, true);
+    w32.setPos(hwnd, 0, 0, 0, 0, C.SWP_NOMOVE | C.SWP_NOSIZE | C.SWP_NOZORDER | C.SWP_NOACTIVATE | C.SWP_FRAMECHANGED);
+  }
+
   // WM_CLOSE closes the tabs, then RustDesk shows the empty window again: hide it (VM-verified).
   async closeFileTransfer(id) {
     const wins = this.windows('files', id);

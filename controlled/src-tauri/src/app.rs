@@ -49,6 +49,9 @@ pub struct Session {
     pub staff_name: String,
     #[allow(dead_code)]
     pub controller_version: String,
+    /// Random id of the controller installation that opened the session ("" = not sent). Lets the same controller
+    /// replace its own session when it reconnects (aftersale_core::session).
+    pub controller_id: String,
     pub since_ms: i64,
     pub last_seen: Instant,
 }
@@ -61,6 +64,8 @@ pub enum CloseReason {
     Customer,
     /// No authenticated call for 20 s.
     Timeout,
+    /// The same controller opened a new session (reconnect after a crash / lost tunnel).
+    Replaced,
     /// Program exit.
     Exit,
 }

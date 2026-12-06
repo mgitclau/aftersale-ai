@@ -68,3 +68,20 @@ connected. Screens smaller than ~1240×760 get a page zoom so the Demo v5 layout
 - **Agent view:** after pairing, the view asks OpenCode (`GET /api/session?limit=1…`, else `POST /api/session {}`) and loads
   `/server/<base64url(origin)>/session/<id>` so the input box is there. OpenCode's phone layout starts below 768 CSS px: the view gets its own zoom
   (`ocZoom`: logical width ≥ 780 px while the column is ≥ ~430 px wide, else the page zoom), and the agent column is `minmax(520px,46%)`.
+
+## Reconnect after a controller crash (3.2.2, N-1)
+
+- **Leftover windows:** a crashed or killed controller leaves its RustDesk windows behind (we never kill `rustdesk.exe`). VM-verified on
+  3.2.1: the remote window keeps showing the customer as a borderless, click-through popup without owner, and the hidden port-forward
+  tab keeps the old port (47400). The next `--port-forward <ID>` with a new port (47401) only re-focuses that tab, so the port never
+  opened → `本機的 RustDesk 沒有建立隧道` after 13 s. `WM_CLOSE` does end such a session (the customer's `--cm` exits within ~1 s), but the
+  remote window stays on screen while it still has our styles. `RustDeskManager.closeLeftovers()` restores normal styles, closes and
+  hides: every `AS-` window at start-up, and that customer's unowned remote / file windows before each connect.
+- **Self-heal:** a port-forward window exists but the tunnel port is still closed after 5 s → close the shared window once and re-open all
+  tunnels (`closeTunnels`, others are `holdLoss`'d). The `沒有建立隧道` message is left for the case where RustDesk never reacts (UIPI).
+- **Same-controller resume:** `/session/open` carries `controllerId` (random per installation, `settings.json`); the controlled program
+  replaces a live session of the same id at once instead of `409 busy` for up to 20 s (contract §3). The agent restarts with the config
+  sent again, and the agent view lands in the newest OpenCode session = the conversation from before the crash.
+- **Failed tabs (N-3):** a tab that only existed for a failed or cancelled connect is closed again; the reason stays in the connect dialog.
+- **測試連線 (N-4):** fetch rejects "bad ports" (1, 9, 25, …) before connecting, with no error code — it now says so in Chinese, and unknown
+  network errors never show the bare `fetch failed`.

@@ -28,7 +28,7 @@ const MANIFEST = (() => { try { return JSON.parse(fs.readFileSync(path.join(__di
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 // ---------- state ----------
-let session = null; // { token, staffName, since, last }
+let session = null; // { token, staffName, controllerId, since, last }
 let config = null; // AgentConfig (memory only)
 let installed = process.env.MOCK_INSTALLED || null; // OpenCode version "installed"
 const agent = { state: 'waiting_config', detail: null, progress: null, version: installed, error: null };
@@ -197,11 +197,14 @@ async function api(req, res, p) {
   if (req.method === 'GET' && p === '/info') return sendJson(res, 200, { product: 'aftersale-controlled', version: '0.0.0-mock', arch: 'x64', rustdeskId: RID, admin: true, machineName: 'MOCK-PC-' + RID.slice(-3), sessionActive: !!session });
   if (req.method === 'POST' && p === '/session/open') {
     const b = await readBody(req) || {};
-    if (session && Date.now() - session.last < 20000) return sendJson(res, 409, { error: 'busy' });
-    if (session) closeSession('replaced after timeout');
-    session = { token: crypto.randomBytes(24).toString('hex'), staffName: b.staffName || '客服', since: Date.now(), last: Date.now() };
-    log('session open by', session.staffName, 'controller', b.controllerVersion);
-    return sendJson(res, 200, { token: session.token, heartbeatMs: 5000, timeoutMs: 20000 });
+    const cid = typeof b.controllerId === 'string' && /^[0-9A-Za-z_-]{8,64}$/.test(b.controllerId) ? b.controllerId : '';
+    // contract §3 (3.2.2): the same controller (controllerId) replaces its own live session; anybody else gets 409
+    const resumed = !!(session && Date.now() - session.last < 20000 && cid && session.controllerId === cid);
+    if (session && Date.now() - session.last < 20000 && !resumed) return sendJson(res, 409, { error: 'busy' });
+    if (session) closeSession(resumed ? 'replaced by the same controller' : 'replaced after timeout');
+    session = { token: crypto.randomBytes(24).toString('hex'), staffName: b.staffName || '客服', controllerId: cid, since: Date.now(), last: Date.now() };
+    log('session open by', session.staffName, 'controller', b.controllerVersion, resumed ? '(resumed)' : '');
+    return sendJson(res, 200, { token: session.token, heartbeatMs: 5000, timeoutMs: 20000, resumed });
   }
   if (!authed(req)) return sendJson(res, 401, { error: 'unauthorized' }); // contract §3 notes
   if (req.method === 'GET' && p === '/status') return sendJson(res, 200, statusJson());

@@ -232,3 +232,56 @@ test('BUG-1: an idle keep-alive close by the server (not a tunnel loss) re-opens
   assert.strictEqual(c.state, 'connected');
   await c.disconnect();
 });
+
+// ---------- 3.2.2: reconnect after a controller crash (N-1) ----------
+test('N-1: the same controller replaces its own live session at once; another controller still gets busy', async t => {
+  const { port, mock } = await startMock(48800);
+  t.after(() => mock.kill());
+  const idA = 'a'.repeat(32), idB = 'b'.repeat(32);
+  const c1 = new Connection(ctxFor(port, { controllerId: () => idA, infoMs: 60000 }), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c1.connect(), true, c1.error);
+  // "crash": the old controller just stops talking (no /session/close); the session stays live for 20 s
+  c1.stopPolling(); c1.stopWatch();
+  const t0 = Date.now();
+  const c2 = new Connection(ctxFor(port, { controllerId: () => idA }), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c2.connect(), true, c2.error);
+  assert.ok(Date.now() - t0 < 3000, 'took ' + (Date.now() - t0));
+  assert.notStrictEqual(c2.token, c1.token);
+  assert.strictEqual((await call(port, 'GET', '/status', { token: c1.token })).status, 401, 'old token is dead');
+  // somebody else (another controller) while c2 is live → 409 busy, clear message
+  const c3 = new Connection(ctxFor(port, { controllerId: () => idB }), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c3.connect(), false);
+  assert.match(c3.error, /其他客服/);
+  assert.strictEqual(c2.state, 'connected');
+  await c2.disconnect();
+});
+
+test('N-1: a stale port-forward tab (port never opens) → close the shared window once, re-open every tunnel, then connect', { timeout: 30000 }, async t => {
+  const fs = require('fs');
+  const os = require('os');
+  const oldAppData = process.env.APPDATA;
+  process.env.APPDATA = fs.mkdtempSync(path.join(os.tmpdir(), 'as-appdata-')); // RustDesk config files go here
+  t.after(() => { if (oldAppData === undefined) delete process.env.APPDATA; else process.env.APPDATA = oldAppData; });
+  let c = null, mock = null;
+  t.after(() => { if (mock) mock.kill(); });
+  const rec = { forward: [], closeTunnels: [], leftovers: [] };
+  const rustdesk = {
+    startJanitor() {}, portForward: (id, pw) => rec.forward.push(id), connect() {}, waitWindow: async () => null,
+    closeLeftovers: async o => { rec.leftovers.push(o.id); return 0; },
+    windows: kind => (kind === 'forward' ? [{ hwnd: 7, title: 'AS-123456789 - Port Forward - RustDesk' }] : []),
+    closeTunnels: async keep => {
+      rec.closeTunnels.push(keep);
+      // RustDesk re-opens the tunnel with the mapping from peers/<ID>.toml = our new port
+      mock = spawn(process.execPath, [path.join(__dirname, '..', 'dev', 'mock-controlled.js'), '--port', String(c.port), '--id', '123456789'], { stdio: 'ignore' });
+    },
+    closeRemote: async () => {}, closeFileTransfer: async () => {}, windowAlive: () => true
+  };
+  const others = [{ id: '555666777', password: '87654321' }];
+  c = new Connection(ctxFor(null, { direct: null, rustdesk, healMs: 1000, serverConfig: () => ({ host: 'h', relay: 'h', key: 'k=' }), otherTunnels: () => others, holdOthers: () => {}, infoMs: 60000 }),
+    { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), true, c.error);
+  assert.deepStrictEqual(rec.leftovers, ['123456789']);
+  assert.strictEqual(rec.closeTunnels.length, 1);
+  assert.deepStrictEqual(rec.closeTunnels[0].map(k => k.id), ['555666777', '123456789']); // others re-armed, ours re-opened
+  c.stopPolling(); c.stopWatch();
+});

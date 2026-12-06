@@ -44,7 +44,9 @@
     const usable = st.credentialsUsable;
     // header status
     let txt = '已就緒', color = 'var(--green)';
-    if (active) { txt = '已連線'; }
+    // N-1 (3.2.2): RustDesk still connected but no API session (controller gone) is not "已連線 / 協助中".
+    if (active && st.sessionActive) { txt = '已連線'; }
+    else if (active) { txt = '遠端連線中'; color = 'var(--amber)'; }
     else if (st.httpError || st.phase === 'error') { txt = '需要處理'; color = 'var(--red)'; }
     else if (st.phase === 'starting') { txt = '準備中'; color = 'var(--amber)'; }
     else if (st.phase === 'offline') { txt = '連線伺服器中'; color = 'var(--amber)'; }
@@ -92,12 +94,17 @@
       $('avatar').textContent = name.charAt(0) || '客';
       // No API session (controller crashed / lost): the staff name is unknown, keep the line neutral.
       $('staffName').textContent = api && name ? '售後工程師 · ' + name : '遠端連線中';
-      $('staffSub').textContent = api ? '遠端協助' : '客服的遠端畫面仍連著這台電腦';
+      $('staffSub').textContent = api ? '遠端協助' : '等待客服重新連上';
+      // One story per state: with an API session the staff (and AI) are helping; without one only the RustDesk
+      // screen connection is left and the AI has stopped — say exactly that, nothing about 協助中.
+      $('requestStatus').textContent = api ? '遠端協助中' : 'AI 已停止';
+      $('requestStatus').classList.toggle('idle', !api);
+      $('requestTitle').textContent = api ? '客服正在遠端協助你' : '客服的遠端畫面仍連著這台電腦';
       $('requestDescription').textContent = api
         ? '客服和 AI 正在查看並操作這台電腦，你可以隨時斷開連線。'
-        : '客服端的連線仍在，AI 助手已停止。如果不需要繼續協助，請按「斷開連線」。';
+        : '客服端已經沒有回應，AI 助手已停止。如果不需要繼續協助，請按「斷開連線」。';
       const secs = st.sinceMs ? Math.max(0, Math.floor((now - st.sinceMs) / 1000)) : 0;
-      $('sessionTime').textContent = '已連線 · ' + Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒';
+      $('sessionTime').textContent = (api ? '已連線 · ' : '遠端畫面連線 · ') + Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒';
       $('agentLine').classList.toggle('hidden', !st.agentLine);
       $('agentLine').textContent = st.agentLine || '';
     }

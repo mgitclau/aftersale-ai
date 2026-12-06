@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aftersale_core::agentcfg::AgentConfig;
+use aftersale_core::session::{self as sess, OpenDecision};
 use aftersale_core::util;
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
@@ -133,6 +134,8 @@ fn info(app: &App) -> Response<Body> {
 struct OpenReq {
     staff_name: String,
     controller_version: String,
+    /// 3.2.2 controllers: random id of the installation (contract §3).
+    controller_id: String,
 }
 
 async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> {
@@ -140,19 +143,27 @@ async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
         Ok(b) => b,
         Err(r) => return r,
     };
-    let stale = {
+    let cid = sess::clean_controller_id(&body.controller_id);
+    let decision = {
         let g = app.session.lock().unwrap();
-        match g.as_ref() {
-            Some(s) if s.last_seen.elapsed() < Duration::from_millis(SESSION_TIMEOUT_MS) => {
-                return err(StatusCode::CONFLICT, "busy", Some("已有客服在連線中"));
-            }
-            Some(_) => true,
-            None => false,
-        }
+        let existing = g
+            .as_ref()
+            .map(|s| (s.controller_id.as_str(), s.last_seen.elapsed() < Duration::from_millis(SESSION_TIMEOUT_MS)));
+        sess::open_decision(existing, &cid)
     };
-    if stale {
-        app.close_session(CloseReason::Timeout).await;
+    match decision {
+        OpenDecision::Busy => return err(StatusCode::CONFLICT, "busy", Some("已有客服在連線中")),
+        OpenDecision::ReplaceStale => app.close_session(CloseReason::Timeout).await,
+        OpenDecision::Resume => {
+            // Same controller reconnecting (crash / lost tunnel): end its old session (agent stops, key deleted)
+            // at once instead of answering busy until the 20 s heartbeat timeout. The controller sends the
+            // config again; OpenCode keeps the conversation (PRD 2.3).
+            log::info!("session replaced by the same controller (reconnect)");
+            app.close_session(CloseReason::Replaced).await;
+        }
+        OpenDecision::Fresh => {}
     }
+    let resumed = decision == OpenDecision::Resume;
     let mut staff: String = body.staff_name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
     if staff.is_empty() {
         staff = "客服".into();
@@ -167,6 +178,7 @@ async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
             token: token.clone(),
             staff_name: staff.clone(),
             controller_version: body.controller_version.chars().take(40).collect(),
+            controller_id: cid,
             since_ms: now_ms(),
             last_seen: Instant::now(),
         });
@@ -176,7 +188,7 @@ async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
     prefetch_components(app);
     json_resp(
         StatusCode::OK,
-        &json!({ "token": token, "heartbeatMs": HEARTBEAT_MS, "timeoutMs": SESSION_TIMEOUT_MS }),
+        &json!({ "token": token, "heartbeatMs": HEARTBEAT_MS, "timeoutMs": SESSION_TIMEOUT_MS, "resumed": resumed }),
     )
 }
 

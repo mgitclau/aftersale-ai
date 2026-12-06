@@ -64,6 +64,7 @@ p{margin:0;color:var(--muted)}
 .person b{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
 .person small{font-size:10px;color:var(--muted);display:block;margin-top:2px}
 .status{color:#56d4a5;font-size:11px;white-space:nowrap}
+.status.idle{color:var(--amber)}
 .request-summary{margin-top:12px}
 #requestTitle{font-weight:500;font-size:13px}
 #requestDescription{font-size:11px;line-height:1.7;margin-top:4px}
