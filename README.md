@@ -2,14 +2,14 @@
 
 Customer-support remote assistance for Windows: staff connect to a customer PC with RustDesk ID + password, and an AI agent (OpenCode) running on the customer PC diagnoses and fixes problems under the staff's supervision.
 
-## Download 3.2.2
+## Download 3.2.3
 
 | | Windows x64 (most PCs) | Windows ARM64 |
 |---|---|---|
-| **控制端 Controller** (staff, installer) | [AfterSaleController-3.2.2-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.2.2/AfterSaleController-3.2.2-x64-setup.exe) | [AfterSaleController-3.2.2-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.2.2/AfterSaleController-3.2.2-arm64-setup.exe) |
-| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.2.2/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.2.2/AfterSaleAssistant-arm64.exe) |
+| **控制端 Controller** (staff, installer) | [AfterSaleController-3.2.3-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.2.3/AfterSaleController-3.2.3-x64-setup.exe) | [AfterSaleController-3.2.3-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.2.3/AfterSaleController-3.2.3-arm64-setup.exe) |
+| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.2.3/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.2.3/AfterSaleAssistant-arm64.exe) |
 
-SHA256 files and release notes: [controller-v3.2.2](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.2.2) · [controlled-v3.2.2](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.2.2). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
+SHA256 files and release notes: [controller-v3.2.3](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.2.3) · [controlled-v3.2.3](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.2.3). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
 
 | Folder | What |
 |---|---|
@@ -28,18 +28,15 @@ Used unmodified and downloaded from their official releases (or rebuilt from off
 - [OpenCode](https://github.com/anomalyco/opencode) 2.4.3 — MIT
 - [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 0.9.1 — MIT; bundled with python.org embeddable CPython 3.14.10 (PSF License)
 
-## Release 3.2.2 — tested
-End-to-end tested in a single Windows 11 ARM64 VM (RustDesk connecting to its own ID), x64 builds under emulation. Report: `docs/test-report-2026-12-06-v3.2.2.md` (3.2.1: `docs/test-report-2026-12-06.md`, `docs/test-report-2026-12-06-regression.md`).
+## Release 3.2.3 — tested
+End-to-end tested in a single Windows 11 ARM64 VM (RustDesk connecting to its own ID), x64 builds under emulation. Report: `docs/test-report-2026-12-06-v3.2.3.md`, retest of the cancel fix in §7 (earlier: `docs/test-report-2026-12-06-v3.2.2.md`, `docs/test-report-2026-12-06.md`, `docs/test-report-2026-12-06-regression.md`).
 
-Fixed in 3.2.2 (known issues of 3.2.1):
-- Controller crash → reopen → reconnect with the same password works again (~2.5 s to the remote screen, ~8 s to the agent, back in the same OpenCode conversation). The controller closes the RustDesk windows a crashed controller left behind, and the controlled program lets the same controller (`controllerId`) replace its own still-live session at once (contract §3, §4).
-- A failed or cancelled connection no longer leaves a tab; the reason stays in the connect dialog.
-- 測試連線 explains blocked ports (e.g. `:9`) in Chinese and never shows `fetch failed`.
-- The customer window's 遠端連線中 state (staff app gone, RustDesk still connected) reads 遠端連線中 / 客服的遠端畫面仍連著這台電腦 / AI 已停止 — no more 已連線 + 客服正在遠端協助你.
+Fixed in 3.2.3 (known issues of 3.2.2):
+- 記住這台電腦 and the typed customer name are saved only after the connection succeeded. A failed or cancelled connection leaves the customer list as it was (nothing new in 最近連線過 / 客戶與裝置; a remembered computer keeps its name).
+- After the staff presses 斷開 (or closes the tab), the customer window goes from 已連線 straight to 已就緒 (0.2–1.2 s; 3.2.2 showed 遠端連線中 for ~4 s). The staff's RustDesk connection that is still closing is ignored for up to 10 s; if it is still there after that, the customer sees 遠端連線中 (contract §3 `/session/close`).
+- Cancelling a connection from anywhere (the dialog's 取消 / × / Esc, or the tab's 取消連線) closes the connect dialog quietly; it no longer shows a generic 連線失敗.
 
-Known issues in 3.2.2:
-- A failed or cancelled connection with 記住這台電腦 ticked still saves that ID as a remembered computer (shows in 最近連線過 / 客戶與裝置; delete it with 忘記). Same in 3.2.1.
-- After the staff presses 斷開, the customer window shows the 遠端連線中 state for ~4 s before 已就緒 (RustDesk closes its connection a moment after the session ends).
+Known issues in 3.2.3:
 - A 3.2.1 controlled program does not know `controllerId`: reconnecting to it within 20 s of a crash still says busy (wait 20 s).
 - Installers are not code-signed (SmartScreen warning). RustDesk shows a Windows Firewall prompt on the first incoming connection when not elevated.
 - The controlled program is ~32–35 MB (RustDesk alone is ~25 MB), above the PRD's 15 MB goal (D-6).
