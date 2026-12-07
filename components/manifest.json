@@ -17,13 +17,13 @@
     "version": "1.5.3-as1",
     "x64": {
       "url": "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as1/AfterSaleRD-1.5.3-as1-x86_64.exe",
-      "sha256": "TBD",
-      "size": 0
+      "sha256": "3fcfb8aaa5157eff3aeb54ce23fb81cce9896d67847219f884a1865de4f86b0c",
+      "size": 26116096
     },
     "arm64": {
       "url": "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as1/AfterSaleRD-1.5.3-as1-aarch64.exe",
-      "sha256": "TBD",
-      "size": 0
+      "sha256": "16a8083ed7128c18080b3cc641f9d337ed4dee0d8e4969b7234d5894ac98d2a5",
+      "size": 24108032
     }
   },
   "opencode": {
