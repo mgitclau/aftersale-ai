@@ -476,21 +476,50 @@ pub fn system_dir() -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// Runs a PowerShell script (Windows PowerShell 5.1, no window, no profile) and returns its standard output.
-pub fn powershell(script: &str) -> std::io::Result<String> {
+fn powershell_args(script: &str) -> [String; 7] {
     use base64::Engine;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-    let out = Command::new(system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded.as_str()])
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded.as_str()].map(String::from)
+}
+
+fn powershell_exe() -> PathBuf {
+    system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Runs a PowerShell script (Windows PowerShell 5.1, no window, no profile) and returns its standard output.
+pub fn powershell(script: &str) -> std::io::Result<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let out = Command::new(powershell_exe())
+        .args(powershell_args(script))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Same, async, with extra environment variables (to pass values without quoting them into the script); the
+/// process is killed when it runs longer than `timeout`.
+pub async fn powershell_async(script: &str, env: &[(&str, &str)], timeout: std::time::Duration) -> std::io::Result<String> {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new(powershell_exe());
+    cmd.args(powershell_args(script))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .kill_on_drop(true);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn()?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(out) => Ok(String::from_utf8_lossy(&out?.stdout).into_owned()),
+        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no answer within {} s", timeout.as_secs()))),
+    }
 }
 
 /// Native OS architecture ("x64" / "arm64"), even when this binary runs under emulation.

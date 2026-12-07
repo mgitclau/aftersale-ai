@@ -70,16 +70,15 @@ pub struct SrFacts {
     pub drive: String,
 }
 
-/// Single-quoted PowerShell string literal.
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
+/// Environment variable that carries the full path of `AfterSaleRD.exe` into the script (never quoted into the
+/// script text: PowerShell also treats typographic quotes as quotes, and user names may contain them).
+pub const ENGINE_ENV: &str = "AS_ENGINE_PATH";
 
-/// The PowerShell script. `engine` is the full path of `AfterSaleRD.exe`; System Restore is only read when
-/// `restore` is true (as administrator; without rights the answer would not be reliable).
-pub fn script(engine: &str, restore: bool) -> String {
+/// The PowerShell script. System Restore is only read when `restore` is true (as administrator; without rights
+/// the answer would not be reliable).
+pub fn script(restore: bool) -> String {
     let mut s = String::from("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n");
-    s.push_str(&format!("$exe = {}\n", ps_quote(engine)));
+    s.push_str(&format!("$exe = [Environment]::GetEnvironmentVariable('{ENGINE_ENV}')\n"));
     s.push_str(FW_SCRIPT);
     if restore {
         s.push_str(SR_SCRIPT);
@@ -91,6 +90,7 @@ const FW_SCRIPT: &str = r#"
 try {
   $fw = New-Object -ComObject HNetCfg.FwPolicy2
   $cur = [int]$fw.CurrentProfileTypes
+  if ($cur -eq 0) { $cur = 7 }   # no network connected: look at all three profiles
   $en = 0; $ba = 0
   foreach ($p in 1, 2, 4) {
     if ($cur -band $p) {
@@ -191,7 +191,12 @@ pub fn firewall_item(admin: bool, fw: Option<FwFacts>) -> CheckItem {
         return item(Level::Na, "無法檢查", "讀取防火牆設定失敗。".into(), None);
     };
     if !f.enabled {
-        return item(Level::Ok, "不會阻擋", "目前網路的 Windows 防火牆沒有開啟，不會擋住客服連線。".into(), None);
+        return item(
+            Level::Ok,
+            "未開啟",
+            "目前網路的 Windows 防火牆沒有開啟，不會擋住客服連線（如果裝了其他防火牆軟體，以它的設定為準）。".into(),
+            None,
+        );
     }
     if f.block_all {
         return item(
@@ -239,21 +244,21 @@ pub fn restore_item(admin: bool, sr: Option<&SrFacts>) -> CheckItem {
     };
     let drive = if s.drive.is_empty() { "系統磁碟".to_string() } else { format!("{} 槽", s.drive.trim_end_matches(':')) };
     if s.policy {
-        return item(Level::Warn, "已被停用", "系統管理員用原則停用了系統還原，AI 修改設定前無法建立還原點。".into(), None, None);
+        return item(Level::Warn, "已被停用", "系統管理員用原則停用了系統還原，客服連線時無法建立還原點。".into(), None, None);
     }
     if s.svc {
-        return item(Level::Warn, "未開啟", "系統還原需要的 Windows 服務被停用，AI 修改設定前無法建立還原點。".into(), None, None);
+        return item(Level::Warn, "未開啟", "系統還原需要的 Windows 服務被停用，客服連線時無法建立還原點。".into(), None, None);
     }
     if !s.on {
         return item(
             Level::Warn,
             "未開啟",
-            format!("{drive}沒有開啟系統保護，AI 修改設定前無法建立還原點。"),
+            format!("{drive}沒有開啟系統保護，客服連線時無法建立還原點，出問題較難復原。"),
             Some(Action::Sysprot),
             Some("也可以請客服幫你開啟。"),
         );
     }
-    item(Level::Ok, "已開啟", "AI 修改設定前會先建立還原點，出問題可以復原。".into(), None, None)
+    item(Level::Ok, "已開啟", "客服連線開始時會先建立還原點（Windows 24 小時內最多建一個），出問題可以復原。".into(), None, None)
 }
 
 /// `phase` as in the UI state: starting / ready / offline / error.
@@ -293,12 +298,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn script_quotes_the_path_and_only_reads_restore_as_admin() {
-        let s = script(r"C:\Users\O'Brien\AppData\Local\AfterSale\rustdesk\1.5.3-as2\AfterSaleRD.exe", false);
-        assert!(s.contains(r"$exe = 'C:\Users\O''Brien\AppData\Local\AfterSale\rustdesk\1.5.3-as2\AfterSaleRD.exe'"));
+    fn script_reads_the_path_from_the_environment_and_restore_only_as_admin() {
+        let s = script(false);
+        assert!(s.contains("$exe = [Environment]::GetEnvironmentVariable('AS_ENGINE_PATH')"));
         assert!(s.contains("FW:$en|$ba|$al|$bl"));
         assert!(!s.contains("SR:"));
-        assert!(script("x", true).contains("SR:$on|$pol|$svc|$d"));
+        assert!(script(true).contains("SR:$on|$pol|$svc|$d"));
     }
 
     #[test]
@@ -327,7 +332,7 @@ mod tests {
     fn firewall_cases() {
         let f = |enabled, block_all, allow, block| Some(FwFacts { enabled, block_all, allow, block });
         assert_eq!(firewall_item(false, None).level, Level::Na);
-        assert_eq!(firewall_item(false, f(false, false, false, true)).state, "不會阻擋");
+        assert_eq!(firewall_item(false, f(false, false, false, true)).state, "未開啟");
         assert_eq!(firewall_item(false, f(true, true, true, false)).state, "封鎖所有連入");
         // a block rule wins over an allow rule
         let b = firewall_item(true, f(true, false, true, true));

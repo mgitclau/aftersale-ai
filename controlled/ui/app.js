@@ -256,7 +256,8 @@
       const btn = document.createElement('button');
       btn.className = 'btn small';
       btn.textContent = '重試';
-      btn.disabled = checking;
+      btn.disabled = checking || retrying;
+      btn.textContent = retrying ? '重新連線中…' : '重試';
       btn.onclick = retryServer;
       box.append(btn);
     }
@@ -306,11 +307,20 @@
     }
   }
 
+  let retrying = false;
   async function retryServer() {
-    await invoke('retry_rustdesk');
-    toast('正在重新連線伺服器…');
-    await sleep(1500);
-    for (let t = 0; t < 35 && st && st.phase === 'starting'; t++) await sleep(1000);
+    if (retrying) return;
+    retrying = true;
+    checksKey = '';
+    renderChecks();
+    try {
+      await invoke('retry_rustdesk');
+      toast('正在重新連線伺服器…');
+      await sleep(1500);
+      for (let t = 0; t < 35 && st && st.phase === 'starting'; t++) await sleep(1000);
+    } finally {
+      retrying = false;
+    }
     runCheck();
   }
 

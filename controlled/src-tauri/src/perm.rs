@@ -24,21 +24,12 @@ pub struct CheckResult {
 pub async fn check(app: Arc<App>) -> CheckResult {
     let admin = app.admin;
     let engine = app.paths.rd_engine.to_string_lossy().to_string();
-    let script = perm::script(&engine, admin);
     let started = std::time::Instant::now();
-    let run = tokio::task::spawn_blocking(move || crate::win::powershell(&script));
-    let output = match tokio::time::timeout(SCRIPT_TIMEOUT, run).await {
-        Ok(Ok(Ok(text))) => text,
-        Ok(Ok(Err(e))) => {
-            log::warn!("permission check: cannot run PowerShell: {e}");
-            String::new()
-        }
-        Ok(Err(e)) => {
-            log::warn!("permission check: {e}");
-            String::new()
-        }
-        Err(_) => {
-            log::warn!("permission check: PowerShell did not finish within {} s", SCRIPT_TIMEOUT.as_secs());
+    let env = [(perm::ENGINE_ENV, engine.as_str())];
+    let output = match crate::win::powershell_async(&perm::script(admin), &env, SCRIPT_TIMEOUT).await {
+        Ok(text) => text,
+        Err(e) => {
+            log::warn!("permission check: PowerShell failed: {e}");
             String::new()
         }
     };

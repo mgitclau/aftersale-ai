@@ -165,7 +165,10 @@ fn run(paths: Paths, admin: bool) {
         });
     }
 
-    let webview_dir = app.paths.webview.clone();
+    // 3.3.1: the elevated program uses its own WebView2 folder. After 以管理員身分重新啟動 the non-elevated
+    // instance's WebView2 processes may still hold the shared folder for a moment, and WebView2 refuses a user
+    // data folder in use at another integrity level.
+    let webview_dir = if app.admin { app.paths.webview.with_file_name("webview-admin") } else { app.paths.webview.clone() };
     let app_for_events = app.clone();
     let app_for_exit = app.clone();
     let built = tauri::Builder::default()
