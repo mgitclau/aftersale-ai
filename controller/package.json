@@ -1,7 +1,7 @@
 {
   "name": "aftersale-controller",
   "productName": "售後 AI 控制中心",
-  "version": "3.3.0",
+  "version": "3.3.1",
   "description": "AfterSale AI controller (控制端) for support staff",
   "author": "AfterSale",
   "license": "UNLICENSED",

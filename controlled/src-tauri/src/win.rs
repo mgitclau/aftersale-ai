@@ -476,6 +476,23 @@ pub fn system_dir() -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(&buf[..n]))
 }
 
+/// Runs a PowerShell script (Windows PowerShell 5.1, no window, no profile) and returns its standard output.
+pub fn powershell(script: &str) -> std::io::Result<String> {
+    use base64::Engine;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let out = Command::new(system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded.as_str()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Native OS architecture ("x64" / "arm64"), even when this binary runs under emulation.
 pub fn native_arch() -> &'static str {
     unsafe {

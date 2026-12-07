@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "aftersale-controlled"
-version = "3.3.0"
+version = "3.3.1"
 dependencies = [
  "aftersale-core",
  "base64 0.22.1",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "aftersale-core"
-version = "3.3.0"
+version = "3.3.1"
 dependencies = [
  "base64 0.22.1",
  "crypto_secretbox",

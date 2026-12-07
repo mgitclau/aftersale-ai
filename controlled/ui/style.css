@@ -119,3 +119,47 @@ html{scrollbar-width:thin;scrollbar-color:#2a3544 transparent}
   .footer{padding:0 18px 8px}
   .actions{margin-top:10px}
 }
+
+/* 3.3.1: 立即更新 (password) */
+.refresh-right{display:flex;align-items:center;gap:10px}
+.pw-refresh{display:inline-flex;align-items:center;gap:4px;border:1px solid #35465d;background:#1c2838;color:#a8c9ee;border-radius:6px;padding:3px 9px;font-size:11px;line-height:1.5;white-space:nowrap}
+.pw-refresh svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.pw-refresh:disabled{opacity:.45}
+.password.flash{animation:pwflash 1.4s ease-out}
+@keyframes pwflash{0%{color:var(--green);text-shadow:0 0 14px #70d7ab99}100%{color:var(--text);text-shadow:none}}
+.refresh-note.why{color:#8a7a5c}
+/* 3.3.1: 設定 → 權限檢查 */
+h2{font-size:15px;margin:0;font-weight:600}
+.perm-card{border:1px solid var(--line);background:var(--surface);border-radius:12px;padding:14px 16px 6px;margin:14px 0 24px}
+.perm-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.perm-head b{font-size:14px;font-weight:600}
+.perm-head p{font-size:11px;margin-top:3px}
+.perm-summary{margin-top:12px;font-size:12px;padding:8px 12px;border-radius:8px;display:flex;justify-content:space-between;gap:10px}
+.perm-summary small{font-size:10px;opacity:.75;white-space:nowrap}
+.perm-summary.ok{background:#15291f;border:1px solid #2b5a43;color:var(--green)}
+.perm-summary.warn{background:#2b2418;border:1px solid #5a4a2b;color:var(--amber)}
+.perm-summary.bad{background:#2a1f26;border:1px solid #59404c;color:var(--red)}
+#checks{margin-top:10px}
+.chk{display:flex;gap:11px;padding:11px 0;border-top:1px solid var(--line)}
+.chk-ic{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;flex:none;margin-top:1px}
+.chk-ic svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
+.chk.ok .chk-ic{background:#1d3a2e;color:var(--green)}
+.chk.warn .chk-ic{background:#3a3020;color:var(--amber)}
+.chk.bad .chk-ic{background:#3c2329;color:var(--red)}
+.chk.na .chk-ic,.chk.idle .chk-ic{background:#232d3a;color:var(--muted)}
+.chk.busy .chk-ic{background:transparent;border:2px solid #33465d;border-top-color:var(--blue);animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.chk-body{flex:1;min-width:0}
+.chk-top{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.chk-top b{font-size:13px;font-weight:500}
+.chk-state{font-size:11px;white-space:nowrap;color:var(--muted)}
+.chk.ok .chk-state{color:var(--green)}
+.chk.warn .chk-state{color:var(--amber)}
+.chk.bad .chk-state{color:var(--red)}
+.chk-body p{font-size:11px;line-height:1.65;margin-top:3px}
+.chk-act{margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.chk-act small{font-size:10px;color:#7d8ea4}
+.chk-act small.why{color:#8a7a5c}
+.restarting{position:fixed;inset:0;background:var(--bg);z-index:15;display:grid;place-items:center;text-align:center}
+.restarting .ring{width:30px;height:30px;margin:0 auto 12px;border:3px solid #2a3a4f;border-top-color:var(--blue);border-radius:50%;animation:spin .8s linear infinite}
+.restarting p{font-size:12px}

@@ -16,7 +16,7 @@
     <div class="header-actions">
       <span class="ready" id="headerStatus"><span class="dot"></span><span id="headerStatusText">準備中</span></span>
       <button class="icon-btn hidden" id="homeNav" title="返回遠端協助" aria-label="返回遠端協助"><svg viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></svg></button>
-      <button class="icon-btn" id="settingsNav" title="連線設定" aria-label="連線設定"><svg viewBox="0 0 24 24"><path d="m9 3-.6 2.2-2 .9-2-.6-2 3.4 1.6 1.6v3L2.4 15l2 3.4 2-.6 2 .9L9 21h4l.6-2.3 2-.9 2 .6 2-3.4-1.6-1.5v-3L19.6 9l-2-3.4-2 .6-2-.9L13 3Z"/><circle cx="11" cy="12" r="3"/></svg></button>
+      <button class="icon-btn" id="settingsNav" title="設定" aria-label="設定"><svg viewBox="0 0 24 24"><path d="m9 3-.6 2.2-2 .9-2-.6-2 3.4 1.6 1.6v3L2.4 15l2 3.4 2-.6 2 .9L9 21h4l.6-2.3 2-.9 2 .6 2-3.4-1.6-1.5v-3L19.6 9l-2-3.4-2 .6-2-.9L13 3Z"/><circle cx="11" cy="12" r="3"/></svg></button>
     </div>
   </header>
   <main>
@@ -35,7 +35,7 @@
             <span class="number password" id="password">•••• ••••</span>
           </div>
         </div>
-        <div class="refresh"><span>密碼每 24 小時自動更新</span><strong id="countdown"></strong></div>
+        <div class="refresh"><span>密碼每 24 小時自動更新</span><div class="refresh-right"><strong id="countdown"></strong><button class="pw-refresh" id="pwRefresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>立即更新</button></div></div>
         <div class="refresh-note" id="nextRefresh"></div>
         <div class="track"><i id="progress"></i></div>
       </div>
@@ -60,10 +60,24 @@
       </article>
     </section>
     <section id="settings" class="hidden">
-      <div class="settings-head"><h1 id="pageTitle">連線設定</h1><button id="addServer" class="btn primary small">＋ 新增伺服器</button><button id="backServers" class="btn ghost small hidden">返回列表</button></div>
-      <p class="settings-hint" id="settingsHint">預設使用內建伺服器，也可以新增自己的伺服器。</p>
-      <div class="settings-view" id="serverList"><div id="servers"></div><p class="settings-foot">新增配置會保留內建伺服器。切換前，請先斷開遠端連線。</p></div>
-      <div class="settings-view hidden" id="formView">
+      <div id="settingsMain">
+        <h1>設定</h1>
+        <div class="perm-card">
+          <div class="perm-head">
+            <div><b>權限檢查</b><p>確認客服遠端協助需要的權限都已開啟。</p></div>
+            <button class="btn primary small" id="checkBtn">開始檢查</button>
+          </div>
+          <div class="perm-summary hidden" id="permSummary" role="status"><span id="permSummaryText"></span><small id="permTime"></small></div>
+          <div id="checks"></div>
+        </div>
+        <div class="settings-head"><h2>連線伺服器</h2><button id="addServer" class="btn ghost small">＋ 新增伺服器</button></div>
+        <p class="settings-hint">預設使用內建伺服器，也可以新增自己的伺服器。</p>
+        <div id="servers"></div>
+        <p class="settings-foot">新增配置會保留內建伺服器。切換前，請先斷開遠端連線。</p>
+      </div>
+      <div class="hidden" id="formView">
+        <div class="settings-head"><h1>新增伺服器</h1><button id="backServers" class="btn ghost small">返回設定</button></div>
+        <p class="settings-hint">填寫伺服器地址與公鑰，原有內建配置會保留。</p>
         <form id="serverForm" novalidate>
           <div class="field"><label for="name">配置名稱</label><input id="name" maxlength="40" placeholder="例如：公司售後伺服器" autocomplete="off"></div>
           <div class="field"><label for="ip">RustDesk 伺服器 IP / 域名</label><input id="ip" placeholder="192.0.2.10 或 remote.example.com:21116" autocomplete="off" spellcheck="false"></div>
@@ -75,6 +89,7 @@
     </section>
   </main>
   <div class="footer"><span class="server-note"><span class="dot"></span><span id="serverName">內建售後伺服器</span></span><span id="version"></span></div>
+  <div class="restarting hidden" id="restarting" role="status"><div><div class="ring"></div><p>正在以管理員身分重新啟動…</p></div></div>
   <div id="toast" class="toast hidden" role="status"></div>
   <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-card">

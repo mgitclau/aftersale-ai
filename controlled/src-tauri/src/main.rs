@@ -7,6 +7,7 @@ mod app;
 mod components;
 mod logging;
 mod paths;
+mod perm;
 mod restore;
 mod rustdesk;
 mod server;
@@ -56,8 +57,9 @@ fn main() {
             return;
         }
         win::signal_event(&handoff_event(*ppid));
+        // The original instance now exits (at start: at once; from 設定 → 權限檢查: after stopping its engine).
         if let Some(h) = win::open_process_wait(*ppid) {
-            win::handle_signaled(&h, 20_000);
+            win::handle_signaled(&h, 60_000);
         }
     }
 
@@ -79,21 +81,55 @@ fn main() {
 
 /// Asks once for administrator rights (UAC). `true` = the elevated copy took over and we must exit.
 fn try_elevate() -> bool {
+    matches!(elevate_handoff(), Elevation::TookOver)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Elevation {
+    /// The elevated copy runs as the same Windows user and waits for us to exit.
+    TookOver,
+    /// The customer answered 否 in the UAC prompt.
+    Declined,
+    /// UAC elevated another Windows account (over-the-shoulder login); that copy quit.
+    OtherUser,
+    Failed,
+}
+
+/// Starts an elevated copy of us through UAC (`--elevated-from <pid>:<sid>`) and waits until it says it takes over.
+/// Used at start and by 以管理員身分重新啟動 (設定 → 權限檢查).
+fn elevate_handoff() -> Elevation {
     let pid = win::current_pid();
-    let Some(sid) = win::current_user_sid() else { return false };
-    let Some(event) = win::create_event(&handoff_event(pid)) else { return false };
+    let Some(sid) = win::current_user_sid() else { return Elevation::Failed };
+    let Some(event) = win::create_event(&handoff_event(pid)) else { return Elevation::Failed };
     let exe = match std::env::current_exe() {
         Ok(p) => p.to_string_lossy().to_string(),
-        Err(_) => return false,
+        Err(_) => return Elevation::Failed,
     };
     match win::shell_execute_runas(&exe, &format!("--elevated-from {pid}:{sid}")) {
-        Ok(child) => matches!(win::wait_any(&[event.raw(), child.raw()], 30_000), Some(0)),
+        Ok(child) => match win::wait_any(&[event.raw(), child.raw()], 30_000) {
+            Some(0) => Elevation::TookOver,
+            Some(1) => {
+                log::info!("the elevated copy quit without taking over (another Windows user)");
+                Elevation::OtherUser
+            }
+            _ => {
+                log::warn!("the elevated copy did not answer within 30 s");
+                Elevation::Failed
+            }
+        },
         Err(e) => {
             log::info!("elevation declined or failed (error {e}); continuing without admin");
-            false
+            if e == ERROR_CANCELLED {
+                Elevation::Declined
+            } else {
+                Elevation::Failed
+            }
         }
     }
 }
+
+/// `ShellExecuteEx` error when the customer answers 否 in the UAC prompt.
+const ERROR_CANCELLED: u32 = 1223;
 
 fn run(paths: Paths, admin: bool) {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -142,7 +178,11 @@ fn run(paths: Paths, admin: bool) {
             remove_server,
             retry_rustdesk,
             dismiss_notices,
-            exit_app
+            exit_app,
+            refresh_password,
+            check_permissions,
+            elevate_restart,
+            open_system_protection
         ])
         .setup(move |tapp| {
             tauri::WebviewWindowBuilder::new(tapp, "main", tauri::WebviewUrl::App("index.html".into()))
@@ -311,9 +351,74 @@ fn retry_rustdesk(app: tauri::State<'_, Arc<App>>) {
     if app.http_error.lock().unwrap().is_some() {
         app.server_retry.notify_one();
     }
-    if app.rd.lock().unwrap().phase == RdPhase::Error {
+    let (phase, connections) = {
+        let r = app.rd.lock().unwrap();
+        (r.phase, r.connections)
+    };
+    // 3.3.1: also from 權限檢查 → 伺服器連線 → 重試 while the server cannot be reached (nobody can be connected
+    // then, but never drop a connection).
+    if phase == RdPhase::Error || (phase == RdPhase::Offline && !connections && !app.session_active()) {
+        log::info!("customer pressed retry ({phase:?})");
         app.rd_send(RdCmd::Restart);
     }
+}
+
+/// 立即更新 (3.3.1): new password now, the 24 h period starts again. Same as the rotation after 斷開: the engine
+/// applies it live. Refused while somebody is connected (it would drop the staff; 斷開 does that on purpose).
+#[tauri::command]
+fn refresh_password(app: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let (phase, connections) = {
+        let r = app.rd.lock().unwrap();
+        (r.phase, r.connections)
+    };
+    if app.session_active() || connections {
+        return Err("連線中不能更新密碼；按「斷開連線」時會自動換新密碼。".into());
+    }
+    if phase == RdPhase::Starting {
+        return Err("遠端連線元件還在準備，請稍後再試。".into());
+    }
+    log::info!("customer pressed 立即更新 (new password)");
+    app.rotate_password();
+    Ok(())
+}
+
+/// 設定 → 權限檢查 (3.3.1).
+#[tauri::command]
+async fn check_permissions(app: tauri::State<'_, Arc<App>>) -> Result<perm::CheckResult, String> {
+    Ok(perm::check(app.inner().clone()).await)
+}
+
+/// 設定 → 權限檢查 → 以管理員身分重新啟動 (3.3.1). `Ok("restarting")`: the elevated copy takes over and we exit;
+/// `Ok("declined")`: the customer answered 否; `Err`: what to tell the customer.
+#[tauri::command]
+async fn elevate_restart(app: tauri::State<'_, Arc<App>>, handle: tauri::AppHandle) -> Result<&'static str, String> {
+    let a = app.inner().clone();
+    if a.admin {
+        return Err("程式已經是管理員身分。".into());
+    }
+    if a.session_active() || a.rd.lock().unwrap().connections {
+        return Err("連線中不能重新啟動，請先斷開連線。".into());
+    }
+    log::info!("customer asked to restart as administrator");
+    let result = tokio::task::spawn_blocking(elevate_handoff).await.unwrap_or(Elevation::Failed);
+    match result {
+        Elevation::TookOver => {
+            log::info!("elevated instance takes over; exiting");
+            handle.exit(0);
+            Ok("restarting")
+        }
+        Elevation::Declined => Ok("declined"),
+        Elevation::OtherUser => Err("系統詢問裡用的是其他 Windows 帳戶，程式只能用你自己的帳戶執行。仍以一般權限執行。".into()),
+        Elevation::Failed => Err("無法以管理員身分重新啟動，仍以一般權限執行。".into()),
+    }
+}
+
+#[tauri::command]
+fn open_system_protection(app: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    if !app.admin {
+        return Err("需要管理員權限。".into());
+    }
+    perm::open_system_protection()
 }
 
 #[tauri::command]

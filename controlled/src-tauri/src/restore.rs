@@ -1,10 +1,7 @@
 //! System restore point at the start of each session (admin only).
 
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use aftersale_core::restore_err::{parse_result, RestoreCause, RestoreOutcome};
 use serde::Serialize;
 
@@ -73,18 +70,8 @@ pub fn start(app: &Arc<App>) {
 }
 
 fn run() -> RestoreStatus {
-    let utf16: Vec<u8> = SCRIPT.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let ps = crate::win::system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe");
-    let encoded = B64.encode(utf16);
-    let out = Command::new(ps)
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded.as_str()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000)
-        .output();
-    let text = match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+    let text = match crate::win::powershell(SCRIPT) {
+        Ok(t) => t,
         Err(e) => {
             log::warn!("restore point: cannot run PowerShell: {e}");
             return status_for(RestoreOutcome::Failed(RestoreCause::Other));
