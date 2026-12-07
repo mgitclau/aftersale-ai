@@ -375,7 +375,7 @@ fn refresh_password(app: tauri::State<'_, Arc<App>>) -> Result<(), String> {
         (r.phase, r.connections)
     };
     if app.session_active() || connections {
-        return Err("連線中不能更新密碼；按「斷開連線」時會自動換新密碼。".into());
+        return Err("連線中不能手動更新；按「斷開連線」時會自動換新密碼。".into());
     }
     if phase == RdPhase::Starting {
         return Err("遠端連線元件還在準備，請稍後再試。".into());

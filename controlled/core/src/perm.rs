@@ -211,7 +211,7 @@ pub fn firewall_item(admin: bool, fw: Option<FwFacts>) -> CheckItem {
         return item(
             Level::Warn,
             "已封鎖",
-            format!("之前 Windows 詢問時被按了「取消」，防火牆記住了封鎖。{RELAY_STILL_WORKS}"),
+            format!("Windows 防火牆裡有封鎖這個程式的規則（通常是之前詢問時沒有按「允許」）。{RELAY_STILL_WORKS}"),
             Some("可以請客服在「Windows 防火牆 → 允許應用程式」裡改成允許。"),
         );
     }
