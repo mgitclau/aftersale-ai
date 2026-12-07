@@ -225,7 +225,7 @@ fn ui_state(app: tauri::State<'_, Arc<App>>) -> UiState {
     app.ui_state()
 }
 
-/// Customer pressed 斷開: end the session, new password, restart RustDesk (drops every connection).
+/// Customer pressed 斷開: end the session, new password, drop every RustDesk connection.
 #[tauri::command]
 fn disconnect(app: tauri::State<'_, Arc<App>>) {
     let a = app.inner().clone();

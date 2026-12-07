@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILETIME, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Cryptography::{
@@ -34,9 +34,11 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
 };
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MessageBoxW,
-    SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
+    FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
 };
 
 /// Null-terminated UTF-16.
@@ -203,6 +205,32 @@ pub fn focus_window_by_title(title: &str) -> bool {
     }
 }
 
+/// Shows the window with exactly this title above all others (restoring it when minimised) without taking the
+/// keyboard focus, so the customer sees it at once while they keep typing where they were.
+pub fn bring_to_front_by_title(title: &str) -> bool {
+    let t = wide(title);
+    unsafe {
+        let h = FindWindowW(null(), t.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        true
+    }
+}
+
+/// Process id of the server end of a named pipe client handle.
+pub fn pipe_server_pid(h: HANDLE) -> Option<u32> {
+    let mut pid = 0u32;
+    let ok = unsafe { GetNamedPipeServerProcessId(h, &mut pid) };
+    (ok != 0 && pid != 0).then_some(pid)
+}
+
 /// Starts `exe params` elevated through UAC. `Ok(process handle)`; `Err(win32 error)` (1223 = declined).
 pub fn shell_execute_runas(exe: &str, params: &str) -> Result<OwnedHandle, u32> {
     let verb = wide("runas");
@@ -223,56 +251,11 @@ pub fn shell_execute_runas(exe: &str, params: &str) -> Result<OwnedHandle, u32> 
     }
 }
 
-// ---------------------------------------------------------------- windows enumeration
-
-#[derive(Debug, Clone)]
-pub struct WinInfo {
-    pub hwnd: isize,
-    pub pid: u32,
-    pub class: String,
-    pub title: String,
-    pub visible: bool,
-}
-
-unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let out = &mut *(lparam as *mut Vec<WinInfo>);
-    let mut title = [0u16; 512];
-    let mut class = [0u16; 256];
-    GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-    GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    out.push(WinInfo {
-        hwnd: hwnd as isize,
-        pid,
-        class: from_wide(&class),
-        title: from_wide(&title),
-        visible: IsWindowVisible(hwnd) != 0,
-    });
-    1
-}
-
-/// All top-level windows.
-pub fn top_level_windows() -> Vec<WinInfo> {
-    let mut v: Vec<WinInfo> = Vec::new();
-    unsafe {
-        EnumWindows(Some(enum_cb), &mut v as *mut Vec<WinInfo> as LPARAM);
-    }
-    v
-}
-
-pub fn hide_window(hwnd: isize) {
-    unsafe {
-        ShowWindow(hwnd as HWND, SW_HIDE);
-    }
-}
-
 // ---------------------------------------------------------------- processes
 
 #[derive(Debug, Clone)]
 pub struct ProcInfo {
     pub pid: u32,
-    pub parent: u32,
     pub name: String,
 }
 
@@ -289,7 +272,7 @@ pub fn list_processes() -> Vec<ProcInfo> {
             return out;
         }
         loop {
-            out.push(ProcInfo { pid: e.th32ProcessID, parent: e.th32ParentProcessID, name: from_wide(&e.szExeFile) });
+            out.push(ProcInfo { pid: e.th32ProcessID, name: from_wide(&e.szExeFile) });
             if Process32NextW(snap.raw(), &mut e) == 0 {
                 break;
             }

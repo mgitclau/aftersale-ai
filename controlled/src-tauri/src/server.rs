@@ -124,7 +124,7 @@ fn from_our_rustdesk(app: &App, peer_port: u16) -> bool {
         return false;
     };
     let path = crate::win::process_path(pid);
-    let ok = path.as_deref().map(|p| crate::paths::same_path(p, &app.paths.rd_inner_exe)).unwrap_or(false);
+    let ok = path.as_deref().map(|p| crate::paths::same_path(p, &app.paths.rd_engine)).unwrap_or(false);
     if !ok {
         log::warn!("rejecting local connection from pid {pid} ({path:?})");
     }

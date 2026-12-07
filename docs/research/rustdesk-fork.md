@@ -1,7 +1,26 @@
-# AfterSaleRD：改名版 RustDesk 1.5.3（被控端专用）
+# AfterSaleRD：改名版 RustDesk 1.5.3（被控端专用；3.3.0 起为无界面引擎）
 
 > 2026-12-07。基线：`rustdesk/rustdesk` tag `1.5.3`（`95cca3f661f635b3cc85c04935fe8d96d8f432ef`）+ `rustdesk/hbb_common@fae47e024dd83cef6aaecde0aa7d11731df11649`。
 > 配合阅读：[`rustdesk.md`](rustdesk.md)（官方 1.5.3 的集成调研，配置格式、窗口、命令行都适用，只是名字换成下表）。
+
+## 0a. 3.3.0 起：无界面引擎（`1.5.3-as2`）
+被控端改用同一个 fork 编出的**无界面引擎**：编译时不带 Flutter（cargo feature `aftersale-headless`），只有一个 `AfterSaleRD.exe`，不再需要便携外壳解压。被控端以 `AfterSaleRD.exe --server` 启动它，通过「控制管道」沟通。从启动到连线结束，客户电脑上不会出现任何 RustDesk 窗口（主窗口、连接提示窗口、解压时的转圈窗口都没有了）。
+
+| 改动（fork 提交 `aftersale-1.5.3` 分支，带 `AfterSale fork` 注释） | 作用 |
+|---|---|
+| `Cargo.toml` 新 feature `aftersale-headless`；`build.rs` 对它也嵌入 `res/manifest.xml` + 图标 | 没有 Flutter runner 后，exe 自己要带 Windows 10 兼容声明和 Per-Monitor DPI（屏幕坐标、截图） |
+| `src/aftersale.rs`（新）+ `src/core_main.rs` 一行钩子 | `--server` 进程里同时跑：①无界面的连接管理（实现 `InvokeUiCM`，服务 `_cm` 管道，所以上游不会再起 `--cm` 进程；文件传输等仍由 RustDesk 原有的 Rust 逻辑处理）；②控制管道 `\\.\pipe\AfterSaleRD\query_aftersale`（只有设了 `AFTERSALE_API_TOKEN` 才开） |
+| `src/main.rs` | 非 Flutter 版本的界面入口：`--cm` 改跑无界面连接管理（后备），其他一律直接退出（不带 sciter.dll） |
+| `src/ipc.rs` | `_aftersale` 管道套用 portable service 那套 ACL：只有当前 Windows 用户和 SYSTEM 能连 |
+| `.github/workflows/aftersale-windows.yml` | 改成只编无界面引擎：`cargo build --release --features aftersale-headless,hwcodec[,vram] --bin rustdesk`，改名 `AfterSaleRD.exe`，并在云端跑冒烟测试（启动 `--server`、查 status、错误 token 被拒、disconnect_all） |
+
+控制管道协议见 `../contract.md` §5a（源码 `src/aftersale.rs`，被控端解析在 `controlled/core/src/rdapi.rs`）。
+
+无界面后的取舍：
+- 客服那边发来的聊天、语音通话没人接（记日志后忽略）。
+- 引擎以管理员身份运行时（被控端提权成功），有远程连接进来就自动启动 SYSTEM「portable service」（原来要客户在连接窗口按「提权」），客服可以操作 UAC 弹窗；没有管理员权限时不自动做，客服仍可在自己的 RustDesk 里请求提权（会在客户屏幕弹 UAC）。
+- 客户按「斷開」或 24 小时换密码：通过管道改密码 + 断开所有连接，引擎不重启，ID 一直在线。
+- `1.5.3-as1`（Flutter 版）的 Release 保留，3.2.4 仍引用它。
 
 ## 0. 一句话
 被控端程序带的 RustDesk 换成我们自己编译的改名版 **AfterSaleRD**：配置目录、IPC 管道、窗口标题、解压目录、设备 ID 都和官方 RustDesk 分开。客户电脑上原有的 RustDesk（哪怕它的配置里写着 `stop-service = 'Y'`）不再影响我们，两个可以同时运行，各自用各自的 ID。

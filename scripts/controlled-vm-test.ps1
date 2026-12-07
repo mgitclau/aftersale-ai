@@ -2,7 +2,8 @@
    real RustDesk tunnel on the same machine (contract §4/§6).
    Since 3.2.4 the two sides are separate RustDesks with different IDs: the controller role uses the official
    RustDesk (%LOCALAPPDATA%\rustdesk\rustdesk.exe, config %APPDATA%\RustDesk\config), the controlled program its
-   own AfterSaleRD (%LOCALAPPDATA%\aftersalerd\AfterSaleRD.exe, config %APPDATA%\AfterSaleRD\config).
+   own AfterSaleRD (since 3.3.0 the headless engine %LOCALAPPDATA%\AfterSale\rustdesk\<version>\AfterSaleRD.exe --server;
+   3.2.4: %LOCALAPPDATA%\aftersalerd\AfterSaleRD.exe; config %APPDATA%\AfterSaleRD\config).
    Prerequisites: AfterSaleAssistant.exe running in the interactive session; the official RustDesk unpacked and
    configured for our server (RustDesk2.toml [options] custom-rendezvous-server + key, e.g. by starting the
    controller once); C:\research\rustdesk\runi.ps1 (starts a program in the interactive session through a
@@ -17,7 +18,9 @@ $OutputEncoding = New-Object Text.UTF8Encoding $false   # UTF-8 (no BOM) when pi
 $out = 'C:\research\ctl\t'; New-Item -ItemType Directory -Force $out | Out-Null
 $cfg = Join-Path $env:APPDATA 'RustDesk\config'              # controller role (official RustDesk)
 $inner = "$env:LOCALAPPDATA\rustdesk\rustdesk.exe"
-$ours = "$env:LOCALAPPDATA\aftersalerd\AfterSaleRD.exe"      # the controlled program's RustDesk
+$ours = Get-ChildItem "$env:LOCALAPPDATA\AfterSale\rustdesk\*\AfterSaleRD.exe" -ErrorAction SilentlyContinue |
+  Select-Object -First 1 -ExpandProperty FullName                  # the controlled program's engine (3.3.0+)
+if (-not $ours) { $ours = "$env:LOCALAPPDATA\aftersalerd\AfterSaleRD.exe" }   # 3.2.4
 $id = ((& $ours --get-id | Out-String).Trim() -split "`n")[-1].Trim()
 "ID=$id (AfterSaleRD)"
 if (-not (Select-String -Quiet -Path "$cfg\RustDesk2.toml" -Pattern 'custom-rendezvous-server' -ErrorAction SilentlyContinue)) {

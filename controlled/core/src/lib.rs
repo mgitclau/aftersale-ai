@@ -5,6 +5,7 @@
 pub mod agentcfg;
 pub mod conn;
 pub mod manifest;
+pub mod rdapi;
 pub mod rdconfig;
 pub mod rdpass;
 pub mod restore_err;

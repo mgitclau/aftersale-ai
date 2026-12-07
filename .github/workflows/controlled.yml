@@ -78,7 +78,7 @@ jobs:
         with:
           workspaces: controlled -> target
           key: ${{ matrix.arch }}
-      - name: Fetch AfterSaleRD (renamed RustDesk) ${{ matrix.arch }} (pinned SHA256)
+      - name: Fetch AfterSaleRD engine (headless renamed RustDesk) ${{ matrix.arch }} (pinned SHA256)
         shell: pwsh
         run: ./scripts/fetch-rustdesk.ps1 -Arch ${{ matrix.arch }}
       - name: Unit tests
@@ -131,4 +131,4 @@ jobs:
           files: dist/*
           body: |
             售後 AI 助手（被控端）— portable exe for Windows x64 / ARM64. Download, double-click, read the ID and 8-digit password to the support staff.
-            Embeds AfterSaleRD, a modified (renamed) build of RustDesk 1.5.3: own name, config folder and device ID, so it runs next to any RustDesk already on the PC without touching it. AGPL-3.0; complete corresponding source: https://github.com/mgitclau/rustdesk/tree/1.5.3-as1 (upstream: https://github.com/rustdesk/rustdesk/tree/1.5.3). Not affiliated with or endorsed by RustDesk.
+            Embeds AfterSaleRD, a modified build of RustDesk 1.5.3: renamed (own name, config folder and device ID, so it runs next to any RustDesk already on the PC without touching it) and built as a headless engine without any window. AGPL-3.0; complete corresponding source: https://github.com/mgitclau/rustdesk/tree/1.5.3-as2 (upstream: https://github.com/rustdesk/rustdesk/tree/1.5.3). Not affiliated with or endorsed by RustDesk.

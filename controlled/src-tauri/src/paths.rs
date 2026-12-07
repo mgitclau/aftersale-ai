@@ -7,7 +7,8 @@ pub struct Paths {
     /// `%LOCALAPPDATA%\AfterSale`
     pub root: PathBuf,
     pub logs: PathBuf,
-    /// Copy of the embedded AfterSaleRD portable exe (our renamed RustDesk 1.5.3 build).
+    /// The embedded AfterSaleRD engine (our headless RustDesk build), one sub-folder per engine version:
+    /// `rustdesk\<version>\AfterSaleRD.exe`.
     pub rustdesk: PathBuf,
     pub components: PathBuf,
     pub downloads: PathBuf,
@@ -18,8 +19,11 @@ pub struct Paths {
     /// `%APPDATA%\AfterSaleRD\config` — our RustDesk's own config. A RustDesk the customer may have
     /// (`%APPDATA%\RustDesk`) is never touched.
     pub rd_config: PathBuf,
-    /// `%LOCALAPPDATA%\aftersalerd\AfterSaleRD.exe` (where the portable AfterSaleRD unpacks itself)
-    pub rd_inner_exe: PathBuf,
+    /// `rustdesk\<engine version>\AfterSaleRD.exe`: the engine we run (`AfterSaleRD.exe --server`). It is also the
+    /// process that opens the controller's tunnel connections to our local API.
+    pub rd_engine: PathBuf,
+    /// `%LOCALAPPDATA%\aftersalerd`: where 3.2.4's portable AfterSaleRD unpacked itself. Removed at start.
+    pub rd_old_unpack: PathBuf,
 }
 
 fn env_dir(var: &str, fallback: &[&str]) -> PathBuf {
@@ -49,7 +53,8 @@ impl Paths {
             webview: root.join("webview"),
             state_file: root.join("state.dat"),
             rd_config: roaming.join("AfterSaleRD").join("config"),
-            rd_inner_exe: local.join("aftersalerd").join("AfterSaleRD.exe"),
+            rd_engine: root.join("rustdesk").join(env!("AS_RUSTDESK_VERSION")).join("AfterSaleRD.exe"),
+            rd_old_unpack: local.join("aftersalerd"),
             root,
         }
     }

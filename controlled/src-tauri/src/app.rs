@@ -37,9 +37,9 @@ pub struct RdStatus {
     pub phase: RdPhase,
     pub id: Option<String>,
     pub message: Option<String>,
-    /// A RustDesk connection window (`--cm`) exists = somebody is connected (raw sample, ≤ 1 s old).
+    /// The engine reports at least one accepted connection = somebody is connected (raw sample, ≤ 1 s old).
     pub connections: bool,
-    /// Password RustDesk was last started with.
+    /// Password the engine currently uses (set at start or applied live).
     pub applied_password: Option<String>,
 }
 
@@ -60,7 +60,7 @@ pub struct Session {
 pub enum CloseReason {
     /// `POST /session/close`
     Staff,
-    /// Customer pressed 斷開 → also rotate the password and restart RustDesk.
+    /// Customer pressed 斷開 → also rotate the password and drop every RustDesk connection.
     Customer,
     /// No authenticated call for 20 s.
     Timeout,
@@ -208,15 +208,15 @@ impl App {
         }
     }
 
-    /// Generates a new password and restarts RustDesk with it (drops every RustDesk connection).
+    /// Generates a new password; the engine applies it live and drops every RustDesk connection (no restart).
     pub fn rotate_password(&self) {
         self.store.lock().unwrap().new_password();
         log::info!("password rotated");
         self.forget_connections();
-        self.rd_send(RdCmd::Restart);
+        self.rd_send(RdCmd::Rotate);
     }
 
-    /// RustDesk is about to be restarted: every connection ends, show idle at once.
+    /// Every RustDesk connection is about to end: show idle at once.
     pub fn forget_connections(&self) {
         self.rd.lock().unwrap().connections = false;
         self.conn.lock().unwrap().reset();
@@ -262,7 +262,7 @@ impl App {
         };
         if timed_out {
             // Agent stopped, key deleted, API session ended. RustDesk is left alone: if the staff's remote window
-            // is still connected the customer sees that and can press 斷開 (new password, RustDesk restarted).
+            // is still connected the customer sees that and can press 斷開 (new password, connections dropped).
             log::warn!("session heartbeat timeout (RustDesk connection stays; password not rotated)");
             let app = self.clone();
             self.rt.spawn(async move { app.close_session(CloseReason::Timeout).await });
