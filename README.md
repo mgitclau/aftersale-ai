@@ -2,14 +2,14 @@
 
 Customer-support remote assistance for Windows: staff connect to a customer PC with RustDesk ID + password, and an AI agent (OpenCode) running on the customer PC diagnoses and fixes problems under the staff's supervision.
 
-## Download 3.2.4
+## Download 3.3.0
 
 | | Windows x64 (most PCs) | Windows ARM64 |
 |---|---|---|
-| **控制端 Controller** (staff, installer) | [AfterSaleController-3.2.4-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.2.4/AfterSaleController-3.2.4-x64-setup.exe) | [AfterSaleController-3.2.4-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.2.4/AfterSaleController-3.2.4-arm64-setup.exe) |
-| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.2.4/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.2.4/AfterSaleAssistant-arm64.exe) |
+| **控制端 Controller** (staff, installer) | [AfterSaleController-3.3.0-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.3.0/AfterSaleController-3.3.0-x64-setup.exe) | [AfterSaleController-3.3.0-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.3.0/AfterSaleController-3.3.0-arm64-setup.exe) |
+| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.3.0/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.3.0/AfterSaleAssistant-arm64.exe) |
 
-SHA256 files and release notes: [controller-v3.2.4](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.2.4) · [controlled-v3.2.4](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.2.4). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
+SHA256 files and release notes: [controller-v3.3.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.3.0) · [controlled-v3.3.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.3.0). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
 
 | Folder | What |
 |---|---|
@@ -29,10 +29,26 @@ Used unmodified and downloaded from their official releases (or rebuilt from off
 - [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 0.9.1 — MIT; bundled with python.org embeddable CPython 3.14.10 (PSF License)
 
 Modified (since 3.2.4):
-- AfterSaleRD 1.5.3-as1 — a renamed build of RustDesk 1.5.3 (own name, config folder and device ID, so it runs next to a RustDesk the customer already has without touching it), embedded in the controlled program (被控端). AGPL-3.0. Source: https://github.com/mgitclau/rustdesk/tree/1.5.3-as1. Not affiliated with or endorsed by RustDesk.
+- AfterSaleRD 1.5.3-as2 — a modified build of RustDesk 1.5.3, embedded in the controlled program (被控端): renamed (own name, config folder and device ID, so it runs next to a RustDesk the customer already has without touching it) and, since 3.3.0, a headless engine without any window, controlled through a local pipe. AGPL-3.0. Source: https://github.com/mgitclau/rustdesk/tree/1.5.3-as2 (3.2.4 used 1.5.3-as1). Not affiliated with or endorsed by RustDesk.
 
-## Release 3.2.4 — tested
-End-to-end tested in a single Windows 11 ARM64 VM (RustDesk connecting to its own ID), x64 builds under emulation. Report: `docs/test-report-2026-12-07-v3.2.4.md` (earlier: `docs/test-report-2026-12-06-v3.2.3.md`, `docs/test-report-2026-12-06-v3.2.2.md`, `docs/test-report-2026-12-06.md`, `docs/test-report-2026-12-06-regression.md`). How AfterSaleRD is built: `docs/research/rustdesk-fork.md`.
+## Release 3.3.0 — tested
+End-to-end tested in a single Windows 11 ARM64 VM (RustDesk connecting to its own ID), x64 builds under emulation. Report: `docs/test-report-2026-12-07-v3.3.0.md` (earlier: `docs/test-report-2026-12-07-v3.2.4.md` and older). How AfterSaleRD is built: `docs/research/rustdesk-fork.md`; the control pipe: `docs/contract.md` §5a.
+
+New in 3.3.0 (controlled program; the controller only changed its version number):
+- No RustDesk window on the customer's PC any more. 3.2.4 started RustDesk's full program and hid its window (it flashed for ~0.25 s at start, and RustDesk's own connection window popped up when staff connected). 3.3.0 embeds AfterSaleRD as a headless engine (`AfterSaleRD.exe --server`, no UI built in) and talks to it through a control pipe; the customer only ever sees our window. VM: 0 RustDesk windows in every run (start, first run, connect, file transfer, 斷開, admin, restarts).
+- When staff connect, our window comes to the front (without taking the keyboard focus), since RustDesk's connection window no longer does.
+- Lighter: idle engine 24.5 MB working set / 8.8 MB private (3.2.4: 114.2 / 86.7 MB), CPU 1.2 % vs 2.9 % of one core, 30.5 MB on disk vs 96.8 MB; the controlled exe is about half the size (ARM64 16.7 MB, x64 19.3 MB; 3.2.4: 31.7 / 34.8 MB).
+- Customer 斷開: the new password is applied live and the connections are closed without restarting RustDesk; the customer sees 已就緒 at once (3.2.4 showed 準備中, sometimes 遠端連線中 first), the staff see 這次協助已結束 in ~1 s (median; the RustDesk connection is kept until the controller has read that, at most 3 s).
+- A custom server entered as a host name (not an IP) now shows 已就緒 (it used to stay 離線 although it worked).
+- On start, 3.2.4's unpacked RustDesk files (`%LOCALAPPDATA%\aftersalerd`, ~97 MB) are removed. The customer's ID does not change.
+
+Known issues in 3.3.0:
+- Windows Firewall asks once, when the program runs without admin rights and staff connect for the first time; the prompt names the engine "RustDesk Remote Desktop", publisher unknown (as in 3.2.4).
+- Messages and voice calls that staff send from their RustDesk are not shown to the customer (no RustDesk window).
+- Controller: if the staff PC already runs its own RustDesk set to another server, the first connection can end in 連線逾時; closing that RustDesk fixes it (not new).
+- Installers and the embedded AfterSaleRD are not code-signed (SmartScreen or antivirus may warn). The controlled program (16.7–19.3 MB) is still a little above the PRD's 15 MB goal (D-6).
+
+<details><summary>Release 3.2.4</summary>
 
 Fixed in 3.2.4:
 - On a PC whose own RustDesk had "stop service" set (`stop-service = 'Y'` in `%APPDATA%\RustDesk\config\RustDesk2.toml`), the controlled program never registered and kept showing 無法連線到 RustDesk 伺服器，請檢查網路（仍在重試）. It shared that config with the customer's RustDesk. The controlled program now embeds AfterSaleRD (renamed RustDesk 1.5.3) with its own config folder `%APPDATA%\AfterSaleRD` and its own ID, and never touches the customer's RustDesk: it no longer closes it or stops its service, and both run side by side. It also always removes `stop-service`, `whitelist` and `allow-only-conn-window-open` from its own config. VM: 3.2.3 never registered with that config; 3.2.4 shows 已就緒 in ~5 s.
@@ -47,3 +63,5 @@ Known issues in 3.2.4:
 - A 3.2.1 controlled program does not know `controllerId`: reconnecting to it within 20 s of a crash still says busy (wait 20 s).
 - Installers and the embedded AfterSaleRD are not code-signed (SmartScreen or antivirus may warn). AfterSaleRD shows a Windows Firewall prompt on the first incoming connection when not elevated.
 - The controlled program is ~32–35 MB (AfterSaleRD alone is ~25 MB), above the PRD's 15 MB goal (D-6).
+
+</details>

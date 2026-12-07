@@ -1,5 +1,7 @@
 # 3.3.0 测试报告
 
+**结论（更新）**：首轮（5907893）H1–H11、T5–T9 全部 PASS，另提出 O-1/O-2/O-3 三条；修正版 6e44ef9 复测（§7）三条均已修复，没有 Critical/High/Medium 缺陷，剩余仅 O-4（防火墙提示里的 RustDesk 名称）等 Info/Low。
+
 测试日期：2026-12-07（VM 时钟 UTC+9，日志里的 Z 时间比 VM 本地时间早 9 小时）　测试者：QA 子代理　规则：只测试、不改代码、不提交 git、不建 tag/release。
 
 本轮验 3.3.0：被控端内嵌的 AfterSaleRD 从 1.5.3-as1（Flutter 界面版，会闪窗、会弹 `--cm` 连线窗）换成 1.5.3-as2（无界面 headless 引擎，`AfterSaleRD.exe --server`），程序经控制管道 `\\.\pipe\AfterSaleRD\query_aftersale` 控制它；客户按“斷開”改成“管道改密码 + 关掉所有连线”，不再重启引擎；连线开始时把自己的窗口提到最前（不抢键盘焦点）；启动时清理 3.2.4 的残留。控制端只改了版本号。
@@ -64,9 +66,9 @@ x64（仿真，3.3.0，空闲 30 s）：工作集 46.3 MB、专用 37.0 MB、CPU
 
 ## 4. 观察（按严重度，建议修的在前）
 
-- **O-1（Low–Medium，被控端，建议修）客户按“斷開”时偶尔先闪一下“遠端連線中”**。预期是没有；实测 arm64 7 次里 1 次（第 1 次：+121 ms 遠端連線中 / 客服的遠端畫面仍連著這台電腦 / AI 已停止 → +903 ms 已就緒，持续 782 ms），x64 5 次里 2 次（885 ms、约 340 ms）。“準備中”已消除。引擎没重启、PID 不变。日志里**没有**第二条 `remote connection started`/`remote connections ended`，说明不是 `rd.connections` 被重新置真。看代码最像的原因：`app.rs` 的 `close_session(Customer)` 先把 session 取走，然后 `self.agent.stop(self).await`（要几百毫秒），**之后**才调用 `rotate_password()`→`forget_connections()`；这段时间里每秒一次的 `tick()` 采样到 `session=None` 且 `rd.connections` 仍为 true → `conn.observe` 判成“只剩 RustDesk 远端画面”。修法思路：和员工斷開（`staff_closed`）一样，`CloseReason::Customer` 时在锁内、取走 session 的同时就 `forget_connections()`。纯显示问题，约 0.3–0.9 s。
-- **O-2（Low–Medium，控制端 + 被控端配合，3.2.4 没有）客户按“斷開”后，控制端分页要约 5.1 s 才显示“未連線”**。arm64 第 2–7 次 +5.05～5.13 s，x64 5 次全部 +5.07～5.12 s；arm64 第 1 次是 +120 ms。3.2.4 是 +3～5 ms（重启引擎=进程消失=隧道 TCP 立刻断）。现在引擎只是优雅关闭连线，控制端要等自己的心跳超时才发现。错误文案也不同：多数次是“連線中斷：客戶按了「斷開」，或客戶的程式已關閉”，第 1 次才是旧的“這次協助已結束（客戶按了「斷開」，或連線逾時）”。这 5 s 里员工看到的还是“已連線”但画面已被客户端断掉。不影响安全/功能，但是和 3.2.4 相比的体验退步；若要改，需要控制端在隧道被对端关闭（port-forward 窗口/进程状态）时立即判定丢失，或被控端在 `disconnect_all` 之前先通过 API 通知控制端。
-- **O-3（Low，被控端）“控制管道静默 15 s 重启引擎”实际要约 31–35 s**。`PIPE_FAILS_RESTART=15` 是按“失败的 tick 数”算的，每个失败的调用最长等 `PIPE_TIMEOUT=3 s`（挂起的引擎让管道一直忙），再加循环间隔，所以实际 31 s（arm64）/ 32.4 s（x64），日志文案“silent for 15 s”与实际不符。每次失败的调用还会起一个阻塞的线程（15 个，引擎被杀后才释放）。引擎崩溃/被杀的情形不受影响（0～2.6 s 恢复，H8）。
+- **O-1（Low–Medium，被控端，建议修）客户按“斷開”时偶尔先闪一下“遠端連線中”**【6e44ef9 已修复并复测通过，见 §7】。预期是没有；实测 arm64 7 次里 1 次（第 1 次：+121 ms 遠端連線中 / 客服的遠端畫面仍連著這台電腦 / AI 已停止 → +903 ms 已就緒，持续 782 ms），x64 5 次里 2 次（885 ms、约 340 ms）。“準備中”已消除。引擎没重启、PID 不变。日志里**没有**第二条 `remote connection started`/`remote connections ended`，说明不是 `rd.connections` 被重新置真。看代码最像的原因：`app.rs` 的 `close_session(Customer)` 先把 session 取走，然后 `self.agent.stop(self).await`（要几百毫秒），**之后**才调用 `rotate_password()`→`forget_connections()`；这段时间里每秒一次的 `tick()` 采样到 `session=None` 且 `rd.connections` 仍为 true → `conn.observe` 判成“只剩 RustDesk 远端画面”。修法思路：和员工斷開（`staff_closed`）一样，`CloseReason::Customer` 时在锁内、取走 session 的同时就 `forget_connections()`。纯显示问题，约 0.3–0.9 s。
+- **O-2（Low–Medium，控制端 + 被控端配合，3.2.4 没有）客户按“斷開”后，控制端分页要约 5.1 s 才显示“未連線”**【6e44ef9 已修复并复测通过，见 §7】。arm64 第 2–7 次 +5.05～5.13 s，x64 5 次全部 +5.07～5.12 s；arm64 第 1 次是 +120 ms。3.2.4 是 +3～5 ms（重启引擎=进程消失=隧道 TCP 立刻断）。现在引擎只是优雅关闭连线，控制端要等自己的心跳超时才发现。错误文案也不同：多数次是“連線中斷：客戶按了「斷開」，或客戶的程式已關閉”，第 1 次才是旧的“這次協助已結束（客戶按了「斷開」，或連線逾時）”。这 5 s 里员工看到的还是“已連線”但画面已被客户端断掉。不影响安全/功能，但是和 3.2.4 相比的体验退步；若要改，需要控制端在隧道被对端关闭（port-forward 窗口/进程状态）时立即判定丢失，或被控端在 `disconnect_all` 之前先通过 API 通知控制端。
+- **O-3（Low，被控端）“控制管道静默 15 s 重启引擎”实际要约 31–35 s**【6e44ef9 已修复并复测通过，见 §7】。`PIPE_FAILS_RESTART=15` 是按“失败的 tick 数”算的，每个失败的调用最长等 `PIPE_TIMEOUT=3 s`（挂起的引擎让管道一直忙），再加循环间隔，所以实际 31 s（arm64）/ 32.4 s（x64），日志文案“silent for 15 s”与实际不符。每次失败的调用还会起一个阻塞的线程（15 个，引擎被杀后才释放）。引擎崩溃/被杀的情形不受影响（0～2.6 s 恢复，H8）。
 - **O-4（Low，客户体验）客户电脑上第一次有人连线时 Windows 防火墙会弹“是否要允许公共网络和专用网络访问此应用？”，应用名显示“RustDesk Remote Desktop”、发布者“未知”**（非管理员运行时；`h4-connected.png`）。引擎 exe 的版本信息仍是 `FileDescription=RustDesk Remote Desktop`、`OriginalFilename=rustdesk.exe`、未签名。Windows 为 `…\1.5.3-as2\AfterSaleRD.exe` 自动建了两条 `Query User` Inbound Block 规则；客户若点“取消”，直接连接被挡（中继不受影响）。管理员运行时程序自己建 `AfterSaleRD` Allow 规则，但 Block 优先。3.2.4 的 `aftersalerd.exe` 同样（本 VM 里早就有两条）。这次的新规则已在清理时删除。建议：版本信息改成 AfterSale 名称，或非管理员也提前处理这个提示。
 - **O-5（Info，测试方法）“置前但不抢焦点”在单机自连下只能部分验证**：见 H4。z 序、标题栏灰色、前台=控制端 RustDesk 窗口，均显示被控端窗口提到最前但没取得焦点。另：第一次连线时那个防火墙对话框（PickerHost “Windows 安全中心”）占了前台，被控端窗口仍被提到了它的上面（`zlog-phase1.txt`）。
 - **O-6（Info，一次性，原因不明）**：08:47:58（本地）日志出现 `RustDesk engine not registered for 20 s`，1 s 后 `RustDesk engine registered`；同一时间窗里被控端 WebView2 的 CDP 端口 9444 停止应答（进程“响应中”、窗口截图正常），之后重启被控端才恢复。像是 VM 被挂起/卡住了几分钟（本地时钟跳变），不确定是不是程序问题；没再复现。
@@ -92,3 +94,65 @@ x64（仿真，3.3.0，空闲 30 s）：工作集 46.3 MB、专用 37.0 MB、CPU
 - VM 上 `C:\qa\v324` 只留脚本（下载包、备份、截图、观察器输出已删，空闲磁盘 6.4 → 7.2 GB）；VM 已关机。
 - 截图：`/Users/m/Desktop/AfterSale/V3.3.0-test-screenshots/`（h4-connected、h4-connected-notepad-fg、h5-ft-window2、h5-b…g、h7-admin-window、h7-exit-modal、h7-uac-local、t9-enlarged、t9-shrunk）。
 - Mac 上的证据与驱动脚本：`/private/tmp/claude-501/-Users-m-Desktop-AfterSale/746bd4f6-9445-4f58-b1e4-ee132d79a55c/scratchpad/evidence/`（`obsrd-phase1/2/3.txt`、`obsrd.txt`、`zlog*.txt`、各阶段 controlled.log、控制端 main.log、`h6d.out`、`tm.out`、`obsrd.ps1`、`zlog.ps1`、`pipe.ps1` 等）。
+
+## 7. 修正复测（6e44ef9）
+
+只复测 O-1（客户斷開偶尔闪“遠端連線中”）、O-2（控制端 ~5 s 才显示未連線）、O-3（管道静默重启 31–35 s）。构建：CI run 47791624014、main@6e44ef9；被控端 arm64 exe 16,658,432 B SHA256 `c58694a3…6f49b3`、x64 exe 19,343,872 B `41dc6ff2…9b196`，与 .sha256 **吻合**（zip 11,867,133 / 13,565,535 B）；控制端仍是 3.3.0（run 47779424156，arm64 安装包 SHA256 `1de1fa11…b13986`）。引擎 1.5.3-as2 不变（arm64 31,982,080 B，x64 40,732,672 B，换 arch 时自动重新解压）。方式同前：UI 观察器 100 ms，H1 观察器（`AfterSaleRD,rustdesk` 两种进程的窗口/进程，约 15 ms 一轮）。
+
+**环境说明（影响绝对时间，不影响结论）**：这次 VM 是重新开机后的会话，到服务器 129.225.174.172 的 RTT 约 240 ms（TCP 21116 握手 223–475 ms），控制端连线对话框 3.3–7 s（首轮是 2.1 s），员工斷開后被控端 UI 回已就緒也常要 2–3 s，**连旧版 5907893 也是这样**（同一会话里用旧 exe 复测：连线 3.7–7.0 s，员工斷開 +2065/+2498/+211/+2489 ms）。所以下面的绝对数字比首轮慢，但新旧版是在同样条件下对比的。arm64 第 5 轮新密码重连出现过一次 18.2 s 的离群值（第 3 轮 8.4 s），同样应是网络抖动，该轮重连最终成功。
+
+### 7.1 客户斷開（新版，arm64 ×10、x64 ×4）
+
+**结果：全部符合预期（O-1、O-2 修复）。**
+
+| 轮 | UI：已連線→已就緒（首个“已就緒”样本，100 ms 轮询） | 中间有 遠端連線中/準備中？ | 控制端分页 未連線 | 文案 | 日志 `customer close: informed=… after … ms` | 控制端远端窗口消失（点击后） |
+|---|---|---|---|---|---|---|
+| arm64 1 | +113 ms | 无 | +1728 ms | 這次協助已結束（客戶按了「斷開」，或連線逾時） | true, 1854 ms | +2.37 s |
+| 2 | +431 ms | 无 | +693 ms | 同上 | true, 916 ms | +1.44 s |
+| 3 | +1108 ms | 无 | +1103 ms | 同上 | true, 1244 ms | +1.82 s |
+| 4 | +872 ms | 无 | +1011 ms | 同上 | true, 1059 ms | +1.58 s |
+| 5 | +753 ms | 无 | +1022 ms | 同上 | true, 1151 ms | +1.61 s |
+| 6 | +77 ms | 无 | +912 ms | 同上 | true, 1155 ms | +1.61 s |
+| 7 | +1230 ms | 无 | +985 ms | 同上 | true, 955 ms | +1.57 s |
+| 8 | +915 ms | 无 | +1056 ms | 同上 | true, 987 ms | +1.62 s |
+| 9 | +1242 ms | 无 | +950 ms | 同上 | true, 1050 ms | +1.56 s |
+| 10 | +845 ms | 无 | +377 ms | 同上 | true, 482 ms | +1.00 s |
+| x64 1 | +618 ms | 无 | +282 ms | 同上 | true, 427 ms | +1.03 s |
+| 2 | +72 ms | 无 | +888 ms | 同上 | true, 1109 ms | +1.88 s |
+| 3 | +470 ms | 无 | +754 ms | 同上 | true, 876 ms | +1.49 s |
+| 4 | +304 ms | 无 | +799 ms | 同上 | true, 891 ms | +1.52 s |
+
+- **O-1**：14 次**没有一次**出现 遠端連線中 或 準備中，被控端 UI 都是 已連線 → 已就緒。“已就緒”样本时间 +72～+1242 ms，分布像 1 s 一档（被控端 UI 自己每秒取一次状态，员工斷開也是同一量级），不是回到已就緒要等连线断开（连线 ~1–1.8 s 后才真正断）。对照：首轮 12 次里 3 次闪、旧版 5907893 在本会话再测 4 次里 2 次闪（2.07→5.18 s 持续 3.1 s；0.14→0.95 s）。
+- **O-2**：控制端分页 未連線 **+377～+1728 ms（中位约 1.0 s）**，14/14 文案都是预期的“這次協助已結束（客戶按了「斷開」，或連線逾時）”，没有 5 s 等待。对照：旧版同会话 4/4 是 +5.15～5.34 s 且文案“連線中斷：…”。
+- `informed=true` 14/14，耗时 427～1854 ms（都 <3 s 上限）；紧接着 `password applied live; connections closed: 1`（控制端被通知后自己先关了远端窗口，所以引擎只剩 1 个连线；首轮是 2）。
+- 引擎 PID **全部不变**（arm64 4496、x64 5460），密码 **14/14 都变**；用新密码重连 **14/14 成功**（arm64 3.3～18.2 s、x64 4.5～5.1 s，见环境说明）；旧密码被拒：arm64（新版）一次，20.8 s 后“密碼錯誤，或客戶的程式已更換密碼（客戶按過「斷開」會產生新密碼）”。
+- 控制端“远端画面实际停止”：控制端收到未連線后关闭自己的 RustDesk 远端/转发窗口，点击后 +1.0～2.4 s 窗口消失，`rustdesk` 进程 +1.3～2.9 s 退出（arm64 第 1 轮最慢 2.37 s，其余 1.0～1.8 s；x64 1.03～1.88 s）。
+
+### 7.2 没有 API 会话、但 RustDesk 仍连着时按“斷開”（T7 状态，x64）
+
+**通过。** 连线后强杀控制端（01:22:26.3Z）→ 心跳超时 `session heartbeat timeout` 01:22:43Z → 被控端 UI 遠端連線中 01:22:47.0Z → 客户按斷開：日志 `customer pressed disconnect`、`password rotated`、`password applied live; connections closed: 2` **同在 01:22:49Z**（没有 `customer close:` 行，没有 3 s 等待），`remote connections ended` 01:22:50Z，UI 已就緒 01:22:50.26Z（点击后约 1.8 s，含 CDP 点击工具本身约 1 s 的开销）；引擎 PID 5460 不变，密码已换。
+
+### 7.3 管道静默重启（O-3）
+
+**通过。** 用 NtSuspendProcess 挂起引擎：
+
+| | 挂起时刻 | 首次 `control pipe timeout` | `control pipe silent for N s … restarting the engine` | UI 準備中 | UI 已就緒 |
+|---|---|---|---|---|---|
+| arm64 | 01:28:49.68Z | 01:28:52Z（+3 s） | 01:29:09Z，**N = 16**（挂起后 +19.3 s） | +22.0 s | +25.7 s（引擎重启后到注册约 4 s，网络慢） |
+| x64 | 01:24:28.82Z | 01:24:32Z（+3 s） | 01:24:49Z，**N = 17**（+20.2 s） | +21.3 s | +23.7 s |
+
+N（16/17 s）= 从最后一次成功应答起算的静默时间，符合“15 s 起、15–19 s”；首轮是挂起后 +31/+32 s 重启。新引擎 PID 变化、`registered=true`。
+
+### 7.4 附带检查
+
+- **H1**：复测期间的观察器（arm64 约 10 轮连线/斷開，x64 约 4 轮 + T7 状态 + 两次引擎重启）：`AfterSaleRD.exe` 归属的窗口 **0 个**，`--cm` **0 个**；进程只有 `--server`，加每次启动时瞬时的 `--check-hwcodec-config`。证据 `evidence/obsrd-retest-arm64-full.txt`、`obsrd-retest-x64-full.txt`。
+- **员工斷開（T5）**：新版 arm64 共 14 次：每次都是 已連線 → 已就緒，**没有 遠端連線中/準備中、没有 --cm**；时间呈两档：约 0.1–0.2 s（+107/+115/+120/+123/+221 ms）或约 2–2.9 s（+1965～+2920 ms，9 次）。2–2.9 s 那档在旧版 5907893 同一会话也出现（+2065/+2498/+2489 ms），与 RTT 240 ms 的网络状态有关（首轮网络快时全是 +0.2～1.0 s），不是这次修正引入的。若想进一步确认，需要在网络快时重测员工斷開（我只在这个慢会话里测过新版）。
+- **没测/不变**：O-4（防火墙提示中的 RustDesk 名称）没动，仍成立；其余 H1–H11 没重跑。
+
+### 7.5 结论
+
+O-1、O-2、O-3 在 6e44ef9 上都修复：客户斷開无闪烁、控制端 ~1 s 内显示预期文案、管道静默 15–19 s 重启。没有发现新的缺陷；唯一需要留意的是员工斷開在慢网络下回已就緒要 2–3 s（旧版同样，非回归）。
+
+### 7.6 清理（复测后）
+
+进程全部停止；控制端 3.3.0 arm64 已静默卸载；删除 `%APPDATA%\AfterSaleRD`、`%LOCALAPPDATA%\AfterSale\rustdesk`、`%APPDATA%\AfterSaleController`、下载包/备份/观察器输出；Windows 又为 `1.5.3-as2\AfterSaleRD.exe` 自动建的 2 条 `Query User` Block 规则已删（开测前就有的规则没动）；计划任务已注销。官方 RustDesk 三处目录（`%APPDATA%\RustDesk` 183、`%LOCALAPPDATA%\rustdesk` 107、`C:\ProgramData\RustDesk` 6）与开测前哈希逐一相同。VM 已关机。复测证据在 `…/scratchpad/evidence/`：`r2-arm64.out`、`r2-x64.out`（逐轮输出）、`ab-old.out`、`ab-old-cust.out`（旧版对照）、`obsrd-retest-*.txt`、`controlled-retest-last.log`。
