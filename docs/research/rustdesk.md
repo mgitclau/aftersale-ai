@@ -1,5 +1,12 @@
 # RustDesk 1.5.3 集成调研（不改 RustDesk，只从外部驱动）
 
+> **3.2.4 起被控端不再用官方 RustDesk**，改为嵌入改名版 **AfterSaleRD**（`mgitclau/rustdesk`，tag `1.5.3-as1`，细节见 `rustdesk-fork.md`）：
+> 配置目录 `%APPDATA%\AfterSaleRD\config`（`AfterSaleRD.toml` / `AfterSaleRD2.toml` / `AfterSaleRD_local.toml`，格式同 `RustDesk*.toml`）、
+> 解压到 `%LOCALAPPDATA%\aftersalerd\AfterSaleRD.exe`、IPC 管道 `\\.\pipe\AfterSaleRD\query`、主窗口标题 `AfterSaleRD`、设备 ID 与同机官方 RustDesk 不同。
+> 所以客户电脑上原有的 RustDesk（进程、服务、`%APPDATA%\RustDesk`）我们一概不碰，两者可以同时运行；同一台 VM 里也变成"两个实例、两个 ID"，不再"连自己"。
+> 下文写到被控端的路径、文件名、窗口标题时，请换成上面的 AfterSaleRD 对应项；选项键、密码格式、隧道行为不变。主控端仍用官方 RustDesk 1.5.3，本文对主控端照旧有效。
+> 原因：3.2.3 实机上客户旧 RustDesk 留在共用 `RustDesk2.toml` 里的 `stop-service = 'Y'` 被我们继承，导致一直无法注册（`registered=false`）。
+
 > 说明：原定输出路径（会话 65741a3c… 的 scratchpad）在调研中途被系统收回，本报告改存于当前会话 scratchpad：
 > `/private/tmp/claude-501/-Users-m-Desktop-AfterSale/0157b358-f786-48eb-a751-92cd744f2151/scratchpad/research_rustdesk.md`
 
