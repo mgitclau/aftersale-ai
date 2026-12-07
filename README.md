@@ -2,14 +2,14 @@
 
 Customer-support remote assistance for Windows: staff connect to a customer PC with RustDesk ID + password, and an AI agent (OpenCode) running on the customer PC diagnoses and fixes problems under the staff's supervision.
 
-## Download 3.3.0
+## Download 3.3.1
 
 | | Windows x64 (most PCs) | Windows ARM64 |
 |---|---|---|
-| **控制端 Controller** (staff, installer) | [AfterSaleController-3.3.0-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.3.0/AfterSaleController-3.3.0-x64-setup.exe) | [AfterSaleController-3.3.0-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.3.0/AfterSaleController-3.3.0-arm64-setup.exe) |
-| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.3.0/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.3.0/AfterSaleAssistant-arm64.exe) |
+| **控制端 Controller** (staff, installer) | [AfterSaleController-3.3.1-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.3.1/AfterSaleController-3.3.1-x64-setup.exe) | [AfterSaleController-3.3.1-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.3.1/AfterSaleController-3.3.1-arm64-setup.exe) |
+| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.3.1/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.3.1/AfterSaleAssistant-arm64.exe) |
 
-SHA256 files and release notes: [controller-v3.3.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.3.0) · [controlled-v3.3.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.3.0). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
+SHA256 files and release notes: [controller-v3.3.1](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.3.1) · [controlled-v3.3.1](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.3.1). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
 
 | Folder | What |
 |---|---|
@@ -31,7 +31,23 @@ Used unmodified and downloaded from their official releases (or rebuilt from off
 Modified (since 3.2.4):
 - AfterSaleRD 1.5.3-as2 — a modified build of RustDesk 1.5.3, embedded in the controlled program (被控端): renamed (own name, config folder and device ID, so it runs next to a RustDesk the customer already has without touching it) and, since 3.3.0, a headless engine without any window, controlled through a local pipe. AGPL-3.0. Source: https://github.com/mgitclau/rustdesk/tree/1.5.3-as2 (3.2.4 used 1.5.3-as1). Not affiliated with or endorsed by RustDesk.
 
-## Release 3.3.0 — tested
+## Release 3.3.1 — tested
+Tested in the Windows 11 ARM64 VM (x64 builds under emulation). Report: `docs/test-report-2026-12-07-v3.3.1.md`.
+
+New in 3.3.1 (controlled program; the controller only changed its version number):
+- 設定 → 權限檢查: one button checks 管理員權限, Windows 防火牆 (rule for the engine on the current network profile: allowed / not allowed / blocked / block all inbound / firewall off), 系統還原 (protection on C:) and 伺服器連線, with one line per item and a fix where there is one: 以管理員身分重新啟動 (ID and password stay the same), 開啟「系統保護」設定, 重試. A check takes about 1–2 s (x64 under emulation 5–10 s).
+- 以管理員身分重新啟動 hands over to an elevated copy without a gap in the program; not offered while staff are connected. VM: 9 hand-offs, the new window was visible about 1.7 s after the click every time.
+- 立即更新 next to the password countdown: a new password at once (old one stops working, countdown back to 24 h, no engine restart). Not available while staff are connected (斷開連線 already changes the password).
+
+Known issues in 3.3.1:
+- If Windows Firewall has a block rule for the engine (Windows adds one when its prompt is cancelled or not answered), it wins over the allow rule the program adds as administrator; 權限檢查 shows 已封鎖 and staff connect through the relay server (slower). Removing that rule is left to the staff for now.
+- The firewall prompt still names the engine "RustDesk Remote Desktop", publisher unknown.
+- Messages and voice calls that staff send from their RustDesk are not shown to the customer (no RustDesk window).
+- Controller: if the staff PC already runs its own RustDesk set to another server, the first connection can end in 連線逾時; closing that RustDesk fixes it (not new).
+- Installers and the embedded AfterSaleRD are not code-signed (SmartScreen or antivirus may warn). The controlled program is still a little above the PRD's 15 MB goal (D-6).
+
+<details><summary>Release 3.3.0</summary>
+
 End-to-end tested in a single Windows 11 ARM64 VM (RustDesk connecting to its own ID), x64 builds under emulation. Report: `docs/test-report-2026-12-07-v3.3.0.md` (earlier: `docs/test-report-2026-12-07-v3.2.4.md` and older). How AfterSaleRD is built: `docs/research/rustdesk-fork.md`; the control pipe: `docs/contract.md` §5a.
 
 New in 3.3.0 (controlled program; the controller only changed its version number):
@@ -47,6 +63,8 @@ Known issues in 3.3.0:
 - Messages and voice calls that staff send from their RustDesk are not shown to the customer (no RustDesk window).
 - Controller: if the staff PC already runs its own RustDesk set to another server, the first connection can end in 連線逾時; closing that RustDesk fixes it (not new).
 - Installers and the embedded AfterSaleRD are not code-signed (SmartScreen or antivirus may warn). The controlled program (16.7–19.3 MB) is still a little above the PRD's 15 MB goal (D-6).
+
+</details>
 
 <details><summary>Release 3.2.4</summary>
 
