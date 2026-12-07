@@ -1,7 +1,12 @@
 <# Controlled-program VM test: plays the controller against a running AfterSaleAssistant.exe through a
-   real RustDesk tunnel on the same machine (self-connect, contract §4/§6).
-   Prerequisites: AfterSaleAssistant.exe running in the interactive session; C:\research\rustdesk\runi.ps1
-   (starts a program in the interactive session through a scheduled task).
+   real RustDesk tunnel on the same machine (contract §4/§6).
+   Since 3.2.4 the two sides are separate RustDesks with different IDs: the controller role uses the official
+   RustDesk (%LOCALAPPDATA%\rustdesk\rustdesk.exe, config %APPDATA%\RustDesk\config), the controlled program its
+   own AfterSaleRD (%LOCALAPPDATA%\aftersalerd\AfterSaleRD.exe, config %APPDATA%\AfterSaleRD\config).
+   Prerequisites: AfterSaleAssistant.exe running in the interactive session; the official RustDesk unpacked and
+   configured for our server (RustDesk2.toml [options] custom-rendezvous-server + key, e.g. by starting the
+   controller once); C:\research\rustdesk\runi.ps1 (starts a program in the interactive session through a
+   scheduled task).
    Usage (PowerShell 5.1): .\controlled-vm-test.ps1 -Pw <8-digit password shown in the UI> -Key <model API key>
           -Steps 'tunnel,open,config,pair,proxy,direct,restore,ws,chat,close'
    The API key is only sent in the HTTP body to the controlled program; never store it in a file. #>
@@ -10,10 +15,14 @@ $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $OutputEncoding = New-Object Text.UTF8Encoding $false   # UTF-8 (no BOM) when piping to curl.exe
 $out = 'C:\research\ctl\t'; New-Item -ItemType Directory -Force $out | Out-Null
-$cfg = Join-Path $env:APPDATA 'RustDesk\config'
+$cfg = Join-Path $env:APPDATA 'RustDesk\config'              # controller role (official RustDesk)
 $inner = "$env:LOCALAPPDATA\rustdesk\rustdesk.exe"
-$id = ((& $inner --get-id | Out-String).Trim() -split "`n")[-1].Trim()
-"ID=$id"
+$ours = "$env:LOCALAPPDATA\aftersalerd\AfterSaleRD.exe"      # the controlled program's RustDesk
+$id = ((& $ours --get-id | Out-String).Trim() -split "`n")[-1].Trim()
+"ID=$id (AfterSaleRD)"
+if (-not (Select-String -Quiet -Path "$cfg\RustDesk2.toml" -Pattern 'custom-rendezvous-server' -ErrorAction SilentlyContinue)) {
+  "WARNING: $cfg\RustDesk2.toml has no custom-rendezvous-server: the official RustDesk is not set up for our server"
+}
 $base = "http://127.0.0.1:$P"
 function J($o) { $o | ConvertTo-Json -Depth 20 -Compress }
 function Call([string]$m, [string]$path, $body = $null, [string]$tok = $script:token, [int]$tmo = 30) {
@@ -34,8 +43,9 @@ if ($Steps -match 'tunnel') {
   New-Item -ItemType Directory -Force "$cfg\peers" | Out-Null
   $peer = "port_forwards = [[$P, '127.0.0.1', 47321]]`n`n[options]`nalias = 'AS-$id'`nhide-toolbar = 'Y'`n`n[info]`nusername = ''`nhostname = ''`nplatform = 'Windows'`n"
   [IO.File]::WriteAllText("$cfg\peers\$id.toml", $peer, $utf8)
-  # The RustDesk CLI forwards to the running instance with WM_COPYDATA; UIPI blocks that when the
-  # controlled program (and so RustDesk) runs elevated -> then the CLI must run elevated too.
+  # The RustDesk CLI forwards to the running (official) instance with WM_COPYDATA; UIPI blocks that when
+  # that instance runs elevated -> then the CLI must run elevated too. Up to 3.2.3 this was the controlled
+  # program's elevated RustDesk; since 3.2.4 AfterSaleRD is a separate instance the CLI never talks to.
   if ($PfElevated) { powershell -NoProfile -ExecutionPolicy Bypass -File C:\research\ctl\runi2.ps1 -Name ctlpf -Exe $inner -Arguments "--port-forward $id --password $Pw" -Highest | Out-Null }
   else { powershell -NoProfile -ExecutionPolicy Bypass -File C:\research\rustdesk\runi.ps1 -Name ctlpf -Exe $inner -Arguments "--port-forward $id --password $Pw" | Out-Null }
   $t0 = Get-Date

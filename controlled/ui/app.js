@@ -62,7 +62,7 @@
       : (alertMsg || '');
     $('retryBtn').classList.toggle('hidden', !(st.phase === 'error' || st.httpError));
 
-    // one-time notices that stay until dismissed (e.g. we closed the customer's own RustDesk)
+    // one-time notices that stay until dismissed (none at the moment: since 3.2.4 we never touch the customer's own RustDesk)
     const notes = st.stickyNotices || [];
     $('notices').classList.toggle('hidden', notes.length === 0);
     $('noticesText').textContent = notes.join('\n');

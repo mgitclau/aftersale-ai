@@ -1,4 +1,7 @@
-//! RustDesk (portable 1.5.3, embedded in our exe) lifecycle on the customer side.
+//! RustDesk lifecycle on the customer side. Since 3.2.4 we embed **AfterSaleRD** — RustDesk 1.5.3 renamed
+//! (`mgitclau/rustdesk`, tag `1.5.3-as1`): own config dir `%APPDATA%\AfterSaleRD\config`, own IPC pipe,
+//! own process name `AfterSaleRD.exe`, own device ID. A RustDesk the customer already has (process, service,
+//! `%APPDATA%\RustDesk`) is never touched and may keep running next to ours.
 //!
 //! One worker thread owns the process: it writes the config (only while RustDesk is stopped,
 //! because RustDesk keeps its config in memory and rewrites the files), starts the portable exe,
@@ -24,10 +27,17 @@ use crate::win;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
-const FIREWALL_RULE: &str = "AfterSale-RustDesk";
-/// BUG-4: shown (until dismissed) when we had to close the customer's own RustDesk.
-const NOTICE_FOREIGN_STOPPED: &str = "偵測到電腦上原本開著 RustDesk，已暫時關閉它，才能讓售後客服連線。";
-const NOTICE_SERVICE_STOPPED: &str = "偵測到電腦上安裝了 RustDesk 服務，已暫時停止它，才能讓售後客服連線（關閉本程式後會自動恢復）。";
+const FIREWALL_RULE: &str = "AfterSaleRD";
+/// Rule name used up to 3.2.3 (only left behind by a crashed run of ours); deleted when we add the new one.
+const FIREWALL_RULE_OLD: &str = "AfterSale-RustDesk";
+/// Process name of our RustDesk (main process, `--cm` connection window, `--get-id`).
+const RD_EXE_NAME: &str = "AfterSaleRD.exe";
+/// Main window title (class `FLUTTER_RUNNER_WIN32_WINDOW`) = the fork's APP_NAME.
+const RD_MAIN_TITLE: &str = "AfterSaleRD";
+/// Files in `%APPDATA%\AfterSaleRD\config` (same formats as RustDesk.toml / RustDesk2.toml / RustDesk_local.toml).
+const CFG_MAIN: &str = "AfterSaleRD.toml";
+const CFG_OPTIONS: &str = "AfterSaleRD2.toml";
+const CFG_LOCAL: &str = "AfterSaleRD_local.toml";
 
 static EMBEDDED: &[u8] = include_bytes!(env!("AS_RUSTDESK_EXE"));
 const EMBEDDED_SHA256: &str = env!("AS_RUSTDESK_SHA256");
@@ -56,12 +66,8 @@ struct Ctx {
     job: Option<win::Job>,
     desired: bool,
     restarts: VecDeque<Instant>,
-    stopped_service: bool,
     firewall_rule: bool,
     last_hide_check: Instant,
-    /// The "we closed your RustDesk" notice is shown once per program run.
-    foreign_notified: bool,
-    service_notified: bool,
 }
 
 fn run(app: Arc<App>, rx: Receiver<RdCmd>) {
@@ -71,11 +77,8 @@ fn run(app: Arc<App>, rx: Receiver<RdCmd>) {
         job: None,
         desired: false,
         restarts: VecDeque::new(),
-        stopped_service: false,
         firewall_rule: false,
         last_hide_check: Instant::now(),
-        foreign_notified: false,
-        service_notified: false,
     };
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
@@ -120,11 +123,7 @@ fn restart(cx: &mut Ctx) {
             return;
         }
     };
-    if let Err(msg) = clear_foreign(cx) {
-        log::warn!("foreign RustDesk: {msg}");
-        set_status(&app, RdPhase::Error, Some(msg));
-        return;
-    }
+    // Only our own AfterSaleRD.exe (e.g. left over from a crashed run). The customer's RustDesk is left alone.
     cx.job = None;
     kill_ours(&app.paths.rd_inner_exe);
     cx.main = None;
@@ -163,7 +162,7 @@ fn restart(cx: &mut Ctx) {
     }
     win::resume_process(child.id());
     drop(child);
-    // The portable shell unpacks to %LOCALAPPDATA%\rustdesk and starts the inner rustdesk.exe.
+    // The portable shell unpacks to %LOCALAPPDATA%\aftersalerd and starts the inner AfterSaleRD.exe.
     let deadline = Instant::now() + Duration::from_secs(60);
     let main_pid = loop {
         if let Some(pid) = our_pids(&app.paths.rd_inner_exe).into_iter().next() {
@@ -183,7 +182,7 @@ fn restart(cx: &mut Ctx) {
         None => log::warn!("cannot open RustDesk pid {main_pid}"),
     }
     let rendezvous = util::rendezvous_with_port(&app.server_settings().host);
-    let toml_path = app.paths.rd_config.join("RustDesk.toml");
+    let toml_path = app.paths.rd_config.join(CFG_MAIN);
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut registered = false;
     while Instant::now() < deadline {
@@ -249,11 +248,11 @@ fn monitor(cx: &mut Ctx) {
         hide_main_window(main_pid);
         cx.last_hide_check = Instant::now();
     }
-    // The connection window (`rustdesk.exe --cm`, a child of the main process) exists while someone is
-    // connected. (When elevated, RustDesk also runs a SYSTEM "portable service" rustdesk.exe — not a child.)
+    // The connection window (`AfterSaleRD.exe --cm`, a child of the main process) exists while someone is
+    // connected. (When elevated, RustDesk also runs a SYSTEM "portable service" process — not a child.)
     let others = win::list_processes()
         .into_iter()
-        .filter(|p| p.parent == main_pid && is_rustdesk_name(&p.name))
+        .filter(|p| p.parent == main_pid && is_rd_name(&p.name))
         .count();
     let offline = {
         let mut s = app.rd.lock().unwrap();
@@ -262,7 +261,7 @@ fn monitor(cx: &mut Ctx) {
     };
     if offline {
         let rendezvous = util::rendezvous_with_port(&app.server_settings().host);
-        let text = std::fs::read_to_string(app.paths.rd_config.join("RustDesk.toml")).unwrap_or_default();
+        let text = std::fs::read_to_string(app.paths.rd_config.join(CFG_MAIN)).unwrap_or_default();
         if rdconfig::is_registered(&text, &rendezvous) {
             let id = get_id(&app.paths.rd_inner_exe);
             let mut s = app.rd.lock().unwrap();
@@ -279,12 +278,6 @@ fn shutdown(cx: &mut Ctx) {
     cx.job = None;
     kill_ours(&cx.app.paths.rd_inner_exe);
     cx.main = None;
-    if cx.stopped_service {
-        if let Some(svc) = win::Service::open("RustDesk", true) {
-            let ok = svc.start();
-            log::info!("restarted the customer's RustDesk service: {ok}");
-        }
-    }
     if cx.firewall_rule {
         delete_firewall_rule();
     }
@@ -292,7 +285,9 @@ fn shutdown(cx: &mut Ctx) {
 
 /// Writes the embedded portable exe to `%LOCALAPPDATA%\AfterSale\rustdesk\` (verified by SHA256).
 fn ensure_shell(app: &App) -> Result<PathBuf, String> {
-    let path = app.paths.rustdesk.join(format!("rustdesk-{}-{}.exe", RUSTDESK_VERSION, app.arch.as_str()));
+    let name = format!("AfterSaleRD-{}-{}.exe", RUSTDESK_VERSION, app.arch.as_str());
+    let path = app.paths.rustdesk.join(&name);
+    remove_old_shells(&app.paths.rustdesk, &name);
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() == EMBEDDED.len() as u64 {
             if let Ok(data) = std::fs::read(&path) {
@@ -309,20 +304,34 @@ fn ensure_shell(app: &App) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Our own folder only: deletes the shells of other versions (up to 3.2.3: `rustdesk-1.5.3-<arch>.exe`).
+fn remove_old_shells(dir: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.to_ascii_lowercase().ends_with(".exe") && !name.eq_ignore_ascii_case(keep) {
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => log::info!("removed old embedded RustDesk {name}"),
+                Err(err) => log::warn!("could not remove old embedded RustDesk {name}: {err}"),
+            }
+        }
+    }
+}
+
 fn hex_sha256(data: &[u8]) -> String {
     let d = Sha256::digest(data);
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn is_rustdesk_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("rustdesk.exe")
+fn is_rd_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(RD_EXE_NAME)
 }
 
-/// PIDs of `rustdesk.exe` processes running from our unpack location (oldest first).
+/// PIDs of `AfterSaleRD.exe` processes running from our unpack location (oldest first).
 fn our_pids(inner: &Path) -> Vec<u32> {
     win::list_processes()
         .into_iter()
-        .filter(|p| is_rustdesk_name(&p.name))
+        .filter(|p| is_rd_name(&p.name))
         .filter(|p| win::process_path(p.pid).map(|path| same_path(&path, inner)).unwrap_or(false))
         .map(|p| p.pid)
         .collect()
@@ -341,47 +350,6 @@ fn kill_ours(inner: &Path) {
     }
 }
 
-/// Stops an installed RustDesk service and any other RustDesk process: they would take over the
-/// ID / server (the portable instance attaches to an installed service's IPC).
-fn clear_foreign(cx: &mut Ctx) -> Result<(), String> {
-    let app = cx.app.clone();
-    if let Some(svc) = win::Service::open("RustDesk", app.admin) {
-        if svc.is_running() {
-            if !app.admin {
-                return Err("這台電腦已安裝並執行 RustDesk 服務，會和本程式衝突。請在本程式圖示上按右鍵「以系統管理員身分執行」，或請電腦管理員先停止 RustDesk 服務。".into());
-            }
-            if svc.stop(Duration::from_secs(20)) {
-                cx.stopped_service = true;
-                log::info!("stopped the installed RustDesk service");
-                if !cx.service_notified {
-                    cx.service_notified = true;
-                    app.add_sticky_notice(NOTICE_SERVICE_STOPPED);
-                }
-            } else {
-                return Err("無法停止電腦上已安裝的 RustDesk 服務，請先手動停止它再重新開啟本程式。".into());
-            }
-        }
-    }
-    let mut stopped = 0;
-    for p in win::list_processes().into_iter().filter(|p| is_rustdesk_name(&p.name)) {
-        let path = win::process_path(p.pid);
-        if path.as_deref().map(|x| same_path(x, &app.paths.rd_inner_exe)).unwrap_or(false) {
-            continue; // ours (from a previous run) – restarted below
-        }
-        log::info!("stopping foreign RustDesk pid {} ({:?})", p.pid, path);
-        if win::kill_process(p.pid) {
-            stopped += 1;
-        } else {
-            return Err("偵測到另一個 RustDesk 正在執行，且無法自動關閉。請先關閉它（可在工作管理員中結束 RustDesk），再重新開啟本程式。".into());
-        }
-    }
-    if stopped > 0 && !cx.foreign_notified {
-        cx.foreign_notified = true;
-        app.add_sticky_notice(NOTICE_FOREIGN_STOPPED);
-    }
-    Ok(())
-}
-
 fn read_or_empty(path: &Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
         Ok(s) => Ok(s),
@@ -398,7 +366,7 @@ fn write_merged(path: &Path, merged: rdconfig::Merged, original: &str) -> Result
     write_atomic(path, merged.text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Merges our keys into RustDesk's config (RustDesk must not be running).
+/// Merges our keys into our RustDesk's config `%APPDATA%\AfterSaleRD\config` (RustDesk must not be running).
 fn write_config(app: &App) -> Result<(), String> {
     let dir = &app.paths.rd_config;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -406,15 +374,15 @@ fn write_config(app: &App) -> Result<(), String> {
     let password = app.store.lock().unwrap().data.password.clone();
     let guid = win::machine_guid().ok_or("無法讀取 MachineGuid")?;
 
-    let p2 = dir.join("RustDesk2.toml");
+    let p2 = dir.join(CFG_OPTIONS);
     let t2 = read_or_empty(&p2)?;
     write_merged(&p2, rdconfig::merge_options(&t2, &rdconfig::controlled_options(&server)), &t2)?;
 
-    let pl = dir.join("RustDesk_local.toml");
+    let pl = dir.join(CFG_LOCAL);
     let tl = read_or_empty(&pl)?;
     write_merged(&pl, rdconfig::merge_options(&tl, &rdconfig::local_options()), &tl)?;
 
-    let p1 = dir.join("RustDesk.toml");
+    let p1 = dir.join(CFG_MAIN);
     let t1 = read_or_empty(&p1)?;
     let salt = rdpass::new_salt();
     let storage = rdpass::encode_storage(&password, &salt, &guid);
@@ -446,7 +414,7 @@ fn hide_main_window(main_pid: u32) -> bool {
     }
     let mut found = false;
     for w in win::top_level_windows() {
-        if w.pid == main_pid && w.class == "FLUTTER_RUNNER_WIN32_WINDOW" && w.title == "RustDesk" {
+        if w.pid == main_pid && w.class == "FLUTTER_RUNNER_WIN32_WINDOW" && w.title == RD_MAIN_TITLE {
             found = true;
             if w.visible {
                 win::hide_window(w.hwnd);
@@ -456,7 +424,7 @@ fn hide_main_window(main_pid: u32) -> bool {
     found
 }
 
-/// `rustdesk.exe --get-id` (asks the running instance over IPC; ~250 ms).
+/// `AfterSaleRD.exe --get-id` (asks the running instance over IPC; ~250 ms).
 fn get_id(inner: &Path) -> Option<String> {
     let mut child = Command::new(inner)
         .arg("--get-id")
@@ -500,9 +468,11 @@ fn netsh(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// Pre-allows RustDesk in Windows Firewall (admin only) so the customer does not get the
+/// Pre-allows our AfterSaleRD.exe in Windows Firewall (admin only) so the customer does not get the
 /// "allow network access" dialog at the first connection. Removed again on exit.
 fn add_firewall_rule(inner: &Path) {
+    let old = format!("name={FIREWALL_RULE_OLD}");
+    netsh(&["advfirewall", "firewall", "delete", "rule", old.as_str()]);
     let name = format!("name={FIREWALL_RULE}");
     netsh(&["advfirewall", "firewall", "delete", "rule", name.as_str()]);
     let program = format!("program={}", inner.display());

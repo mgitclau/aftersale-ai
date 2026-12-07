@@ -88,7 +88,8 @@ pub struct App {
     pub sys: Arc<Mutex<Option<SystemSnapshot>>>,
     pub http_error: Mutex<Option<String>>,
     notice: Mutex<Option<(String, Instant)>>,
-    /// Notices that stay until the customer dismisses them (BUG-4: something was stopped for them).
+    /// Notices that stay until the customer dismisses them. Up to 3.2.3: "we stopped your RustDesk" (BUG-4);
+    /// since 3.2.4 the customer's RustDesk is never touched, so nothing adds one at the moment.
     sticky: Mutex<Vec<String>>,
     /// What the customer sees as connected: RustDesk connection and/or API session (BUG-2).
     conn: Mutex<ConnTracker>,
@@ -161,6 +162,7 @@ impl App {
     }
 
     /// A notice that stays visible until the customer dismisses it. Identical text is shown once.
+    #[allow(dead_code)]
     pub fn add_sticky_notice(&self, msg: &str) {
         let mut g = self.sticky.lock().unwrap();
         if !g.iter().any(|m| m == msg) {

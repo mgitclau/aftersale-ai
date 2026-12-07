@@ -24,11 +24,6 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
-use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW,
-    SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS,
-    SERVICE_STOP, SERVICE_STOPPED,
-};
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
 };
@@ -553,72 +548,5 @@ pub fn dpapi_unprotect(data: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         Some(blob_vec(&out))
-    }
-}
-
-// ---------------------------------------------------------------- services
-
-pub struct Service(*mut c_void, *mut c_void);
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        unsafe {
-            CloseServiceHandle(self.0);
-            CloseServiceHandle(self.1);
-        }
-    }
-}
-
-impl Service {
-    /// Opens a service with query (+ stop/start if `control`) rights.
-    pub fn open(name: &str, control: bool) -> Option<Service> {
-        let n = wide(name);
-        unsafe {
-            let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
-            if scm.is_null() {
-                return None;
-            }
-            let access = SERVICE_QUERY_STATUS | if control { SERVICE_STOP | SERVICE_START } else { 0 };
-            let svc = OpenServiceW(scm, n.as_ptr(), access);
-            if svc.is_null() {
-                CloseServiceHandle(scm);
-                return None;
-            }
-            Some(Service(svc, scm))
-        }
-    }
-
-    pub fn state(&self) -> Option<u32> {
-        unsafe {
-            let mut st: SERVICE_STATUS = std::mem::zeroed();
-            if QueryServiceStatus(self.0, &mut st) == 0 {
-                return None;
-            }
-            Some(st.dwCurrentState)
-        }
-    }
-
-    pub fn is_running(&self) -> bool {
-        matches!(self.state(), Some(s) if s != SERVICE_STOPPED)
-    }
-
-    /// Requests stop and waits up to `timeout`.
-    pub fn stop(&self, timeout: std::time::Duration) -> bool {
-        unsafe {
-            let mut st: SERVICE_STATUS = std::mem::zeroed();
-            ControlService(self.0, SERVICE_CONTROL_STOP, &mut st);
-        }
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
-            if self.state() == Some(SERVICE_STOPPED) {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(300));
-        }
-        false
-    }
-
-    pub fn start(&self) -> bool {
-        unsafe { StartServiceW(self.0, 0, null()) != 0 || self.state() == Some(SERVICE_RUNNING) }
     }
 }

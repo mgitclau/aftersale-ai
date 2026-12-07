@@ -1,4 +1,4 @@
-//! RustDesk 1.5.3 permanent-password storage (`RustDesk.toml` → `password` + `salt`).
+//! RustDesk 1.5.3 permanent-password storage (`RustDesk.toml` format → `password` + `salt`; ours is `AfterSaleRD.toml`).
 //!
 //! Format (hbb_common @ fae47e0, `src/config/permanent_password.rs` + `src/password_security.rs`):
 //! ```text

@@ -1,5 +1,5 @@
 {
-  "_comment": "Pinned third-party components. Only versions listed here can be installed. SHA256 is checked before use. Compiled into the controlled program; the controller reads opencode versions for its 'Agent 目標版本' list.",
+  "_comment": "Pinned third-party components. Only versions listed here can be installed. SHA256 is checked before use. Compiled into the controlled program; the controller reads opencode versions for its 'Agent 目標版本' list. 'rustdesk' = official RustDesk, bundled by the controller only. 'aftersalerd' = our renamed RustDesk 1.5.3 build (github.com/mgitclau/rustdesk), embedded in the controlled program only (own config dir/IPC/process name, so a customer's own RustDesk is never touched).",
   "rustdesk": {
     "version": "1.5.3",
     "x64": {
@@ -11,6 +11,19 @@
       "url": "https://github.com/rustdesk/rustdesk/releases/download/1.5.3/rustdesk-1.5.3-aarch64.exe",
       "sha256": "4152a661be3ddb0e4d241ba3f3a99051f22ce33d348e7a1ccfaca052c832410e",
       "size": 24277360
+    }
+  },
+  "aftersalerd": {
+    "version": "1.5.3-as1",
+    "x64": {
+      "url": "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as1/AfterSaleRD-1.5.3-as1-x86_64.exe",
+      "sha256": "TBD",
+      "size": 0
+    },
+    "arm64": {
+      "url": "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as1/AfterSaleRD-1.5.3-as1-aarch64.exe",
+      "sha256": "TBD",
+      "size": 0
     }
   },
   "opencode": {

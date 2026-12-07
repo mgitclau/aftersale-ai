@@ -7,7 +7,7 @@ pub struct Paths {
     /// `%LOCALAPPDATA%\AfterSale`
     pub root: PathBuf,
     pub logs: PathBuf,
-    /// Copy of the embedded RustDesk portable exe.
+    /// Copy of the embedded AfterSaleRD portable exe (our renamed RustDesk 1.5.3 build).
     pub rustdesk: PathBuf,
     pub components: PathBuf,
     pub downloads: PathBuf,
@@ -15,9 +15,10 @@ pub struct Paths {
     pub oc: PathBuf,
     pub webview: PathBuf,
     pub state_file: PathBuf,
-    /// `%APPDATA%\RustDesk\config`
+    /// `%APPDATA%\AfterSaleRD\config` — our RustDesk's own config. A RustDesk the customer may have
+    /// (`%APPDATA%\RustDesk`) is never touched.
     pub rd_config: PathBuf,
-    /// `%LOCALAPPDATA%\rustdesk\rustdesk.exe` (where the portable RustDesk unpacks itself)
+    /// `%LOCALAPPDATA%\aftersalerd\AfterSaleRD.exe` (where the portable AfterSaleRD unpacks itself)
     pub rd_inner_exe: PathBuf,
 }
 
@@ -47,8 +48,8 @@ impl Paths {
             oc: root.join("oc"),
             webview: root.join("webview"),
             state_file: root.join("state.dat"),
-            rd_config: roaming.join("RustDesk").join("config"),
-            rd_inner_exe: local.join("rustdesk").join("rustdesk.exe"),
+            rd_config: roaming.join("AfterSaleRD").join("config"),
+            rd_inner_exe: local.join("aftersalerd").join("AfterSaleRD.exe"),
             root,
         }
     }

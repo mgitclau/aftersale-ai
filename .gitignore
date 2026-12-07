@@ -11,3 +11,4 @@ release/
 work-*/
 controlled/src-tauri/gen/
 controlled/src-tauri/resources/rustdesk*.exe
+controlled/src-tauri/resources/AfterSaleRD*.exe

@@ -94,7 +94,11 @@ pub struct RustdeskServer {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
+    /// Official RustDesk — bundled by the controller only (`controller/scripts/prepare-resources.js`).
     pub rustdesk: VersionedComponent,
+    /// AfterSaleRD = our renamed RustDesk 1.5.3 build (`mgitclau/rustdesk`), embedded in the controlled program
+    /// (`src-tauri/build.rs`, `scripts/fetch-rustdesk.ps1`).
+    pub aftersalerd: VersionedComponent,
     pub opencode: OpenCode,
     #[serde(rename = "windowsMcp")]
     pub windows_mcp: VersionedComponent,
@@ -123,6 +127,11 @@ mod tests {
         assert_eq!(m.rustdesk.version, "1.5.3");
         assert!(m.rustdesk.x64.is_pinned());
         assert!(m.rustdesk.arm64.is_pinned());
+        assert!(m.rustdesk.x64.url.starts_with("https://github.com/rustdesk/rustdesk/"), "controller keeps the official build");
+        assert_eq!(m.aftersalerd.version, "1.5.3-as1");
+        let base = "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as1/";
+        assert_eq!(m.aftersalerd.get(Arch::X64).url, format!("{base}AfterSaleRD-1.5.3-as1-x86_64.exe"));
+        assert_eq!(m.aftersalerd.get(Arch::Arm64).url, format!("{base}AfterSaleRD-1.5.3-as1-aarch64.exe"));
         assert!(m.opencode.versions.contains_key(&m.opencode.default));
         let oc = m.opencode_asset(&m.opencode.default, Arch::X64).unwrap();
         assert!(oc.url.contains("x64-baseline"), "x64 must use the baseline build");
