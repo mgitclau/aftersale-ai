@@ -1,5 +1,6 @@
 //! Merging our keys into RustDesk's TOML config files without discarding anything else
-//! (contract §6 "shared machine rule": parse, merge, write back as UTF-8 without BOM).
+//! (parse, merge, write back as UTF-8 without BOM). Since 3.2.4 the files are our own RustDesk's
+//! (`%APPDATA%\AfterSaleRD\config\AfterSaleRD*.toml`, same formats as `RustDesk*.toml`; contract §6).
 
 use toml_edit::{value, DocumentMut, Item, Table};
 
@@ -14,7 +15,7 @@ pub struct ServerSettings {
     pub key: String,
 }
 
-/// Options the controlled side owns in `RustDesk2.toml` `[options]` (contract §5).
+/// Options the controlled side owns in `AfterSaleRD2.toml` `[options]` (= RustDesk2.toml format, contract §5).
 /// `None` = remove the key so RustDesk's default applies.
 pub fn controlled_options(server: &ServerSettings) -> Vec<(&'static str, Option<String>)> {
     let y = |s: &str| Some(s.to_string());
@@ -39,10 +40,16 @@ pub fn controlled_options(server: &ServerSettings) -> Vec<(&'static str, Option<
         ("enable-lan-discovery", y("N")),
         // Keep RustDesk's connection window visible to the customer (PRD 4.3).
         ("allow-hide-cm", None),
+        // Safety net: settings that keep staff out. Up to 3.2.3 our RustDesk shared the customer's config and
+        // inherited e.g. their `stop-service = 'Y'` (never registers: "無法連線到 RustDesk 伺服器"). Our own config
+        // dir should never contain them, but if it does they must go.
+        ("stop-service", None),                // service stopped → no registration, nobody can connect
+        ("whitelist", None),                   // IP whitelist → staff's IP rejected
+        ("allow-only-conn-window-open", None), // only while the main window is open → we hide it
     ]
 }
 
-/// Local (UI-side) options we set in `RustDesk_local.toml`.
+/// Local (UI-side) options we set in `AfterSaleRD_local.toml` (= RustDesk_local.toml format).
 pub fn local_options() -> Vec<(&'static str, Option<String>)> {
     vec![("enable-check-update", Some("N".to_string()))]
 }
@@ -92,7 +99,7 @@ pub enum RootValue {
     Bool(bool),
 }
 
-/// Sets top-level keys (e.g. `password`, `salt`, `key_confirmed` in `RustDesk.toml`).
+/// Sets top-level keys (e.g. `password`, `salt`, `key_confirmed` in `AfterSaleRD.toml` = RustDesk.toml format).
 pub fn merge_root(existing: &str, set: &[(&str, RootValue)]) -> Merged {
     let (mut doc, parsed_ok) = parse(existing);
     for (k, v) in set {
@@ -176,6 +183,55 @@ relay-server = 'old-relay'
         // Re-merging is idempotent.
         let again = merge_options(t, &controlled_options(&server()));
         assert_eq!(&again.text, t);
+    }
+
+    /// What a customer's own RustDesk may have left in RustDesk2.toml (3.2.3 field report: `stop-service = 'Y'`
+    /// inherited through the shared config → our RustDesk never registered).
+    const CUSTOMER_RUSTDESK2: &str = r#"rendezvous_server = 'rs-ny.rustdesk.com:21116'
+nat_type = 2
+serial = 3
+
+[options]
+stop-service = 'Y'
+whitelist = '192.168.1.0/24'
+allow-only-conn-window-open = 'Y'
+theme = 'dark'
+enable-udp-punch = 'N'
+local-ip-addr = '192.168.1.23'
+"#;
+
+    #[test]
+    fn blocking_options_are_removed_foreign_keys_kept() {
+        let m = merge_options(CUSTOMER_RUSTDESK2, &controlled_options(&server()));
+        assert!(m.parsed_ok);
+        let t = &m.text;
+        assert_eq!(option_str(t, "stop-service"), None, "stop-service removed");
+        assert_eq!(option_str(t, "whitelist"), None, "whitelist removed");
+        assert_eq!(option_str(t, "allow-only-conn-window-open"), None, "allow-only-conn-window-open removed");
+        assert!(!t.contains("stop-service"));
+        // ours are set
+        assert_eq!(option_str(t, "custom-rendezvous-server").as_deref(), Some("129.225.174.172"));
+        assert_eq!(option_str(t, "key").as_deref(), Some("jB+0HRv2NXRRANpuc9Pg9LEfAKSgsoxqlirUiuIknwU="));
+        assert_eq!(option_str(t, "approve-mode").as_deref(), Some("password"));
+        // everything else stays as it was
+        assert_eq!(option_str(t, "theme").as_deref(), Some("dark"));
+        assert_eq!(option_str(t, "enable-udp-punch").as_deref(), Some("N"));
+        assert_eq!(option_str(t, "local-ip-addr").as_deref(), Some("192.168.1.23"));
+        assert_eq!(root_str(t, "rendezvous_server").as_deref(), Some("rs-ny.rustdesk.com:21116"));
+        assert!(t.contains("nat_type = 2") && t.contains("serial = 3"));
+        // idempotent
+        assert_eq!(merge_options(t, &controlled_options(&server())).text, *t);
+    }
+
+    #[test]
+    fn removed_keys_absent_is_a_no_op() {
+        // A fresh config (no blocking keys) gets only our keys; nothing to remove, nothing invented.
+        let m = merge_options("", &controlled_options(&server()));
+        assert!(m.parsed_ok);
+        for k in ["stop-service", "whitelist", "allow-only-conn-window-open", "allow-hide-cm"] {
+            assert_eq!(option_str(&m.text, k), None, "{k}");
+        }
+        assert_eq!(option_str(&m.text, "enable-tunnel").as_deref(), Some("Y"));
     }
 
     #[test]
