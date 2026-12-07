@@ -23,6 +23,11 @@ use crate::sysinfo::SystemSnapshot;
 pub const HEARTBEAT_MS: u64 = 5_000;
 pub const SESSION_TIMEOUT_MS: u64 = 20_000;
 pub const BUILTIN_SERVER_NAME: &str = "內建售後伺服器";
+/// Customer pressed 斷開: the longest we keep the RustDesk connections up so the controller can read
+/// `sessionActive=false` from `/info` (its 1.5 s check) through the tunnel. Each controller request is a new
+/// tunnelled connection that has to log in with the password, so once the password has changed or the tunnel is
+/// gone the controller only notices after its own 5 s timeouts. We cut as soon as `/info` has said so.
+const CUSTOMER_CLOSE_NOTICE_MAX: Duration = Duration::from_millis(3_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RdPhase {
@@ -93,6 +98,8 @@ pub struct App {
     sticky: Mutex<Vec<String>>,
     /// What the customer sees as connected: RustDesk connection and/or API session (BUG-2).
     conn: Mutex<ConnTracker>,
+    /// Set while a customer 斷開 waits for the controller to read `sessionActive=false` (see `close_session`).
+    close_notice: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Wakes the port-47321 listener retry loop (重試 button).
     pub server_retry: tokio::sync::Notify,
     /// HTTP client for downloads (system proxy honoured).
@@ -141,6 +148,7 @@ impl App {
             notice: Mutex::new(None),
             sticky: Mutex::new(Vec::new()),
             conn: Mutex::new(ConnTracker::new()),
+            close_notice: Mutex::new(None),
             server_retry: tokio::sync::Notify::new(),
             http,
             local_http,
@@ -209,27 +217,35 @@ impl App {
     }
 
     /// Generates a new password; the engine applies it live and drops every RustDesk connection (no restart).
+    /// The engine reports the connections gone on its next sample; what the customer sees is handled by the caller.
     pub fn rotate_password(&self) {
         self.store.lock().unwrap().new_password();
         log::info!("password rotated");
-        self.forget_connections();
         self.rd_send(RdCmd::Rotate);
     }
 
-    /// Every RustDesk connection is about to end: show idle at once.
-    pub fn forget_connections(&self) {
-        self.rd.lock().unwrap().connections = false;
-        self.conn.lock().unwrap().reset();
+    /// `/info` answered `sessionActive=false`: a customer 斷開 waiting for the controller to learn it may go on.
+    pub fn session_end_served(&self) {
+        if let Some(n) = self.close_notice.lock().unwrap().as_ref() {
+            n.notify_one();
+        }
     }
 
     /// Ends the session: stop the agent, forget the model API config, back to idle.
     pub async fn close_session(self: &Arc<Self>, reason: CloseReason) {
+        let pressed = Instant::now();
+        let notice = (reason == CloseReason::Customer).then(|| {
+            let n = Arc::new(tokio::sync::Notify::new());
+            *self.close_notice.lock().unwrap() = Some(n.clone());
+            n
+        });
         let had = {
             let mut g = self.session.lock().unwrap();
             let had = g.take();
-            // Staff pressed 斷開: the customer sees 已就緒 at once, not the RustDesk connection that is still closing
-            // (3.2.3). Done under the session lock so tick() cannot feed the old session in between.
-            if reason == CloseReason::Staff && had.is_some() {
+            // Staff pressed 斷開 (3.2.3), or the customer did (3.3.0): the customer sees 已就緒 at once, not the
+            // RustDesk connection that is still closing. Done under the session lock so tick() cannot feed the old
+            // session in between.
+            if (reason == CloseReason::Staff && had.is_some()) || reason == CloseReason::Customer {
                 self.conn.lock().unwrap().staff_closed(now_ms());
             }
             had
@@ -241,7 +257,17 @@ impl App {
         self.agent.clear_config();
         let _guard = self.closing.lock().await;
         self.agent.stop(self).await;
-        if reason == CloseReason::Customer {
+        if let Some(n) = notice {
+            if had.is_some() {
+                // Let the controller learn from /info that the customer ended it, then cut (see the constant).
+                let left = CUSTOMER_CLOSE_NOTICE_MAX.saturating_sub(pressed.elapsed());
+                let seen = tokio::time::timeout(left, n.notified()).await.is_ok();
+                if seen {
+                    tokio::time::sleep(Duration::from_millis(300)).await; // that answer still has to leave the tunnel
+                }
+                log::info!("customer close: controller informed={seen} after {} ms", pressed.elapsed().as_millis());
+            }
+            *self.close_notice.lock().unwrap() = None;
             self.rotate_password();
         }
     }

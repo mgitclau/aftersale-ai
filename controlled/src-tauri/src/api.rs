@@ -115,6 +115,10 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<Body> {
 
 fn info(app: &App) -> Response<Body> {
     let id = app.rd.lock().unwrap().id.clone().unwrap_or_default();
+    let session_active = app.session_active();
+    if !session_active {
+        app.session_end_served();
+    }
     json_resp(
         StatusCode::OK,
         &json!({
@@ -124,7 +128,7 @@ fn info(app: &App) -> Response<Body> {
             "rustdeskId": id,
             "admin": app.admin,
             "machineName": app.machine_name,
-            "sessionActive": app.session_active(),
+            "sessionActive": session_active,
         }),
     )
 }

@@ -46,8 +46,8 @@ const CFG_LOCAL: &str = "AfterSaleRD_local.toml";
 const OFFLINE_AFTER: Duration = Duration::from_secs(20);
 /// One control-pipe request (connect + answer).
 const PIPE_TIMEOUT: Duration = Duration::from_secs(3);
-/// The engine runs but its control pipe has not answered for this many monitor ticks (1 s each): restart it.
-const PIPE_FAILS_RESTART: u32 = 15;
+/// The engine runs but its control pipe has not answered for this long: restart it.
+const PIPE_SILENT_RESTART: Duration = Duration::from_secs(15);
 /// `SECURITY_IDENTIFICATION`: the pipe server may identify us but never impersonate us (we may be elevated).
 const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 
@@ -88,8 +88,8 @@ struct Ctx {
     token: String,
     /// Since when the engine has been reporting "not registered" while we show 已就緒.
     offline_since: Option<Instant>,
-    /// Consecutive monitor ticks without an answer from the control pipe.
-    pipe_fails: u32,
+    /// Since when the control pipe has not answered (None = it answers).
+    pipe_silent_since: Option<Instant>,
 }
 
 fn run(app: Arc<App>, rx: Receiver<RdCmd>) {
@@ -102,7 +102,7 @@ fn run(app: Arc<App>, rx: Receiver<RdCmd>) {
         firewall_rule: false,
         token: String::new(),
         offline_since: None,
-        pipe_fails: 0,
+        pipe_silent_since: None,
     };
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
@@ -145,7 +145,7 @@ fn restart(cx: &mut Ctx) {
     // Restarting the engine ends every connection.
     app.rd.lock().unwrap().connections = false;
     cx.offline_since = None;
-    cx.pipe_fails = 0;
+    cx.pipe_silent_since = None;
     set_status(&app, RdPhase::Starting, Some("正在啟動遠端連線元件…".into()));
     // Only our own AfterSaleRD.exe (left over from a crashed run, or 3.2.4's). The customer's RustDesk is left alone.
     cx.job = None;
@@ -309,19 +309,18 @@ fn monitor(cx: &mut Ctx) {
     let host = util::rendezvous_with_port(&app.server_settings().host);
     let st = match status(cx, &host) {
         Ok(st) => {
-            if cx.pipe_fails > 0 {
-                log::info!("control pipe answers again after {} failed tick(s)", cx.pipe_fails);
-                cx.pipe_fails = 0;
+            if let Some(since) = cx.pipe_silent_since.take() {
+                log::info!("control pipe answers again after {} ms", since.elapsed().as_millis());
             }
             st
         }
         Err(e) => {
-            cx.pipe_fails += 1;
-            if cx.pipe_fails == 1 {
+            let since = *cx.pipe_silent_since.get_or_insert_with(|| {
                 log::warn!("control pipe: {e}");
-            }
-            if cx.pipe_fails >= PIPE_FAILS_RESTART {
-                recover(cx, &format!("control pipe silent for {PIPE_FAILS_RESTART} s ({e})"));
+                Instant::now()
+            });
+            if since.elapsed() >= PIPE_SILENT_RESTART {
+                recover(cx, &format!("control pipe silent for {} s ({e})", since.elapsed().as_secs()));
             }
             return;
         }
