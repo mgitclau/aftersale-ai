@@ -1,5 +1,5 @@
 {
-  "_comment": "Pinned third-party components. Only versions listed here can be installed. SHA256 is checked before use. Compiled into the controlled program; the controller reads opencode versions for its 'Agent 目標版本' list. 'rustdesk' = official RustDesk, bundled by the controller only. 'aftersalerd' = our renamed RustDesk 1.5.3 build (github.com/mgitclau/rustdesk), embedded in the controlled program only (own config dir/IPC/process name, so a customer's own RustDesk is never touched).",
+  "_comment": "Pinned third-party components. Only versions listed here can be installed. SHA256 is checked before use. Compiled into the controlled program; the controller reads opencode versions for its 'Agent 目標版本' list. 'rustdesk' = official RustDesk, bundled by the controller only. 'aftersalerd' = our renamed RustDesk 1.5.3 build (github.com/mgitclau/rustdesk), embedded in the controlled program only (own config dir/IPC/process name, so a customer's own RustDesk is never touched); since 1.5.3-as2 a headless engine without UI.",
   "rustdesk": {
     "version": "1.5.3",
     "x64": {
@@ -14,16 +14,16 @@
     }
   },
   "aftersalerd": {
-    "version": "1.5.3-as1",
+    "version": "1.5.3-as2",
     "x64": {
-      "url": "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as1/AfterSaleRD-1.5.3-as1-x86_64.exe",
-      "sha256": "3fcfb8aaa5157eff3aeb54ce23fb81cce9896d67847219f884a1865de4f86b0c",
-      "size": 26116096
+      "url": "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as2/AfterSaleRD-1.5.3-as2-x86_64.exe",
+      "sha256": "d9cd9e695cfab89bb711c5038816dd2d9507169f1a6be7ede37fe55b42a4addf",
+      "size": 40732672
     },
     "arm64": {
-      "url": "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as1/AfterSaleRD-1.5.3-as1-aarch64.exe",
-      "sha256": "16a8083ed7128c18080b3cc641f9d337ed4dee0d8e4969b7234d5894ac98d2a5",
-      "size": 24108032
+      "url": "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as2/AfterSaleRD-1.5.3-as2-aarch64.exe",
+      "sha256": "1cc3e870749c77fa2ffcac87fc75f1c444344ead5a75513f48aa6cdbe060e66b",
+      "size": 31982080
     }
   },
   "opencode": {

@@ -128,10 +128,10 @@ mod tests {
         assert!(m.rustdesk.x64.is_pinned());
         assert!(m.rustdesk.arm64.is_pinned());
         assert!(m.rustdesk.x64.url.starts_with("https://github.com/rustdesk/rustdesk/"), "controller keeps the official build");
-        assert_eq!(m.aftersalerd.version, "1.5.3-as1");
-        let base = "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as1/";
-        assert_eq!(m.aftersalerd.get(Arch::X64).url, format!("{base}AfterSaleRD-1.5.3-as1-x86_64.exe"));
-        assert_eq!(m.aftersalerd.get(Arch::Arm64).url, format!("{base}AfterSaleRD-1.5.3-as1-aarch64.exe"));
+        assert_eq!(m.aftersalerd.version, "1.5.3-as2");
+        let base = "https://github.com/mgitclau/rustdesk/releases/download/1.5.3-as2/";
+        assert_eq!(m.aftersalerd.get(Arch::X64).url, format!("{base}AfterSaleRD-1.5.3-as2-x86_64.exe"));
+        assert_eq!(m.aftersalerd.get(Arch::Arm64).url, format!("{base}AfterSaleRD-1.5.3-as2-aarch64.exe"));
         assert!(m.opencode.versions.contains_key(&m.opencode.default));
         let oc = m.opencode_asset(&m.opencode.default, Arch::X64).unwrap();
         assert!(oc.url.contains("x64-baseline"), "x64 must use the baseline build");
