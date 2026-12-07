@@ -24,6 +24,7 @@ version = "3.3.0"
 dependencies = [
  "aftersale-core",
  "base64 0.22.1",
+ "brotli",
  "bytes",
  "http-body-util",
  "hyper",

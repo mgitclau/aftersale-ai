@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
-/// Embeds AfterSaleRD (our renamed RustDesk 1.5.3 build, manifest key `aftersalerd`) for the target arch,
+/// Embeds AfterSaleRD (our headless RustDesk 1.5.3 engine, manifest key `aftersalerd`) for the target arch,
 /// downloaded by `scripts/fetch-rustdesk.ps1` into `src-tauri/resources/`, after checking its SHA256 (and size)
 /// against `components/manifest.json`. The official `rustdesk` entry is the controller's, not used here.
+/// The engine is stored brotli-compressed (~40 MB uncompressed); the program unpacks it once per version.
 fn embed_rustdesk() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let manifest_path = dir.join("..").join("..").join("components").join("manifest.json");
@@ -37,7 +38,16 @@ fn embed_rustdesk() {
     if size != 0 && data.len() as u64 != size {
         panic!("size mismatch for {}: {} != {size}", file.display(), data.len());
     }
-    println!("cargo:rustc-env=AS_RUSTDESK_EXE={}", file.display());
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join(format!("AfterSaleRD-{version}-{arch}.exe.br"));
+    let params = brotli::enc::BrotliEncoderParams { quality: 11, lgwin: 24, ..Default::default() };
+    let mut input: &[u8] = &data;
+    let mut f = std::fs::File::create(&out).expect("create compressed engine");
+    brotli::BrotliCompress(&mut input, &mut f, &params).expect("brotli compression of AfterSaleRD");
+    drop(f);
+    let packed = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    println!("cargo:warning=AfterSaleRD {version} {arch}: {} bytes, embedded brotli {packed} bytes", data.len());
+    println!("cargo:rustc-env=AS_RUSTDESK_BR={}", out.display());
+    println!("cargo:rustc-env=AS_RUSTDESK_SIZE={}", data.len());
     println!("cargo:rustc-env=AS_RUSTDESK_SHA256={sha}");
     println!("cargo:rustc-env=AS_RUSTDESK_VERSION={version}");
 }

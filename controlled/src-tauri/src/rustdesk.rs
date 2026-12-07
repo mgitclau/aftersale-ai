@@ -51,7 +51,9 @@ const PIPE_FAILS_RESTART: u32 = 15;
 /// `SECURITY_IDENTIFICATION`: the pipe server may identify us but never impersonate us (we may be elevated).
 const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 
-static EMBEDDED: &[u8] = include_bytes!(env!("AS_RUSTDESK_EXE"));
+/// The engine, brotli-compressed by build.rs; unpacked size and SHA256 of the unpacked exe.
+static EMBEDDED_BR: &[u8] = include_bytes!(env!("AS_RUSTDESK_BR"));
+const EMBEDDED_SIZE: &str = env!("AS_RUSTDESK_SIZE");
 const EMBEDDED_SHA256: &str = env!("AS_RUSTDESK_SHA256");
 pub const RUSTDESK_VERSION: &str = env!("AS_RUSTDESK_VERSION");
 
@@ -436,11 +438,13 @@ fn shutdown(cx: &mut Ctx) {
     }
 }
 
-/// Writes the embedded engine to `%LOCALAPPDATA%\AfterSale\rustdesk\<version>\AfterSaleRD.exe` (verified by SHA256).
+/// Unpacks the embedded engine to `%LOCALAPPDATA%\AfterSale\rustdesk\<version>\AfterSaleRD.exe` unless an identical
+/// copy is already there (verified by SHA256 either way).
 fn ensure_engine(app: &App) -> Result<PathBuf, String> {
     let path = app.paths.rd_engine.clone();
+    let size: u64 = EMBEDDED_SIZE.parse().unwrap_or(0);
     if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() == EMBEDDED.len() as u64 {
+        if meta.len() == size {
             if let Ok(data) = std::fs::read(&path) {
                 if hex_sha256(&data) == EMBEDDED_SHA256 {
                     return Ok(path);
@@ -448,10 +452,14 @@ fn ensure_engine(app: &App) -> Result<PathBuf, String> {
             }
         }
     }
-    if hex_sha256(EMBEDDED) != EMBEDDED_SHA256 {
+    let mut data = Vec::with_capacity(size as usize);
+    let mut input: &[u8] = EMBEDDED_BR;
+    brotli::BrotliDecompress(&mut input, &mut data).map_err(|e| format!("解壓失敗：{e}"))?;
+    if hex_sha256(&data) != EMBEDDED_SHA256 {
         return Err("內建的 RustDesk 校驗失敗".into());
     }
-    write_atomic(&path, EMBEDDED).map_err(|e| e.to_string())?;
+    write_atomic(&path, &data).map_err(|e| e.to_string())?;
+    log::info!("unpacked RustDesk engine {} ({} bytes)", path.display(), data.len());
     Ok(path)
 }
 
