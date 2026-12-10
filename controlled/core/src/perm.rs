@@ -143,13 +143,16 @@ const UNBLOCK_SCRIPT: &str = r#"
 try {
   if (-not $exe) { throw 'no engine path' }
   $del = 0; $fail = 0
-  $rules = @(Get-NetFirewallRule -Direction Inbound -Action Block -PolicyStore PersistentStore -ErrorAction Stop)
-  foreach ($r in $rules) {
-    $p = $null
-    try { $p = [string](Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $r -ErrorAction Stop).Program } catch {}
-    if (-not $p -or $p -eq 'Any') { continue }
-    if ([Environment]::ExpandEnvironmentVariables($p) -ine $exe) { continue }
-    try { Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore -ErrorAction Stop; $del++ } catch { $fail++ }
+  # One query for all program filters (a filter's InstanceID is its rule's Name), then only the matching rules.
+  $ids = @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore -ErrorAction Stop | Where-Object {
+    $p = [string]$_.Program
+    $p -and $p -ne 'Any' -and ([Environment]::ExpandEnvironmentVariables($p) -ieq $exe)
+  } | ForEach-Object { [string]$_.InstanceID })
+  if ($ids.Count) {
+    foreach ($r in @(Get-NetFirewallRule -Name $ids -PolicyStore PersistentStore -ErrorAction SilentlyContinue)) {
+      if ([string]$r.Direction -ne 'Inbound' -or [string]$r.Action -ne 'Block') { continue }
+      try { Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore -ErrorAction Stop; $del++ } catch { $fail++ }
+    }
   }
   "FWDEL:$del|$fail"
 } catch { 'FWDEL:error' }
@@ -358,8 +361,9 @@ mod tests {
     fn unblock_script_only_touches_engine_block_rules() {
         let s = unblock_script();
         assert!(s.contains("$exe = [Environment]::GetEnvironmentVariable('AS_ENGINE_PATH')"));
-        assert!(s.contains("Get-NetFirewallRule -Direction Inbound -Action Block -PolicyStore PersistentStore"));
-        assert!(s.contains("[Environment]::ExpandEnvironmentVariables($p) -ine $exe"));
+        assert!(s.contains("Get-NetFirewallApplicationFilter -PolicyStore PersistentStore"));
+        assert!(s.contains("[Environment]::ExpandEnvironmentVariables($p) -ieq $exe"));
+        assert!(s.contains("[string]$r.Direction -ne 'Inbound' -or [string]$r.Action -ne 'Block'"));
         // removed by unique id, never by display name (another program's rule may share it)
         assert!(s.contains("Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore"));
         assert!(!s.contains("DisplayName"));

@@ -2,6 +2,7 @@
 //! elevated): every script parses with Windows PowerShell 5.1, and the firewall unblock deletes exactly the engine's
 //! inbound block rules.
 
+use std::io::Write;
 use std::process::Command;
 
 use base64::Engine;
@@ -77,7 +78,10 @@ New-NetFirewallRule -Group $g -DisplayName 'allow engine' -Direction Inbound -Ac
     let (ok, out) = ps(setup, &[]);
     assert!(ok && out.contains("SETUP-OK"), "setup failed: {out}");
     // case differs from the rules: compared case-insensitively
+    let started = std::time::Instant::now();
     let (_, out) = ps(&script, &[(env_key, r"c:\aftersaletest\engine\aftersalerd.exe")]);
+    // Not captured by the test harness: shows in the CI log how long the unblock takes before the engine starts.
+    let _ = writeln!(std::io::stderr(), "unblock script took {} ms", started.elapsed().as_millis());
     let left = r#"Get-NetFirewallRule -Group 'AfterSaleUnblockTest' | ForEach-Object {
   $p = ($_ | Get-NetFirewallApplicationFilter).Program
   "RULE:$($_.Direction)|$($_.Action)|$p"
