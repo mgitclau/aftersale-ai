@@ -211,6 +211,11 @@ fn sibling(dir: &Path, suffix: &str) -> PathBuf {
 
 /// The folder may be replaced (and later deleted) by us: it does not exist, is empty, or is one we installed.
 /// Protects against a target like `Documents`, whose content a cleanup would otherwise delete.
+/// Our staging folders next to the target (`<dest>.as-new` / `.as-old`) may only be removed when we created them.
+fn staging_ok(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_err() || (dir.is_dir() && dir.join(HWINFO_MARKER).is_file())
+}
+
 fn replaceable(dir: &Path) -> Result<(), &'static str> {
     match std::fs::symlink_metadata(dir) {
         Err(_) => Ok(()),
@@ -225,23 +230,23 @@ fn replaceable(dir: &Path) -> Result<(), &'static str> {
     }
 }
 
-/// HWiNFO folder for the agent rules: the installed one, else the staff's setting (expanded), else the default.
+/// The HWiNFO folder an agent config stands for: `tools.hwinfoDir` (or the default) expanded and normalised; the
+/// default when the configured one cannot be expanded.
+fn effective_dir(raw: Option<&str>) -> String {
+    let raw = raw.unwrap_or(ct::DEFAULT_HWINFO_DIR);
+    expand(raw)
+        .or_else(|_| expand(ct::DEFAULT_HWINFO_DIR))
+        .map(|d| d.replace('/', "\\").trim_end_matches('\\').to_string())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+/// What AGENTS.md and the OpenCode config need. The config's HWiNFO folder is authoritative: uploads while that
+/// config is active must go there (`upload_hwinfo`), so the rules never point at another folder.
 pub fn rules_env(app: &App, cfg: &AgentConfig, with_mcp: bool) -> RulesEnv {
-    let installed = {
-        let h = app.tools.hwinfo.lock().unwrap();
-        if h.state == "ready" { h.dir.clone() } else { None }
-    };
-    let hwinfo_dir = installed.unwrap_or_else(|| {
-        let raw = cfg.hwinfo_dir().unwrap_or(ct::DEFAULT_HWINFO_DIR);
-        expand(raw)
-            .or_else(|_| expand(ct::DEFAULT_HWINFO_DIR))
-            .map(|d| d.replace('/', "\\").trim_end_matches('\\').to_string())
-            .unwrap_or_else(|_| raw.to_string())
-    });
     RulesEnv {
         admin: app.admin,
         with_mcp,
-        hwinfo_dir,
+        hwinfo_dir: effective_dir(cfg.hwinfo_dir()),
         hwinfo_exe: ct::hwinfo_exe(native_arch()).to_string(),
         stress_dir: components::stress_dir(app).unwrap_or_else(|| app.paths.components.join("stress")).display().to_string(),
         temp_dir: agent_temp(app).display().to_string(),
@@ -348,8 +353,20 @@ pub async fn upload_hwinfo(app: &Arc<App>, req: Request<Incoming>) -> Response<B
     if !app.session_active() {
         return err(StatusCode::CONFLICT, "no_session", "沒有進行中的連線");
     }
+    // (3.4.0 review) With an agent config active, its HWiNFO folder is the only target: AGENTS.md and the
+    // OpenCode policies name it. A different one means the staff changed 位置 after connecting.
+    if let Some(raw) = app.agent.config_hwinfo_dir() {
+        let configured = effective_dir(raw.as_deref());
+        if !crate::paths::same_path(Path::new(&configured), &up.dest) {
+            log::warn!("HWiNFO upload to {} refused: the agent config says {configured}", up.dest.display());
+            return err(StatusCode::BAD_REQUEST, "bad_dest", "位置已變更，請重新連線後再傳送");
+        }
+    }
     if let Err(m) = replaceable(&up.dest) {
         return err(StatusCode::BAD_REQUEST, "bad_dest", m);
+    }
+    if !staging_ok(&sibling(&up.dest, NEW_SUFFIX)) || !staging_ok(&sibling(&up.dest, OLD_SUFFIX)) {
+        return err(StatusCode::BAD_REQUEST, "bad_dest", "目標資料夾旁邊有同名的 .as-new / .as-old 資料夾，請換一個位置");
     }
     let op = match tokio::time::timeout(UPLOAD_WAIT, app.tools.op.clone().lock_owned()).await {
         Ok(g) => g,
@@ -446,7 +463,18 @@ fn install_err(status: StatusCode, code: &'static str, message: impl Into<String
     InstallError { status, code, message: message.into() }
 }
 
+/// The install really there: the exe and the key exist.
+fn complete(r: &HwinfoRecord) -> bool {
+    r.exe.as_deref().is_some_and(|x| Path::new(x).is_file()) && Path::new(&r.dir).join(HWINFO_KEY_FILE).is_file()
+}
+
+/// Something of ours is still in or next to the folder (a later cleanup has to find it).
+fn leftovers(dir: &Path) -> bool {
+    [dir.to_path_buf(), sibling(dir, NEW_SUFFIX), sibling(dir, OLD_SUFFIX)].iter().any(|d| d.join(HWINFO_MARKER).is_file())
+}
+
 fn install(app: &App, _op: OwnedMutexGuard<()>, zip: &Path, up: Upload, prev: HwinfoStatus) -> Result<Installed, InstallError> {
+    let prev_rec = app.store.lock().unwrap().data.hwinfo.clone();
     let res = install_inner(app, zip, &up);
     let _ = std::fs::remove_file(zip);
     match &res {
@@ -455,17 +483,31 @@ fn install(app: &App, _op: OwnedMutexGuard<()>, zip: &Path, up: Upload, prev: Hw
             let rec = app.store.lock().unwrap().data.hwinfo.clone();
             if let Some(rec) = rec {
                 app.tools.set_hw(HwinfoStatus::from_record(&rec));
+                // (review) The session ended while we installed: its cleanup may already have run.
+                if rec.cleanup && !app.session_active() {
+                    log::info!("session ended during the HWiNFO install; removing it again");
+                    remove_recorded(app);
+                }
             }
         }
         Err(e) => {
             log::warn!("HWiNFO install failed: {} {}", e.code, e.message);
-            let _ = std::fs::remove_dir_all(sibling(&up.dest, NEW_SUFFIX));
-            // What is at the target now decides the state: the previous install may still be intact.
-            let rec = app.store.lock().unwrap().data.hwinfo.clone();
-            let intact = rec.as_ref().filter(|r| {
-                Path::new(&r.dir).join(HWINFO_MARKER).is_file() && r.exe.as_deref().is_some_and(|x| Path::new(x).is_file())
-            });
-            let mut s = match intact {
+            let staging = sibling(&up.dest, NEW_SUFFIX);
+            if staging.join(HWINFO_MARKER).is_file() {
+                let _ = std::fs::remove_file(staging.join(HWINFO_KEY_FILE));
+                remove_dir_retry(&staging);
+            }
+            // Keep the record of whatever install really exists; never forget one that still has leftovers.
+            let mut st = app.store.lock().unwrap();
+            let cur = st.data.hwinfo.clone();
+            let keep = ct::keep_after_failure(cur.as_ref(), prev_rec.as_ref(), complete, |r: &HwinfoRecord| leftovers(Path::new(&r.dir)));
+            let changed = keep.as_ref().map(|r| (&r.id, &r.dir)) != cur.as_ref().map(|r| (&r.id, &r.dir));
+            st.data.hwinfo = keep.clone();
+            if changed {
+                st.save();
+            }
+            drop(st);
+            let mut s = match keep.as_ref().filter(|r| complete(r)) {
                 Some(r) => HwinfoStatus::from_record(r),
                 None => {
                     let mut st = HwinfoStatus::none();
@@ -483,6 +525,7 @@ fn install(app: &App, _op: OwnedMutexGuard<()>, zip: &Path, up: Upload, prev: Hw
 
 fn install_inner(app: &App, zip_path: &Path, up: &Upload) -> Result<Installed, InstallError> {
     let fail = |m: String| install_err(StatusCode::INTERNAL_SERVER_ERROR, "install_failed", m);
+    let bad_dest = |m: &str| install_err(StatusCode::BAD_REQUEST, "bad_dest", m);
     let exe_name = ct::hwinfo_exe(native_arch());
     // 1. the exe for this PC from the zip
     let f = std::fs::File::open(zip_path).map_err(|e| fail(e.to_string()))?;
@@ -506,44 +549,61 @@ fn install_inner(app: &App, zip_path: &Path, up: &Upload) -> Result<Installed, I
     }
     let version = ct::pe_version(&exe);
 
-    // 2. a previous install elsewhere goes now if it was to be deleted; this one is recorded before the key is
-    //    written anywhere (a crash cannot leave the key behind unnoticed).
     let dest = up.dest.clone();
     let dest_s = dest.display().to_string();
-    let old = app.store.lock().unwrap().data.hwinfo.clone();
-    if let Some(old) = old.filter(|o| !crate::paths::same_path(Path::new(&o.dir), &dest)) {
-        if old.cleanup {
-            remove_install(app, Path::new(&old.dir));
-        }
+    let staging = sibling(&dest, NEW_SUFFIX);
+    let old_dir = sibling(&dest, OLD_SUFFIX);
+    replaceable(&dest).map_err(bad_dest)?;
+    if !staging_ok(&staging) || !staging_ok(&old_dir) {
+        return Err(bad_dest("目標資料夾旁邊有同名的 .as-new / .as-old 資料夾，請換一個位置"));
     }
-    replaceable(&dest).map_err(|m| install_err(StatusCode::BAD_REQUEST, "bad_dest", m))?;
     let exe_path = dest.join(exe_name);
-    {
+    let new_record = |exe: Option<String>| HwinfoRecord {
+        id: util::random_hex(8),
+        dir: dest_s.clone(),
+        exe,
+        version: version.clone(),
+        at_ms: now_ms(),
+        cleanup: up.cleanup,
+    };
+
+    // 2. A previous install in another folder: removed first when it was to be deleted (its record stays if that
+    //    fails). Then this folder is recorded before the key is written anywhere (a crash cannot leave the key
+    //    behind unnoticed). Same folder: the old record stays until the new install is in place.
+    let old = app.store.lock().unwrap().data.hwinfo.clone();
+    let same = old.as_ref().is_some_and(|o| crate::paths::same_path(Path::new(&o.dir), &dest));
+    if !same {
+        if let Some(o) = old.as_ref().filter(|o| o.cleanup) {
+            if !remove_install(app, Path::new(&o.dir)) {
+                return Err(install_err(
+                    StatusCode::CONFLICT,
+                    "in_use",
+                    "舊位置的 HWiNFO 仍在執行，無法刪除；請等它結束後再傳",
+                ));
+            }
+        }
         let mut st = app.store.lock().unwrap();
-        st.data.hwinfo = Some(HwinfoRecord {
-            id: util::random_hex(8),
-            dir: dest_s.clone(),
-            exe: None,
-            version: version.clone(),
-            at_ms: now_ms(),
-            cleanup: up.cleanup,
-        });
+        st.data.hwinfo = Some(new_record(None));
         st.save();
     }
 
-    // 3. staging folder next to the target, then swap by renaming
-    let staging = sibling(&dest, NEW_SUFFIX);
-    let _ = std::fs::remove_dir_all(&staging);
+    // 3. staging folder next to the target (marker first), then swap by renaming
+    if staging.exists() {
+        remove_dir_retry(&staging);
+    }
     std::fs::create_dir_all(&staging).map_err(|e| fail(format!("無法建立資料夾：{e}")))?;
     let write = |name: &str, data: &[u8]| std::fs::write(staging.join(name), data).map_err(|e| fail(format!("寫入 {name} 失敗：{e}")));
     write(HWINFO_MARKER, b"AfterSale HWiNFO folder; deleted by the AfterSale program\r\n")?;
     write(exe_name, &exe)?;
     write(HWINFO_INI_FILE, HWINFO_INI.as_bytes())?;
+    // ripgrep (OpenCode's grep / glob from a parent folder) skips what `.ignore` lists
+    write(".ignore", format!("{HWINFO_KEY_FILE}\r\n").as_bytes())?;
     write(HWINFO_KEY_FILE, &up.key)?;
-    let old_dir = sibling(&dest, OLD_SUFFIX);
     let had_old = dest.exists();
     if had_old {
-        let _ = std::fs::remove_dir_all(&old_dir);
+        if old_dir.exists() {
+            remove_dir_retry(&old_dir);
+        }
         if std::fs::rename(&dest, &old_dir).is_err() {
             return Err(install_err(StatusCode::CONFLICT, "in_use", "舊的 HWiNFO 正在執行或被佔用，無法取代；請等它結束後再傳"));
         }
@@ -555,13 +615,12 @@ fn install_inner(app: &App, zip_path: &Path, up: &Upload) -> Result<Installed, I
         return Err(fail(format!("安裝失敗：{e}")));
     }
     if had_old {
+        let _ = std::fs::remove_file(old_dir.join(HWINFO_KEY_FILE));
         remove_dir_retry(&old_dir);
     }
     {
         let mut st = app.store.lock().unwrap();
-        if let Some(r) = st.data.hwinfo.as_mut() {
-            r.exe = Some(exe_path.display().to_string());
-        }
+        st.data.hwinfo = Some(new_record(Some(exe_path.display().to_string())));
         st.save();
     }
     Ok(Installed { version, exe: exe_path.display().to_string(), dir: dest_s })
@@ -631,16 +690,15 @@ fn remove_install(app: &App, dir: &Path) -> bool {
     gone
 }
 
-/// Removes the recorded install if it is to be deleted (and, when `only` is given, is still that install).
-fn remove_recorded(app: &App, only: Option<&str>) {
+/// Removes the recorded install if it is to be deleted. The record is dropped only when nothing is left; otherwise
+/// the next start tries again. The caller holds the tools lock.
+fn remove_recorded(app: &App) {
     let rec = app.store.lock().unwrap().data.hwinfo.clone();
-    let Some(rec) = rec.filter(|r| r.cleanup && only.is_none_or(|id| r.id == id)) else { return };
+    let Some(rec) = rec.filter(|r| r.cleanup) else { return };
     if remove_install(app, Path::new(&rec.dir)) {
         let mut st = app.store.lock().unwrap();
-        if st.data.hwinfo.as_ref().map(|r| r.id.as_str()) == Some(rec.id.as_str()) {
-            st.data.hwinfo = None;
-            st.save();
-        }
+        st.data.hwinfo = None;
+        st.save();
         drop(st);
         app.tools.set_hw(HwinfoStatus { cleanup: true, ..HwinfoStatus::none() });
     } else {
@@ -667,6 +725,12 @@ fn stress_cleanup_dir(app: &App) -> Option<PathBuf> {
 /// passes to `stress-run.ps1`), hidden, killed after `limit`.
 async fn run_stress_cleanup(app: &Arc<App>, limit: Duration) {
     let Some(dir) = stress_cleanup_dir(app) else { return };
+    // (review) Never under a new session's feet: it may be running a stress test in the same WorkRoot. Skipped
+    // leftovers are cleaned at that session's end or at the next start.
+    if app.session_active() {
+        log::info!("stress cleanup skipped: a session is active");
+        return;
+    }
     let script = dir.join(ct::STRESS_CLEANUP);
     let hw = {
         let rec = app.store.lock().unwrap().data.hwinfo.clone();
@@ -686,11 +750,25 @@ async fn run_stress_cleanup(app: &Arc<App>, limit: Duration) {
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .kill_on_drop(true);
-    let res = match cmd.spawn() {
-        Ok(child) => tokio::time::timeout(limit, child.wait_with_output()).await,
+    let child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             log::warn!("stress-cleanup.ps1: {e}");
             return;
+        }
+    };
+    let wait = tokio::time::timeout(limit, child.wait_with_output());
+    tokio::pin!(wait);
+    let res = loop {
+        tokio::select! {
+            r = &mut wait => break r,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                if app.session_active() {
+                    // dropping `wait` kills the script (kill_on_drop)
+                    log::info!("stress cleanup stopped after {} ms: a new session started", started.elapsed().as_millis());
+                    return;
+                }
+            }
         }
     };
     match res {
@@ -710,29 +788,24 @@ async fn run_stress_cleanup(app: &Arc<App>, limit: Duration) {
 
 /// Every session end (staff 斷開, heartbeat timeout, customer 斷開; the agent is already stopped, so its Job has
 /// ended the test tools): HWiNFO deleted when the staff chose so, then the stress cleanup. A reconnect of the same
-/// controller (`Replaced`) keeps HWiNFO. Runs in the background (never delays the session end); a new upload waits
-/// for it.
+/// controller (`Replaced`) keeps HWiNFO. Runs in the background (never delays the session end). What to remove is
+/// decided only once the tools lock is held (an install finishing meanwhile is included), and nothing is removed
+/// when a new session has started by then (its own end cleans up).
 pub fn on_session_end(app: &Arc<App>, reason: CloseReason) {
-    let hw_id = if reason == CloseReason::Replaced {
-        None
-    } else {
-        app.store.lock().unwrap().data.hwinfo.as_ref().filter(|r| r.cleanup).map(|r| r.id.clone())
-    };
     let app2 = app.clone();
     app.rt.spawn(async move {
         let op = app2.tools.op.clone().lock_owned().await;
-        // The key first (it stops HWiNFO from that folder too), then the stress-test leftovers.
-        let op = match hw_id {
-            Some(id) => {
-                let a = app2.clone();
-                tokio::task::spawn_blocking(move || {
-                    remove_recorded(&a, Some(&id));
-                    op
-                })
-                .await
-                .ok()
-            }
-            None => Some(op),
+        let op = if reason != CloseReason::Replaced && !app2.session_active() {
+            let a = app2.clone();
+            tokio::task::spawn_blocking(move || {
+                // the key first (it stops HWiNFO from that folder too)
+                remove_recorded(&a);
+                op
+            })
+            .await
+            .ok()
+        } else {
+            Some(op)
         };
         run_stress_cleanup(&app2, STRESS_CLEANUP_TIMEOUT).await;
         drop(op);
@@ -775,7 +848,7 @@ pub fn startup(app: &Arc<App>) {
             match rec {
                 Some(r) if r.cleanup => {
                     log::info!("removing HWiNFO left from an earlier run: {}", r.dir);
-                    remove_recorded(&a, None);
+                    remove_recorded(&a);
                 }
                 Some(r) => {
                     // Kept on purpose (留在客戶電腦); forget it once it is gone, drop staging leftovers.
@@ -809,7 +882,7 @@ pub async fn on_exit(app: &Arc<App>) {
     // The key first; the stress cleanup gets what is left of the exit budget (the next start runs it anyway).
     let a = app.clone();
     let op = tokio::task::spawn_blocking(move || {
-        remove_recorded(&a, None);
+        remove_recorded(&a);
         op
     })
     .await

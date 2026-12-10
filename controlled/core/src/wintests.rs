@@ -70,7 +70,8 @@ fn unblock_deletes_only_the_engines_inbound_block_rules() {
 $g = 'AfterSaleUnblockTest'
 Remove-NetFirewallRule -Group $g -ErrorAction SilentlyContinue
 $exe = 'C:\AfterSaleTest\Engine\AfterSaleRD.exe'
-New-NetFirewallRule -Group $g -DisplayName 'afterSaleRD.exe' -Direction Inbound -Action Block -Program $exe -Protocol TCP | Out-Null
+# unique name with wildcard characters, like Windows' "TCP Query User{…}C:\…" names built from a path
+New-NetFirewallRule -Group $g -Name 'AfterSaleTest TCP Query User{1}C:\[x]\AfterSaleRD.exe' -DisplayName 'afterSaleRD.exe' -Direction Inbound -Action Block -Program $exe -Protocol TCP | Out-Null
 New-NetFirewallRule -Group $g -DisplayName 'afterSaleRD.exe' -Direction Inbound -Action Block -Program $exe -Protocol UDP -Profile Private | Out-Null
 New-NetFirewallRule -Group $g -DisplayName 'other name' -Direction Inbound -Action Block -Program '%SystemDrive%\AfterSaleTest\Engine\AfterSaleRD.exe' | Out-Null
 New-NetFirewallRule -Group $g -DisplayName 'afterSaleRD.exe' -Direction Inbound -Action Block -Program 'C:\AfterSaleTest\Other\Other.exe' | Out-Null
@@ -102,4 +103,17 @@ Remove-NetFirewallRule -Group 'AfterSaleUnblockTest' -ErrorAction SilentlyContin
         ],
         "only the engine's inbound block rules may go"
     );
+}
+
+#[test]
+fn ps_quote_round_trips_in_powershell() {
+    for original in ["C:\\Users\\O'Neil\\x", "C:\\Users\\Sam\u{2019}s PC\\AfterSale", "a\u{2018}b\u{201A}c\u{201B}d''e", "plain"] {
+        let script = format!(
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$x = {}\n[Console]::Out.Write('<' + $x + '>')",
+            crate::tools::ps_quote(original)
+        );
+        let (ok, out) = ps(&script, &[]);
+        assert!(ok, "{original:?}: {out}");
+        assert_eq!(out.trim(), format!("<{original}>"), "PowerShell read {original:?} back differently");
+    }
 }

@@ -90,7 +90,8 @@ pub fn path_is_under(path: &str, dir: &str) -> bool {
 }
 
 /// Checks the (already expanded) destination folder for HWiNFO: an absolute local path with a drive letter
-/// (no UNC, no `\\?\`, no `..`), not a drive root, not inside one of `forbidden` (Windows, Program Files).
+/// (no UNC, no `\\?\`, no `..`), not a drive root, not inside one of `forbidden` (Windows, Program Files), and the
+/// last folder name contains `hwinfo` (any case).
 /// Returns it normalised (`\` separators, no trailing `\`).
 pub fn validate_dest(path: &str, forbidden: &[String]) -> Result<String, &'static str> {
     let p = path.trim().replace('/', "\\");
@@ -118,6 +119,10 @@ pub fn validate_dest(path: &str, forbidden: &[String]) -> Result<String, &'stati
         if path_is_under(p, f) {
             return Err("不能放在 Windows 或 Program Files 資料夾裡");
         }
+    }
+    // Same rule as the controller: a folder of its own, recognisable as HWiNFO's (the whole folder is deleted).
+    if !p.rsplit('\\').next().unwrap_or("").to_lowercase().contains("hwinfo") {
+        return Err("資料夾名稱必須包含 HWiNFO（整個資料夾在斷開時會被刪除）");
     }
     Ok(p.to_string())
 }
@@ -242,9 +247,39 @@ pub fn parse_hwinfo_cleanup(output: &str) -> Option<HwCleanup> {
     Some(HwCleanup { drivers_removed: n[0], drivers_left: n[1], admin: n[2] == 1 })
 }
 
-/// Text for a PowerShell single-quoted string (`'` doubled).
+/// After a failed HWiNFO install, which install record to keep: the current one if that install is complete, else
+/// the previous one if it is (a failed re-send must not hide a good install), else the current one if something
+/// of it is left on disk (a later cleanup must still find the key), else none.
+pub fn keep_after_failure<T: Clone>(
+    cur: Option<&T>,
+    prev: Option<&T>,
+    complete: impl Fn(&T) -> bool,
+    leftovers: impl Fn(&T) -> bool,
+) -> Option<T> {
+    if let Some(c) = cur.filter(|c| complete(c)) {
+        return Some(c.clone());
+    }
+    if let Some(p) = prev.filter(|p| complete(p)) {
+        return Some(p.clone());
+    }
+    cur.filter(|c| leftovers(c)).cloned()
+}
+
+/// PowerShell treats these as single quotes too (‘ ’ ‚ ‛), e.g. in a user name like `Sam’s PC`.
+const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+
+/// Text for a PowerShell single-quoted string: every kind of single quote doubled.
 pub fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        out.push(c);
+        if PS_SINGLE_QUOTES.contains(&c) {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 #[cfg(test)]
@@ -291,8 +326,11 @@ mod tests {
     fn destination_rules() {
         let f = forbidden();
         assert_eq!(validate_dest(r"C:\Users\u\AppData\Local\AfterSale\tools\HWiNFO\", &f).unwrap(), r"C:\Users\u\AppData\Local\AfterSale\tools\HWiNFO");
-        assert_eq!(validate_dest("D:/tools/hw", &f).unwrap(), r"D:\tools\hw");
+        assert_eq!(validate_dest("D:/tools/hwinfo", &f).unwrap(), r"D:\tools\hwinfo");
         assert!(validate_dest(r"D:\工具\HWiNFO", &f).is_ok());
+        assert!(validate_dest(r"D:\tools\my-hwinfo-8.60", &f).is_ok());
+        assert!(validate_dest(r"D:\HWiNFO\sub", &f).is_err(), "the last folder name must say hwinfo");
+        assert!(validate_dest(r"C:\Users\u\Documents", &f).is_err());
         for bad in [
             r"C:\",
             "C:",
@@ -317,8 +355,8 @@ mod tests {
             assert!(validate_dest(bad, &f).is_err(), "{bad:?} must be rejected");
         }
         // a prefix of a forbidden folder name is not inside it
-        assert!(validate_dest(r"C:\WindowsTools\hw", &f).is_ok());
-        assert!(validate_dest(r"C:\Program Files Tools\hw", &f).is_ok());
+        assert!(validate_dest(r"C:\WindowsTools\hwinfo", &f).is_ok());
+        assert!(validate_dest(r"C:\Program Files Tools\HWiNFO", &f).is_ok());
         assert!(validate_dest(&format!(r"C:\{}", "a".repeat(300)), &f).is_err());
     }
 
@@ -411,5 +449,28 @@ mod tests {
     #[test]
     fn quoting() {
         assert_eq!(ps_quote(r"C:\Users\O'Neil\x"), r"'C:\Users\O''Neil\x'");
+        assert_eq!(ps_quote("C:\\Users\\Sam\u{2019}s PC\\x"), "'C:\\Users\\Sam\u{2019}\u{2019}s PC\\x'");
+        assert_eq!(ps_quote("a\u{2018}b\u{201A}c\u{201B}d"), "'a\u{2018}\u{2018}b\u{201A}\u{201A}c\u{201B}\u{201B}d'");
+        assert_eq!(ps_quote("\u{201C}x\u{201D}"), "'\u{201C}x\u{201D}'", "double quotes need nothing inside single quotes");
+    }
+
+    #[test]
+    fn record_kept_after_a_failed_install() {
+        // (dir, complete, leftovers)
+        let rec = |d: &'static str, c: bool, l: bool| (d, c, l);
+        let keep = |cur: Option<(&'static str, bool, bool)>, prev: Option<(&'static str, bool, bool)>| {
+            keep_after_failure(cur.as_ref(), prev.as_ref(), |r| r.1, |r| r.2).map(|r| r.0)
+        };
+        // re-send to the same folder failed (in_use): the old install is still complete
+        assert_eq!(keep(Some(rec("A", true, true)), Some(rec("A", true, true))), Some("A"));
+        // new folder recorded, its install failed, the old one (kept on purpose) is still complete
+        assert_eq!(keep(Some(rec("B", false, false)), Some(rec("A", true, true))), Some("A"));
+        // the old one could not be removed completely (key gone, exe locked): keep it for the next start
+        assert_eq!(keep(Some(rec("A", false, true)), Some(rec("A", false, true))), Some("A"));
+        // new folder failed and nothing of it is left, the old one was deleted: no record
+        assert_eq!(keep(Some(rec("B", false, false)), Some(rec("A", false, false))), None);
+        // first install failed but left files behind: keep it so they are found
+        assert_eq!(keep(Some(rec("B", false, true)), None), Some("B"));
+        assert_eq!(keep(None, None), None);
     }
 }

@@ -129,7 +129,8 @@ try {
 /// (3.4.0) Run as administrator before the engine starts: deletes every **inbound block** rule of the local
 /// firewall policy (`PersistentStore`, where Windows' "allow access?" prompt records a cancel) whose program is our
 /// engine exe (`%AS_ENGINE_PATH%`; any name, any profile, path compared case-insensitively after expanding
-/// environment variables). Rules are removed by their unique id, so no other rule is touched; rules from group
+/// environment variables). Each rule is found through its own program filter and removed as that object, so no
+/// other rule is touched; rules from group
 /// policy are not in that store and stay (the check then still says 已封鎖 → contact IT).
 /// Prints `FWDEL:<deleted>|<failed>` (or `FWDEL:error`).
 pub fn unblock_script() -> String {
@@ -155,16 +156,17 @@ try {
   } catch { $found = -1 }
   $del = 0; $fail = 0
   if ($found -ne 0) {
-    # One query for all program filters (a filter's InstanceID is its rule's Name), then only the matching rules,
-    # removed by that unique Name (a display name may be shared with other programs' rules).
-    $ids = @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore -ErrorAction Stop | Where-Object {
+    # One query for all program filters, then each matching filter's own rule through the CIM association and
+    # removal of exactly that rule object: never by name (a display name may be shared with other programs' rules,
+    # and -Name treats [ ] * ? in the unique name, which contains the path, as wildcards).
+    $filters = @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore -ErrorAction Stop | Where-Object {
       $p = [string]$_.Program
       $p -and $p -ne 'Any' -and ([Environment]::ExpandEnvironmentVariables($p) -ieq $exe)
-    } | ForEach-Object { [string]$_.InstanceID })
-    if ($ids.Count) {
-      foreach ($r in @(Get-NetFirewallRule -Name $ids -PolicyStore PersistentStore -ErrorAction SilentlyContinue)) {
+    })
+    foreach ($f in $filters) {
+      foreach ($r in @(Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $f -ErrorAction SilentlyContinue)) {
         if ([string]$r.Direction -ne 'Inbound' -or [string]$r.Action -ne 'Block') { continue }
-        try { Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore -ErrorAction Stop; $del++ } catch { $fail++ }
+        try { Remove-NetFirewallRule -InputObject $r -ErrorAction Stop; $del++ } catch { $fail++ }
       }
     }
   }
@@ -381,9 +383,12 @@ mod tests {
         assert!(s.contains("if ($found -ne 0) {"));
         assert!(s.contains("[Environment]::ExpandEnvironmentVariables($p) -ieq $exe"));
         assert!(s.contains("[string]$r.Direction -ne 'Inbound' -or [string]$r.Action -ne 'Block'"));
-        // removed by unique id, never by display name (another program's rule may share it)
-        assert!(s.contains("Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore"));
+        // removed as the exact rule object found through its filter: never by display name (another program's rule
+        // may share it) nor by -Name (wildcards in the unique name, which contains the path)
+        assert!(s.contains("Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $f"));
+        assert!(s.contains("Remove-NetFirewallRule -InputObject $r"));
         assert!(!s.contains("DisplayName"));
+        assert!(!s.contains("Remove-NetFirewallRule -Name") && !s.contains("Get-NetFirewallRule -Name"));
         assert!(!s.contains("netsh"));
         assert!(s.contains("\"FWDEL:$del|$fail\""));
     }

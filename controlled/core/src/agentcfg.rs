@@ -212,6 +212,8 @@ pub struct ConfigPaths {
     pub powershell: String,
     /// Windows-MCP bundle dir (contains `python\pythonw.exe` and `windows-mcp.toml`); `None` = no MCP.
     pub wmcp_dir: Option<String>,
+    /// (3.4.0) HWiNFO folder (expanded): OpenCode's own file tools may not look into it (the Pro key lies there).
+    pub hwinfo_dir: Option<String>,
 }
 
 fn rule(action: &str, resource: &str, effect: &str) -> Value {
@@ -264,6 +266,31 @@ pub fn policies(cfg: &AgentConfig, with_mcp: bool) -> Vec<Value> {
     out
 }
 
+/// (3.4.0) Hard limits that keep the HWiNFO Pro key (`HWiNFO64_KEY.txt`, a licence) away from the model; the
+/// AGENTS.md sentence alone is only a request. OpenCode 2.4.3 checks every permission request against `tool.use`
+/// policies as `<action>:<resource>` (`packages/core/src/config/plugin/policy.ts:99-118`; on Windows the match
+/// ignores case and `\` = `/`, `util/wildcard.ts`):
+/// - `shell:*HWiNFO64_KEY*` — any shell command naming the key file;
+/// - `read:*HWiNFO64_KEY*` / `edit:*HWiNFO64_KEY*` — the read and edit tools (resource = the file path,
+///   `file-access.ts:344-372`);
+/// - `external_directory:<HWiNFO folder>/*` — read, glob and grep into that folder (they ask for the folder of
+///   an outside path first, `file-access.ts:270-283`; grep's own resource is only its regex). A grep from a parent
+///   folder skips the key through the `.ignore` file the program puts next to it (ripgrep honours it).
+pub fn key_policies(hwinfo_dir: Option<&str>) -> Vec<Value> {
+    let key = crate::tools::HWINFO_KEY_FILE.trim_end_matches(".txt");
+    let mut out = vec![
+        rule("tool.use", &format!("shell:*{key}*"), "deny"),
+        rule("tool.use", &format!("read:*{key}*"), "deny"),
+        rule("tool.use", &format!("edit:*{key}*"), "deny"),
+    ];
+    if let Some(d) = hwinfo_dir.map(|d| d.trim().replace('\\', "/")).map(|d| d.trim_end_matches('/').to_string()) {
+        if !d.is_empty() && !d.contains(['*', '?']) {
+            out.push(rule("tool.use", &format!("external_directory:{d}/*"), "deny"));
+        }
+    }
+    out
+}
+
 /// Full OpenCode V2 config. The API key is NOT in it: the provider reads `OC_MODEL_API_KEY`
 /// from the environment (keeps it out of `/api/config` and out of the file on disk).
 pub fn opencode_config(cfg: &AgentConfig, paths: &ConfigPaths) -> Value {
@@ -312,7 +339,7 @@ pub fn opencode_config(cfg: &AgentConfig, paths: &ConfigPaths) -> Value {
                 "models": { MODEL_KEY: model }
             }
         },
-        "policies": policies(cfg, with_mcp),
+        "policies": policies(cfg, with_mcp).into_iter().chain(key_policies(paths.hwinfo_dir.as_deref())).collect::<Vec<_>>(),
         "permissions": permissions(cfg, with_mcp),
     });
     if let Some(field) = cfg.model.reasoning_field() {
@@ -511,6 +538,7 @@ mod tests {
         ConfigPaths {
             powershell: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
             wmcp_dir: if mcp { Some(r"C:\Users\u\AppData\Local\AfterSale\components\windows-mcp\0.9.1-x64\windows-mcp".into()) } else { None },
+            hwinfo_dir: Some(r"C:\Users\u\AppData\Local\AfterSale\tools\HWiNFO".into()),
         }
     }
 
@@ -749,6 +777,60 @@ mod tests {
         ] {
             assert!(md.contains(t), "{t}");
         }
+    }
+
+    /// Mirrors OpenCode's `Wildcard.match` on Windows (`packages/core/src/util/wildcard.ts`): `\` = `/`, `*` = any
+    /// text (also across `/` and lines), `?` = one character, case ignored.
+    fn oc_match(input: &str, pattern: &str) -> bool {
+        fn m(i: &[char], p: &[char]) -> bool {
+            match p.first() {
+                None => i.is_empty(),
+                Some('*') => (0..=i.len()).any(|k| m(&i[k..], &p[1..])),
+                Some('?') => !i.is_empty() && m(&i[1..], &p[1..]),
+                Some(c) => i.first() == Some(c) && m(&i[1..], &p[1..]),
+            }
+        }
+        let norm = |s: &str| s.replace('\\', "/").to_lowercase().chars().collect::<Vec<char>>();
+        m(&norm(input), &norm(pattern))
+    }
+
+    fn denied(conf: &Value, action: &str, resource: &str) -> bool {
+        conf["policies"].as_array().unwrap().iter().any(|p| {
+            p["action"] == "tool.use"
+                && p["effect"] == "deny"
+                && oc_match(&format!("{action}:{resource}"), p["resource"].as_str().unwrap())
+        })
+    }
+
+    #[test]
+    fn hwinfo_key_is_out_of_reach() {
+        let conf = opencode_config(&sample(false), &paths(true));
+        let dir = "C:/Users/u/AppData/Local/AfterSale/tools/HWiNFO";
+        // shell, any spelling of the case
+        assert!(denied(&conf, "shell", r"[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Content 'C:\Users\u\AppData\Local\AfterSale\tools\HWiNFO\HWiNFO64_KEY.txt'"));
+        assert!(denied(&conf, "shell", "type hwinfo64_key.txt"));
+        assert!(denied(&conf, "shell", "Get-Content x\nGet-Content HWiNFO64_KEY.txt"), "multi-line commands too");
+        // OpenCode's read / edit tools (resource = the path, forward slashes)
+        assert!(denied(&conf, "read", &format!("{dir}/HWiNFO64_KEY.txt")));
+        assert!(denied(&conf, "read", "../../tools/hwinfo/hwinfo64_key.txt"));
+        assert!(denied(&conf, "edit", &format!("{dir}/HWiNFO64_KEY.txt")));
+        // read / glob / grep into the folder ask for it as an outside directory first
+        assert!(denied(&conf, "external_directory", &format!("{dir}/*")));
+        assert!(denied(&conf, "external_directory", &format!("{}/*", dir.to_uppercase())));
+        // everything else stays allowed
+        assert!(!denied(&conf, "shell", r"Test-Path 'C:\Users\u\AppData\Local\AfterSale\tools\HWiNFO\HWiNFO64.exe'"));
+        assert!(!denied(&conf, "shell", "Start-Process HWiNFO64.exe -ArgumentList '-l\"x.csv\" -max_time=60'"));
+        assert!(!denied(&conf, "read", "C:/Users/u/AppData/Local/AfterSale/oc/tmp/hwinfo-1.csv"));
+        assert!(!denied(&conf, "external_directory", "C:/Users/u/AppData/Local/AfterSale/oc/tmp/*"));
+        assert!(!denied(&conf, "external_directory", "C:/Users/u/AppData/Local/AfterSale/tools/*"));
+        // no folder known: the key-name rules still apply
+        let mut p = paths(false);
+        p.hwinfo_dir = None;
+        let conf = opencode_config(&sample(false), &p);
+        assert!(denied(&conf, "read", "D:/x/HWiNFO64_KEY.txt"));
+        assert!(!conf["policies"].as_array().unwrap().iter().any(|r| r["resource"].as_str().unwrap().starts_with("external_directory:")));
+        // the prompt sentence stays
+        assert!(agents_md(&sample(false), &env(true, true)).contains("不要讀出或顯示金鑰檔 HWiNFO64_KEY.txt 的內容"));
     }
 
     #[test]

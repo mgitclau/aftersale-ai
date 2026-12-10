@@ -33,6 +33,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const ERROR_PIPE_BUSY: i32 = 231;
 const FIREWALL_RULE: &str = "AfterSaleRD";
+/// (3.4.0) Longest the engine start waits for the deletion of the engine's firewall block rules.
+const UNBLOCK_TIMEOUT: Duration = Duration::from_secs(40);
 /// Rule name used up to 3.2.3 (only left behind by a crashed run of ours); deleted when we add the new one.
 const FIREWALL_RULE_OLD: &str = "AfterSale-RustDesk";
 /// Process name of the engine (also of its SYSTEM "portable service" when we run elevated).
@@ -632,18 +634,21 @@ fn unblock_engine(engine: &Path) {
     let exe = engine.to_string_lossy().to_string();
     let env = [(perm::ENGINE_ENV, exe.as_str())];
     let started = Instant::now();
-    match win::powershell_env_timeout(&perm::unblock_script(), &env, Duration::from_secs(60)) {
+    // Usually a few seconds (one COM pass over the rules); deleting through NetSecurity took 26 s on a slow ARM64
+    // CI runner. Bounded so the engine start is never held up longer than that.
+    let res = win::powershell_env_timeout(&perm::unblock_script(), &env, UNBLOCK_TIMEOUT);
+    let ms = started.elapsed().as_millis();
+    match res {
         Ok(out) => match perm::parse_unblock(&out) {
-            Some((deleted, failed)) => log::info!(
-                "firewall: deleted {deleted} inbound block rule(s) for the engine (failed {failed}) in {} ms",
-                started.elapsed().as_millis()
-            ),
+            Some((deleted, failed)) => {
+                log::info!("firewall: deleted {deleted} inbound block rule(s) for the engine (failed {failed}) in {ms} ms")
+            }
             None => log::warn!(
-                "firewall: block rules not checked ({})",
+                "firewall: block rules not checked ({}) after {ms} ms",
                 out.lines().map(str::trim).find(|l| l.starts_with("FWDEL:")).unwrap_or("no answer")
             ),
         },
-        Err(e) => log::warn!("firewall: block-rule cleanup failed: {e}"),
+        Err(e) => log::warn!("firewall: block-rule cleanup failed after {ms} ms: {e}"),
     }
 }
 

@@ -111,6 +111,11 @@ impl Agent {
         self.config.lock().unwrap().is_some()
     }
 
+    /// (3.4.0) `Some(tools.hwinfoDir)` (unexpanded; inner `None` = default) while a config is stored.
+    pub fn config_hwinfo_dir(&self) -> Option<Option<String>> {
+        self.config.lock().unwrap().as_ref().map(|c| c.hwinfo_dir().map(str::to_string))
+    }
+
     /// Forgets the model API config (and with it the API key).
     pub fn clear_config(&self) {
         *self.config.lock().unwrap() = None;
@@ -230,15 +235,16 @@ impl Agent {
         let conn_dir = oc.join(format!("conn-{}", util::random_hex(4)));
         let cfg_dir = conn_dir.join("config");
         std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
+        let rules_env = crate::tools::rules_env(app, cfg, wmcp.is_some());
         let paths = ConfigPaths {
             powershell: win::system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe").to_string_lossy().to_string(),
             wmcp_dir: wmcp.as_ref().map(|d| d.to_string_lossy().to_string()),
+            hwinfo_dir: Some(rules_env.hwinfo_dir.clone()),
         };
         let conf = agentcfg::opencode_config(cfg, &paths);
         // The config is far larger than an environment variable can hold (danger list) → file.
         let conf_text = serde_json::to_string_pretty(&conf).map_err(|e| e.to_string())?;
         std::fs::write(cfg_dir.join("opencode.json"), conf_text).map_err(|e| e.to_string())?;
-        let rules_env = crate::tools::rules_env(app, cfg, wmcp.is_some());
         std::fs::write(cfg_dir.join("AGENTS.md"), agentcfg::agents_md(cfg, &rules_env)).map_err(|e| e.to_string())?;
         if std::path::Path::new(r"C:\ProgramData\opencode").exists() {
             log::warn!("%ProgramData%\\opencode exists and overrides our OpenCode settings");
