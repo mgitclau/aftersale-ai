@@ -1,0 +1,93 @@
+name: stress-tools
+
+# Builds the stress-test tools bundle (tools/stress scripts + SHA256-pinned 7-Zip, MemoryChecker, memtest_vulkan, fio, smartctl)
+# for x64 and arm64, smoke-tests it with Windows PowerShell 5.1 on x64 and ARM64 runners, and on a tag stress-v<VERSION>
+# publishes the zips as a GitHub Release that the controlled program downloads (components/manifest.json "stressTools").
+on:
+  workflow_dispatch:
+  push:
+    tags: ['stress-v*']
+  pull_request:
+    paths: ['tools/stress/**', '.github/workflows/stress-tools.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag must match tools/stress/VERSION
+        if: startsWith(github.ref, 'refs/tags/stress-v')
+        run: test "stress-v$(tr -d ' \r\n' < tools/stress/VERSION)" = "$GITHUB_REF_NAME"
+      - name: Download, verify SHA256, extract and assemble
+        run: bash tools/stress/build.sh dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: stress-tools
+          path: dist/*
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-2025 }
+          - { arch: arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: stress-tools
+          path: dist
+      - name: 20 s stress run + cleanup (no HWiNFO)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem "dist\aftersale-stress-*-${{ matrix.arch }}.zip"
+          $want = (Get-Content "$($zip.FullName).sha256").Split(' ')[0]
+          if ((Get-FileHash $zip.FullName -Algorithm SHA256).Hash -ne $want) { throw 'SHA256 mismatch' }
+          $dir = Join-Path $env:RUNNER_TEMP 'stress'
+          Expand-Archive $zip.FullName -DestinationPath $dir
+          $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dir\stress-run.ps1" -Seconds 20 -Tests cpu,ram,gpu,ssd -RamPercent 25 -SsdFileMB 256 -SsdRateMBps 50
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 0) { throw "stress-run.ps1 exit code $code" }
+          if (@($out).Count -ne 1) { throw 'stdout must be exactly one JSON line' }
+          $r = $out | ConvertFrom-Json
+          foreach ($t in 'cpu', 'ram', 'ssd') { if ($r.tests.$t.result -ne 'PASS') { throw "${t}: $($r.tests.$t.result) $($r.tests.$t.detail)" } }
+          if ($r.tests.gpu.result -eq 'FAIL') { throw "gpu: $($r.tests.gpu.detail)" }
+          if (Get-ChildItem "$env:TEMP\AfterSaleStress" -Recurse -Filter 'fio-burnin.dat') { throw 'fio test file left behind' }
+          $c = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dir\stress-cleanup.ps1"
+          $c
+          if ($LASTEXITCODE -ne 0) { throw 'stress-cleanup.ps1 failed' }
+          if (Test-Path "$env:TEMP\AfterSaleStress") { throw 'WorkRoot was not removed' }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/stress-v')
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: stress-tools
+          path: dist
+      - name: Release notes
+        run: |
+          {
+            echo "AfterSale stress-test tools bundle ${GITHUB_REF_NAME#stress-v}: stress-run.ps1 / stress-cleanup.ps1 with 7-Zip 26.06 (LZMA SDK, public domain; native ARM64 7zr in the arm64 zip),"
+            echo "MemoryChecker 1.2.3 (CC0), memtest_vulkan 0.5.0 (zlib), fio 3.43 (GPL-2.0) and smartctl 7.5 (GPL-2.0), unmodified upstream binaries."
+            echo "Sources, download URLs and SHA256: SOURCES.md inside the zip. The GPL source archives fio-3.43.tar.gz and smartmontools-7.5.tar.gz are attached unchanged."
+            echo "Downloaded by the AfterSale controlled program; SHA256 and size are pinned in components/manifest.json (stressTools)."
+            echo
+            echo '```'
+            cat dist/*.sha256
+            echo '```'
+          } > notes.md
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          body_path: notes.md
+          make_latest: false
