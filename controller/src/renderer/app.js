@@ -411,7 +411,7 @@ function hwStripHTML(rid) {
     if (k && k.state === 'connecting') return '';
     const st = k && k.status;
     const last = st ? (st.tools && st.tools.hwinfo) : (c.lastStatus && c.lastStatus.hwinfo);
-    if (!last || !['ready', 'receiving', 'error'].includes(last.state)) return '';
+    if (!last || last.state !== 'ready') return '';
     if (last.cleanup !== false) return box('', '斷開時已刪除', '客戶電腦上的 HWiNFO 和授權檔已刪除，下次連線要再傳一次');
     return box('', '留在客戶電腦', '「斷開時刪除」是關閉的' + (last.dir ? ' · ' + esc(last.dir) : ''));
   }
@@ -438,10 +438,11 @@ function hwStripHTML(rid) {
   if (h.state === 'receiving') return box('', '接收中…', '客戶電腦正在接收 HWiNFO');
   const hw = S.settings.hwinfo || {};
   const ready = hw.zip && hw.key;
-  const err = up && up.st === 'error' ? up.error : h.state === 'error' ? (h.error || '客戶電腦沒有裝好 HWiNFO') : null;
+  const cancelled = up && up.st === 'cancelled';
+  const err = up && up.st === 'error' ? up.error : h.state === 'error' && !cancelled ? (h.error || '客戶電腦沒有裝好 HWiNFO') : null;
   if (err) return box('warn', '<span class="upd warn">傳送失敗</span>', esc(err), ready ? btn('hwSend', '再傳一次', true) : `<button class="btn small" data-act="goHw">前往設定</button>`);
   if (!ready) return box('', '未設定', hw.key ? '請先在系統設定選擇 HWiNFO 官方 zip' : hw.zip ? '請先在系統設定選擇授權檔' : '請先在系統設定選擇 HWiNFO 官方 zip 和授權檔', `<button class="btn small" data-act="goHw">前往設定</button>`);
-  return box('', '未傳送', '傳到客戶電腦後，AI 能讀到準確的溫度、降頻和風扇', btn('hwSend', '⇪ 傳送 HWiNFO', true));
+  return box('', '未傳送', cancelled ? '已取消上次傳送，客戶電腦上傳到一半的檔案已刪除' : '傳到客戶電腦後，AI 能讀到準確的溫度、降頻和風扇', btn('hwSend', '⇪ 傳送 HWiNFO', true));
 }
 ACT.hwSend = async rid => {
   const r = await window.as.invoke('conn:hwinfo', { rid, kind: 'send' });

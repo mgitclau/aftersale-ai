@@ -329,7 +329,7 @@ class Connection extends EventEmitter {
     this.hwUpload = null;
     if (r.aborted) {
       this.log('hwinfo: cancelled');
-      this.hw = null; this.changed();
+      this.hw = { st: 'cancelled' }; this.changed();
       return { ok: false, cancelled: true };
     }
     if (r.status === 200 && r.json && r.json.ok !== false) {
@@ -347,12 +347,13 @@ class Connection extends EventEmitter {
     return { ok: false, message };
   }
 
+  // The controlled side then reports state "error" (傳送中斷) — the strip shows 未傳送 again for our own cancel.
   cancelHwinfo() {
     const up = this.hwUpload;
     if (!up) return { ok: false };
     this.hwUpload = null;
     up.abort();
-    this.hw = null;
+    this.hw = { st: 'cancelled' };
     this.changed();
     return { ok: true };
   }
@@ -510,7 +511,7 @@ class Connection extends EventEmitter {
     this.statusAt = Date.now();
     // Our 'done' / 'error' marker gives way to the controlled side's own report once it has one.
     const h = st && st.tools && st.tools.hwinfo;
-    if (this.hw && !this.hwUpload && h && ((this.hw.st === 'done' && h.state !== 'receiving' && h.state !== 'none') || (this.hw.st === 'error' && h.state === 'ready'))) this.hw = null;
+    if (this.hw && !this.hwUpload && h && ((this.hw.st === 'done' && h.state !== 'receiving' && h.state !== 'none') || (this.hw.st !== 'done' && h.state === 'ready'))) this.hw = null;
     const a = st.agent || {};
     if (this.updating && a.version === this.updating && a.state === 'running') this.updating = null;
     if (this.updating && a.state === 'error') this.updating = null;
@@ -741,7 +742,8 @@ class Connection extends EventEmitter {
 
   // ---------- disconnect / lost ----------
   async teardown({ closeSession }) {
-    if (this.hwUpload) { const up = this.hwUpload; this.hwUpload = null; up.abort(); this.hw = null; }
+    if (this.hwUpload) { const up = this.hwUpload; this.hwUpload = null; up.abort(); }
+    this.hw = null;
     this.stopPolling();
     this.stopWatch();
     this.destroyView();

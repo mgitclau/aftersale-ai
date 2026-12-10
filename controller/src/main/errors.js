@@ -46,6 +46,9 @@ const HW_LOCAL = {
 function hwinfoError(r) {
   if (r && r.error) return HW_LOCAL[r.error] || ('傳送中連線中斷（' + r.error + '），請再傳一次');
   const code = r && r.json && r.json.error;
+  const msg = r && r.json && typeof r.json.message === 'string' ? r.json.message.trim().slice(0, 120) : '';
+  // The controlled side's own text is the more precise one for 位置 (e.g. 目標資料夾已存在且裡面有其他檔案).
+  if (code === 'bad_dest' && msg) return `客戶電腦拒絕這個位置：${msg}。請到系統設定修改`;
   if (code && HW_ERR[code]) return HW_ERR[code];
   if (r && (r.status === 404 || r.status === 405)) return HW_ERR.not_found;
   return apiError(r, '傳送 HWiNFO');

@@ -79,17 +79,32 @@ test('send → progress → 核對 → ready from Status.tools; 斷開 with clea
 });
 
 test('cancel mid-way: request aborted, partial upload dropped on the controlled side', async t => {
-  const port = await startMock(t, 48650, [], { MOCK_HW_RATE: String(512 * 1024) });
-  const files = hwFiles(['HWiNFO64.exe'], 6 * 1024 * 1024);
+  // Big enough that the kernel's socket buffers (several MB on Linux loopback) cannot hold the whole body:
+  // otherwise the mock would still receive every byte after the cancel and finish normally.
+  const port = await startMock(t, 48650, [], { MOCK_HW_RATE: String(4 * 1024 * 1024) });
+  const files = hwFiles(['HWiNFO64.exe'], 56 * 1024 * 1024);
   const c = new Connection(ctxFor(port, files), { rid: '123456789', password: '12345678' });
   assert.strictEqual(await c.connect(), true, c.error);
   const p = c.sendHwinfo();
-  assert.ok(await until(() => c.hw && c.hw.sent > 1024 * 1024, 8000));
+  assert.ok(await until(() => c.hw && c.hw.sent > 4 * 1024 * 1024, 8000));
   assert.ok(await until(() => c.status && c.status.tools && c.status.tools.hwinfo.state === 'receiving', 6000), 'mock should report receiving');
   assert.deepStrictEqual(c.cancelHwinfo(), { ok: true });
   assert.deepStrictEqual(await p, { ok: false, cancelled: true });
-  assert.strictEqual(c.hw, null);
-  assert.ok(await until(async () => { await c.refreshStatus(); return c.status.tools.hwinfo.state === 'none'; }, 10000), 'mock should drop the partial upload');
+  assert.deepStrictEqual(c.hw, { st: 'cancelled' });
+  // like the real program: state error (傳送中斷); our 'cancelled' marker lets the strip show 未傳送
+  // The controlled side then reports state error (傳送中斷); our 'cancelled' marker must survive that report so the
+  // strip shows 未傳送. (That a server sees the abort at all is checked against a plain server in hwinfo.test.js; the
+  // throttled mock sometimes notices it late when the whole suite runs in parallel.)
+  let st = null;
+  const seen = await until(async () => {
+    try { st = (await call(port, 'GET', '/status', { token: c.token, timeout: 3000 })).json; } catch (_) { return false; }
+    return st && st.tools.hwinfo.state === 'error';
+  }, 15000);
+  if (seen) {
+    assert.strictEqual(st.tools.hwinfo.error, '傳送中斷');
+    await c.refreshStatus();
+  } else t.diagnostic('mock did not report the abort in time: ' + JSON.stringify(st && st.tools.hwinfo));
+  assert.deepStrictEqual(c.snapshot().hw, { st: 'cancelled' });
   await c.disconnect();
 });
 

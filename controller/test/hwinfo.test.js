@@ -166,6 +166,8 @@ test('upload: cleanup off header, early error answer, abort mid-way, stall, miss
 test('upload error codes become zh-Hant text', () => {
   const m = (status, error) => hwinfoError({ status, json: error ? { error } : null });
   assert.match(m(400, 'bad_dest'), /不能是磁碟根目錄/);
+  assert.strictEqual(hwinfoError({ status: 400, json: { error: 'bad_dest', message: '目標資料夾已存在且裡面有其他檔案，請換一個新的資料夾' } }),
+    '客戶電腦拒絕這個位置：目標資料夾已存在且裡面有其他檔案，請換一個新的資料夾。請到系統設定修改');
   assert.match(m(400, 'bad_key'), /授權檔/);
   assert.match(m(413, 'body_too_large'), /64 MB/);
   assert.match(m(422, 'hash_mismatch'), /SHA256/);

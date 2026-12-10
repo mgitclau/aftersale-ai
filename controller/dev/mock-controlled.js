@@ -286,9 +286,12 @@ function hwinfoUpload(req, res) {
     got += d.length; h.update(d); out.write(d);
     req.pause(); setTimeout(() => req.resume(), Math.round(d.length / HW_RATE * 1000));
   });
-  const aborted = () => { if (done) return; done = true; out.destroy(); drop(); hwUp = null; Object.assign(hwinfo, { state: 'none' }); log(`hwinfo: client aborted after ${got} bytes, partial files deleted`); };
+  const prev = { ...hwinfo };
+  // like the real program (tools.rs Receiving::finish): an abort leaves the previous install, or state error
+  const aborted = () => { if (done) return; done = true; out.destroy(); drop(); hwUp = null; Object.assign(hwinfo, prev, { state: prev.state === 'ready' ? 'ready' : 'error', error: '傳送中斷' }); log(`hwinfo: client aborted after ${got} bytes, partial files deleted`); };
   req.on('aborted', aborted);
   req.on('close', () => { if (!req.complete) aborted(); });
+  req.socket.on('close', () => { if (!req.complete) aborted(); });
   req.on('end', () => {
     if (done) return; done = true; hwUp = null;
     out.end(() => {
