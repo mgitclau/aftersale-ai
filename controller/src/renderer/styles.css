@@ -407,3 +407,33 @@ body{overflow:hidden}
 .badge-dev{font-size:10px;color:#ffd99f;border:1px solid #7a5a26;border-radius:6px;padding:0 6px;margin-left:6px}
 .toast.warn{border-color:#a07a33;background:#3a2c14}
 .modal-body p.lead{margin:0 0 6px}
+/* 3.4.0 (Demo v7): model provider presets, HWiNFO card and 電腦狀態 strip */
+.prov{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.prov button{border:1px solid #33465f;background:#0f1724;color:#c9d6e5;border-radius:8px;padding:7px 14px;font-weight:600}
+.prov button:hover{background:#18263a}
+.prov button.on{background:#1d3150;border-color:#4b8fe0;color:#fff;box-shadow:inset 0 -2px var(--blue)}
+.mfacts{display:flex;flex-wrap:wrap;gap:4px 14px;background:#111a27;border:1px solid #223146;border-radius:9px;padding:8px 11px;font-size:12px;color:#a9bbcf}
+.mfacts b{color:#e3ecf7;font-weight:600}.mfacts b.ok{color:#89efc6}.mfacts b.warn{color:#ffd99f}
+.mfacts .mono{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.field label .lab-link{float:right;color:#7fb6ff;font-size:12px;text-decoration:none}
+.field label .lab-link:hover{text-decoration:underline}
+.ver.ver2{grid-template-columns:1fr 1fr}
+.upd.warn{background:#3a2c14;color:#ffd99f}
+.hw-files{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.hw-file{background:#111a27;border:1px solid #223146;border-radius:9px;padding:10px 11px;display:flex;flex-direction:column;gap:4px;min-width:0}
+.hw-file.unset{border-style:dashed}
+.hw-file small{color:var(--muted);font-size:11px}
+.hw-file b{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hw-file b.none{color:#7d90a8;font-weight:400}
+.hw-file .meta{color:#8ea2ba;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hw-file .acts{display:flex;gap:6px;margin-top:4px}
+.hw-note{background:#141d2b;border:1px solid #2a3a50;border-radius:9px;padding:9px 12px;font-size:12px;color:#a9bbcf;line-height:1.7;margin-top:12px}
+.hw-strip{margin:8px 12px 2px;background:#111a27;border:1px solid #2c3d57;border-radius:9px;padding:7px 9px;font-size:12px;color:#b9c8d9;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+.hw-strip b{font-weight:600;color:#e3ecf7}
+.hw-strip .t{flex:1;min-width:120px;line-height:1.45}
+.hw-strip .t small{display:block;color:var(--muted);font-size:11px}
+.hw-strip .btn.small{padding:3px 9px}
+.hw-strip .prog{flex-basis:100%;height:4px;background:#223146;border-radius:99px;overflow:hidden}
+.hw-strip .prog i{display:block;height:100%;background:var(--blue);transition:width .25s}
+.hw-strip .path{flex-basis:100%;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hw-strip.ok{border-color:#23694e}.hw-strip.warn{border-color:#7a5a26}

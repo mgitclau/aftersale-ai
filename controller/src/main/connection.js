@@ -7,7 +7,8 @@ const netSock = require('net');
 const { WebContentsView, BrowserWindow, session: electronSession, shell } = require('electron');
 const { call, findFreePort } = require('./net');
 const rdConfig = require('./rustdesk/config');
-const { apiError } = require('./errors');
+const { apiError, hwinfoError } = require('./errors');
+const { uploadHwinfo } = require('./hwinfo');
 
 const STEPS = ['建立 Agent 通道（RustDesk 隧道）', '開始遠端協助', '開啟遠端畫面', '送出模型 API 與設定'];
 const PORT_BASE = 47400;
@@ -89,6 +90,8 @@ class Connection extends EventEmitter {
     this.updating = null;
     this.layout = null;
     this.popouts = new Set();
+    this.hw = null; // our own HWiNFO upload: { st: sending | verifying | done | error, sent, total, error, at, … }
+    this.hwUpload = null;
   }
 
   log(m) { this.ctx.log(`[${this.rid}] ${m}`); }
@@ -106,7 +109,8 @@ class Connection extends EventEmitter {
       remote: { state: this.remote.state, error: this.remote.error },
       view: { state: this.viewState, error: this.viewError },
       oc: { running: this.oc.active.length > 0, pending: this.oc.pending },
-      updating: this.updating
+      updating: this.updating,
+      hw: this.hw
     };
   }
 
@@ -292,6 +296,76 @@ class Connection extends EventEmitter {
     }
   }
 
+  // ---------- 傳送 HWiNFO (spec 3.4.0 §3.1/§3.2) ----------
+  // Streams the zip through the tunnel; the key travels base64-encoded in a header. The truth afterwards is
+  // Status.tools.hwinfo; while sending, the strip shows our own byte progress.
+  async sendHwinfo() {
+    if (this.state !== 'connected' || !this.token) return { ok: false, message: '未連線' };
+    if (this.hwUpload) return { ok: false, message: '正在傳送中' };
+    if (this.status && !this.status.tools) return { ok: false, message: '客戶的被控端程式版本太舊，不支援傳送 HWiNFO' };
+    const f = this.ctx.hwinfoFiles();
+    if (!f.ok) return f;
+    this.hw = { st: 'sending', sent: f.key.size, total: f.zip.size + f.key.size, started: Date.now() };
+    this.changed();
+    let last = 0;
+    let up = null;
+    up = uploadHwinfo({
+      port: this.port, token: this.token, zipFile: f.zip.file, zipSize: f.zip.size, zipSha256: f.zip.sha256,
+      keyFile: f.key.file, keySha256: f.key.sha256, dest: f.dest, cleanup: f.cleanup,
+      stallMs: this.ctx.hwStallMs, responseMs: this.ctx.hwResponseMs
+    }, p => {
+      if (!up || !this.hw || this.hwUpload !== up) return;
+      if (p.sent !== this.hw.sent) this.hwMovedAt = Date.now();
+      this.hw.sent = p.sent; this.hw.total = p.total;
+      const phase = p.phase === 'verifying' ? 'verifying' : 'sending';
+      const now = Date.now();
+      if (phase !== this.hw.st || now - last > 250) { this.hw.st = phase; last = now; this.changed(); }
+    });
+    this.hwUpload = up;
+    this.hwMovedAt = Date.now();
+    this.log(`hwinfo: sending ${f.zip.size} bytes to ${f.dest} (cleanup ${f.cleanup ? 'on' : 'off'})`);
+    const r = await up.done;
+    if (this.hwUpload !== up) return { ok: false, cancelled: true };
+    this.hwUpload = null;
+    if (r.aborted) {
+      this.log('hwinfo: cancelled');
+      this.hw = null; this.changed();
+      return { ok: false, cancelled: true };
+    }
+    if (r.status === 200 && r.json && r.json.ok !== false) {
+      this.log(`hwinfo: ready ${r.json.version || ''} in ${Math.round((Date.now() - this.hw.started) / 1000)} s`);
+      this.hw = { st: 'done', at: new Date().toISOString(), version: r.json.version || null, exe: r.json.exe || null, dir: r.json.dir || null };
+      this.changed();
+      this.refreshStatus();
+      return { ok: true, version: r.json.version || null };
+    }
+    const message = hwinfoError(r);
+    this.log('hwinfo: failed ' + (r.status || '') + ' ' + ((r.json && r.json.error) || r.error || ''));
+    if (r.status === 401) { this.lost(MSG.ended); return { ok: false, message }; }
+    this.hw = { st: 'error', error: message, at: new Date().toISOString() };
+    this.changed();
+    return { ok: false, message };
+  }
+
+  cancelHwinfo() {
+    const up = this.hwUpload;
+    if (!up) return { ok: false };
+    this.hwUpload = null;
+    up.abort();
+    this.hw = null;
+    this.changed();
+    return { ok: true };
+  }
+
+  // One extra /status right away (after an upload) instead of waiting for the next heartbeat.
+  async refreshStatus() {
+    if (this.state !== 'connected') return;
+    try {
+      const r = await this.api('GET', '/status', undefined, 6000);
+      if (this.state === 'connected' && r.status === 200 && r.json) this.onStatus(r.json);
+    } catch (_) {}
+  }
+
   // ---------- status polling (heartbeat) ----------
   startPolling() {
     this.stopPolling();
@@ -313,8 +387,11 @@ class Connection extends EventEmitter {
       } catch (e) {
         if (this.state !== 'connected') return;
         const k = errKind(e);
-        this.fails++;
-        this.log('status failed (' + this.fails + ', ' + k + '): ' + e.message);
+        // 3.4.0: a HWiNFO upload can fill a slow relay so that /status times out; bytes still moving prove the
+        // tunnel is alive, so such timeouts do not count towards the 3 strikes.
+        const busy = k === 'timeout' && this.hwUpload && Date.now() - (this.hwMovedAt || 0) < 15000;
+        if (!busy) this.fails++;
+        this.log('status failed (' + this.fails + ', ' + k + (busy ? ', upload running' : '') + '): ' + e.message);
         // Refused / reset = the tunnel port or the forwarded connection was closed: the customer pressed 斷開 or closed
         // the program. Only plain timeouts keep the 3-strikes rule (BUG-1).
         if ((k === 'refused' || k === 'reset') && !this.held()) { this.lost(MSG.gone); return; }
@@ -431,6 +508,9 @@ class Connection extends EventEmitter {
     const prev = this.status;
     this.status = st;
     this.statusAt = Date.now();
+    // Our 'done' / 'error' marker gives way to the controlled side's own report once it has one.
+    const h = st && st.tools && st.tools.hwinfo;
+    if (this.hw && !this.hwUpload && h && ((this.hw.st === 'done' && h.state !== 'receiving' && h.state !== 'none') || (this.hw.st === 'error' && h.state === 'ready'))) this.hw = null;
     const a = st.agent || {};
     if (this.updating && a.version === this.updating && a.state === 'running') this.updating = null;
     if (this.updating && a.state === 'error') this.updating = null;
@@ -661,6 +741,7 @@ class Connection extends EventEmitter {
 
   // ---------- disconnect / lost ----------
   async teardown({ closeSession }) {
+    if (this.hwUpload) { const up = this.hwUpload; this.hwUpload = null; up.abort(); this.hw = null; }
     this.stopPolling();
     this.stopWatch();
     this.destroyView();

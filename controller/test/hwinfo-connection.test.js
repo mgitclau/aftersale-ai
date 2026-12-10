@@ -1,0 +1,124 @@
+'use strict';
+// 傳送 HWiNFO end to end: Connection (Electron stubbed) → dev/mock-controlled.js (Status.tools, PUT /tools/hwinfo).
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const Module = require('module');
+const { spawn } = require('child_process');
+const { findFreePort, call } = require('../src/main/net');
+const { makeZip } = require('./zip-helper');
+
+const origLoad = Module._load;
+Module._load = function (req, ...rest) {
+  if (req !== 'electron') return origLoad.call(this, req, ...rest);
+  return { WebContentsView: class {}, BrowserWindow: class {}, session: { fromPartition: () => ({}) }, shell: {} };
+};
+const { Connection } = require('../src/main/connection');
+
+const until = async (fn, ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (await fn()) return true; await new Promise(r => setTimeout(r, 50)); } return false; };
+const sha = b => crypto.createHash('sha256').update(b).digest('hex');
+
+async function startMock(t, from, args, env) {
+  const port = await findFreePort(from, []);
+  const mock = spawn(process.execPath, [path.join(__dirname, '..', 'dev', 'mock-controlled.js'), '--port', String(port), ...(args || [])], { stdio: 'ignore', env: { ...process.env, ...(env || {}) } });
+  t.after(() => mock.kill());
+  await until(async () => { try { return (await call(port, 'GET', '/info', { timeout: 500 })).status === 200; } catch (_) { return false; } }, 5000);
+  return port;
+}
+function hwFiles(exes, size) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'as-hwc-'));
+  const files = {};
+  for (const e of exes) files[e] = crypto.randomBytes(size || 1024);
+  const zip = makeZip(files);
+  const key = Buffer.from('HWiNFO-KEY-TEST');
+  fs.writeFileSync(path.join(d, 'hwinfo.zip'), zip); fs.writeFileSync(path.join(d, 'license.key'), key);
+  return {
+    ok: true, dest: '%LOCALAPPDATA%\\AfterSale\\tools\\HWiNFO', cleanup: true,
+    zip: { name: 'hwi_860.zip', size: zip.length, sha256: sha(zip), file: path.join(d, 'hwinfo.zip') },
+    key: { name: 'k.txt', size: key.length, sha256: sha(key), file: path.join(d, 'license.key') }
+  };
+}
+function ctxFor(port, files) {
+  return {
+    store: { logConnectionStart: () => 'c1', logConnectionEnd: () => {} },
+    rustdesk: null, direct: () => port, log: () => {}, controllerVersion: '3.4.0',
+    win: { contentView: { addChildView: () => {}, removeChildView: () => {} } },
+    staffName: () => '小陳', serverConfig: () => ({}), targetVersion: () => '2.4.3', embedMode: () => 'child',
+    agentConfig: () => null, hwinfoFiles: () => files,
+    usedPorts: () => [], otherTunnels: () => [], hwndInUse: () => false, contextMenu: () => {}, relayout: () => {},
+    onStatus: () => {}, onPending: () => {}, toPhysical: r => r, parentHwnd: () => 0
+  };
+}
+
+test('send → progress → 核對 → ready from Status.tools; 斷開 with cleanup deletes it', async t => {
+  const port = await startMock(t, 48600, [], { MOCK_HW_RATE: String(2 * 1024 * 1024) });
+  const files = hwFiles(['HWiNFO64.exe', 'HWiNFO_ARM64.exe'], 1536 * 1024);
+  const c = new Connection(ctxFor(port, files), { rid: '123456789', password: '12345678' });
+  const seen = new Set();
+  c.on('changed', s => { if (s.hw) seen.add(s.hw.st); });
+  assert.strictEqual(await c.connect(), true, c.error);
+  assert.ok(await until(() => c.status && c.status.tools, 3000));
+  assert.strictEqual(c.status.tools.hwinfo.state, 'none');
+  const r = await c.sendHwinfo();
+  assert.deepStrictEqual(r, { ok: true, version: '8.60-6120' });
+  assert.ok(seen.has('sending') && seen.has('verifying') && seen.has('done'), [...seen].join());
+  assert.ok(await until(() => c.status.tools.hwinfo.state === 'ready', 3000));
+  assert.strictEqual(c.hw, null, 'own marker gives way to Status.tools');
+  assert.strictEqual(c.status.tools.hwinfo.exe, 'C:\\Users\\mock\\AppData\\Local\\AfterSale\\tools\\HWiNFO\\HWiNFO64.exe');
+  assert.strictEqual(c.status.tools.hwinfo.cleanup, true);
+  await c.disconnect();
+  // reconnect: the mock deleted it at session end
+  const c2 = new Connection(ctxFor(port, files), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c2.connect(), true);
+  assert.ok(await until(() => c2.status && c2.status.tools, 3000));
+  assert.strictEqual(c2.status.tools.hwinfo.state, 'none');
+  await c2.disconnect();
+});
+
+test('cancel mid-way: request aborted, partial upload dropped on the controlled side', async t => {
+  const port = await startMock(t, 48650, [], { MOCK_HW_RATE: String(512 * 1024) });
+  const files = hwFiles(['HWiNFO64.exe'], 6 * 1024 * 1024);
+  const c = new Connection(ctxFor(port, files), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), true, c.error);
+  const p = c.sendHwinfo();
+  assert.ok(await until(() => c.hw && c.hw.sent > 1024 * 1024, 8000));
+  assert.ok(await until(() => c.status && c.status.tools && c.status.tools.hwinfo.state === 'receiving', 6000), 'mock should report receiving');
+  assert.deepStrictEqual(c.cancelHwinfo(), { ok: true });
+  assert.deepStrictEqual(await p, { ok: false, cancelled: true });
+  assert.strictEqual(c.hw, null);
+  assert.ok(await until(async () => { await c.refreshStatus(); return c.status.tools.hwinfo.state === 'none'; }, 10000), 'mock should drop the partial upload');
+  await c.disconnect();
+});
+
+test('errors: zip without the exe for the arch; controlled program without tools (3.3.x)', async t => {
+  const port = await startMock(t, 48700, ['--arch', 'arm64']);
+  const c = new Connection(ctxFor(port, hwFiles(['HWiNFO64.exe'])), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), true, c.error);
+  const r = await c.sendHwinfo();
+  assert.strictEqual(r.ok, false);
+  assert.match(r.message, /HWiNFO_ARM64\.exe/);
+  assert.strictEqual(c.hw.st, 'error');
+  await c.disconnect();
+
+  const old = await startMock(t, 48750, ['--old']);
+  const o = new Connection(ctxFor(old, hwFiles(['HWiNFO64.exe'])), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await o.connect(), true, o.error);
+  assert.ok(await until(() => o.status, 3000));
+  assert.strictEqual(o.status.tools, undefined);
+  const r2 = await o.sendHwinfo();
+  assert.deepStrictEqual(r2, { ok: false, message: '客戶的被控端程式版本太舊，不支援傳送 HWiNFO' });
+  await o.disconnect();
+});
+
+test('bad_dest from the controlled side is answered before the body is sent', async t => {
+  const port = await startMock(t, 48800, [], { MOCK_HW_FAIL: 'bad_dest' });
+  const c = new Connection(ctxFor(port, hwFiles(['HWiNFO64.exe'], 4 * 1024 * 1024)), { rid: '123456789', password: '12345678' });
+  assert.strictEqual(await c.connect(), true, c.error);
+  const r = await c.sendHwinfo();
+  assert.strictEqual(r.ok, false);
+  assert.match(r.message, /不能是磁碟根目錄/);
+  await c.disconnect();
+});

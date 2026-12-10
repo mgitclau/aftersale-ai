@@ -117,3 +117,21 @@ test('Defender exclusions, reading state and enabling BitLocker still ask or pas
   for (const c of ['Get-Service WinDefend', 'sc query WinDefend', 'Get-MpComputerStatus', 'manage-bde -status', 'Get-BitLockerVolume', 'Get-NetFirewallProfile', 'Start-Service WinDefend'])
     assert.ok(['allow', 'ask'].includes(act(c)) && act(c) !== 'deny', c);
 });
+
+test('3.4.0: built-in 壓力測試 rule (stress-run.ps1) asks the staff', () => {
+  const e = d.ENTRIES.find(x => x.id === 'x09');
+  assert.ok(e);
+  assert.strictEqual(e.category, '壓力測試');
+  assert.strictEqual(d.defaultActionFor(e), 'ask');
+  assert.deepStrictEqual(e.patterns, ['*stress-run.ps1*']);
+  assert.match(e.effect, /客戶電腦會變慢、風扇變大聲，SSD 測試會寫入大量資料/);
+  const cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\amy\\AppData\\Local\\AfterSale\\components\\stress\\1-x64\\stress-run.ps1 -Seconds 600 -Tests cpu,ram,ssd -HwinfoDir "C:\\Users\\amy\\AppData\\Local\\AfterSale\\tools\\HWiNFO"';
+  assert.strictEqual(act(cmd), 'ask');
+  // also when 看不懂的命令一律詢問 is off, and in a quoted path
+  assert.strictEqual(d.evaluate(d.buildDangerRules({ unknownAsk: false }), cmd, 'allow'), 'ask');
+  assert.strictEqual(d.evaluate(d.buildDangerRules({ unknownAsk: false }), '& "C:\\x y\\Stress-Run.ps1" -Seconds 60', 'allow'), 'ask');
+  // staff can switch it to 直接拒絕
+  assert.strictEqual(d.evaluate(d.buildDangerRules({ overrides: { x09: 'deny' } }), cmd, 'allow'), 'deny');
+  // reading the progress file / stopping early is not the stress run itself
+  assert.strictEqual(d.evaluate(d.buildDangerRules({ unknownAsk: false }), 'Get-Content $env:TEMP\\AfterSaleStress\\progress.json', 'allow'), 'allow');
+});

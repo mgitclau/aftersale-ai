@@ -230,6 +230,11 @@ const EXTRA = [
     defaultAction: 'deny',
     patterns: any(['Disable-BitLocker', 'Suspend-BitLocker'])
       .concat(exe('manage-bde', '-off*'), exe('manage-bde', '* -off*'), exe('manage-bde', '*-protectors*-disable*'), exe('manage-bde', '*-pause*')) },
+  // 3.4.0 (spec §4.5): the stress test bundle's entry script. The agent runs it as
+  // `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <dir>\stress-run.ps1 -Seconds … -Tests …`.
+  { id: 'x09', command: '壓力測試（stress-run.ps1）', shell: 'PowerShell', category: '壓力測試', risk: '高',
+    effect: '客戶電腦會變慢、風扇變大聲，SSD 測試會寫入大量資料。',
+    patterns: ['*stress-run.ps1*'] }
 ];
 
 // "看不懂的命令一律詢問" (PRD 6.1: encoded, dynamically built, or script-file commands).

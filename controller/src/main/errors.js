@@ -24,5 +24,31 @@ function apiError(r, what) {
   return j.message && base ? `${msg}（${j.message}）` : msg;
 }
 
+// PUT /tools/hwinfo (spec 3.4.0 §3.2) → what the 電腦狀態 strip shows.
+const HW_ERR = {
+  bad_dest: '客戶電腦拒絕這個位置：必須是本機的完整路徑，不能是磁碟根目錄、Windows 或 Program Files。請到系統設定修改',
+  bad_key: '客戶電腦讀不懂授權檔，請到系統設定重新選擇 HWiNFO 授權檔',
+  no_session: '這次協助已結束，請重新連線',
+  body_too_large: '檔案太大，客戶電腦拒絕（上限 64 MB）',
+  hash_mismatch: '傳送途中檔案損壞（SHA256 不相符），請再傳一次',
+  bad_zip: '客戶電腦打不開這個 zip，請確認選的是 HWiNFO 官方免安裝 zip',
+  no_exe_for_arch: 'zip 裡沒有客戶電腦用的版本（x64 電腦要 HWiNFO64.exe，ARM 電腦要 HWiNFO_ARM64.exe）',
+  not_found: '客戶的被控端程式版本太舊，不支援傳送 HWiNFO',
+  method_not_allowed: '客戶的被控端程式版本太舊，不支援傳送 HWiNFO'
+};
+const HW_LOCAL = {
+  local_files: '控制端這邊的 HWiNFO 檔案不見了或被改過，請到系統設定重新選擇',
+  stalled: '傳送停住了（60 秒沒有進度），請檢查連線後再傳一次',
+  timeout: '客戶電腦太久沒有回應，請再傳一次',
+  reset: '傳送中連線中斷，請再傳一次',
+  read: '讀不到控制端這邊的 zip，請到系統設定重新選擇'
+};
+function hwinfoError(r) {
+  if (r && r.error) return HW_LOCAL[r.error] || ('傳送中連線中斷（' + r.error + '），請再傳一次');
+  const code = r && r.json && r.json.error;
+  if (code && HW_ERR[code]) return HW_ERR[code];
+  if (r && (r.status === 404 || r.status === 405)) return HW_ERR.not_found;
+  return apiError(r, '傳送 HWiNFO');
+}
 
-module.exports = { apiError, AGENT_STATE_TXT };
+module.exports = { apiError, hwinfoError, AGENT_STATE_TXT };

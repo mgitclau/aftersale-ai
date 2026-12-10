@@ -12,8 +12,12 @@ UI = the product owner's Demo v5 (`v3.2/Windows售后AI控制中心_远程连接
 | `src/main/rustdesk/manager.js` | Runs the bundled RustDesk (`--port-forward/--connect/--file-transfer --password`), finds its windows, hides the port-forward window, embeds the remote-desktop window |
 | `src/main/rustdesk/win32.js` | koffi bindings (user32/gdi32) |
 | `src/main/rustdesk/config.js`, `toml.js` | Merge-only edits of `RustDesk2.toml`, `RustDesk_local.toml`, `peers/<ID>.toml` (contract §6) |
-| `src/main/store.js` | JSON files in `%APPDATA%\AfterSaleController` (settings, customers, templates, log); model API key encrypted with `safeStorage` |
+| `src/main/store.js` | JSON files in `%APPDATA%\AfterSaleController` (settings, customers, templates, log); model API keys (one per provider, 3.4.0) encrypted with `safeStorage`; 3.3.1 settings migrated once (old file kept as `settings-3.3.1.json`); HWiNFO zip + key copies in `hwinfo\` |
 | `src/main/net.js` | `/__as/v1` client, free-port search, 測試連線 (real minimal model call) |
+| `src/shared/providers.json`, `providers.js` | 3.4.0 model provider presets (DeepSeek / Kimi / MiniMax / GLM / 自訂; research `model-providers.md` §8): regions, models, list parsers, merge, migration, resolved `AgentConfig.model` |
+| `src/main/models.js` | 取得模型清單 (`GET <listModels.url>`, Bearer, 10 s) — main process only, the key never reaches the renderer |
+| `src/main/agentconfig.js` | Builds the `AgentConfig` (contract §3; 3.4.0: `model.context / maxOutput / reasoningField`, `tools.hwinfoDir`) |
+| `src/main/hwinfo.js` | 傳送 HWiNFO: 位置 check, zip central-directory check, local copy + SHA256, streamed `PUT /tools/hwinfo` (`Expect: 100-continue`, progress, abort) |
 | `src/shared/danger.js` | Danger list: demo rows (`danger-source.json`) → OpenCode wildcard patterns incl. aliases / `cmd /c` / full paths |
 | `src/shared/ids.js`, `templates.js`, `ops.js` | ID rules, default templates/rules, 運營管理 numbers |
 | `src/renderer/` | The UI (Demo v5 CSS + event-delegated JS, strict CSP) |
@@ -29,6 +33,8 @@ AS_DEV_DIRECT=1 npm start                   # connects straight to 127.0.0.1:473
 npm test
 ```
 `AS_DEV_PEERS=111111111=47321,222222222=47322` maps IDs to several mocks; `AS_USER_DATA=<dir>` uses a throw-away profile.
+Mock flags (3.4.0): `--old` (a 3.3.x controlled program: no `Status.tools`, no HWiNFO route), `--no-admin`, `--arch arm64`;
+`MOCK_HW_RATE=<bytes/s>` slows the HWiNFO upload, `MOCK_HW_FAIL=<error code>` answers that error.
 
 ## How the RustDesk remote window is attached (VM-verified, Windows 11 ARM64)
 

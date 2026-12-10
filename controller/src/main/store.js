@@ -1,15 +1,21 @@
 'use strict';
 // Local storage: JSON files under app.getPath('userData') (PRD 3.5 "資料存在控制端本機").
-// The model API key is encrypted with Electron safeStorage (DPAPI on Windows); passwords are never stored.
+// Model API keys (one per provider, 3.4.0) are encrypted with Electron safeStorage (DPAPI on Windows);
+// passwords are never stored. HWiNFO zip + key file copies live in <userData>/hwinfo/ (3.4.0).
 
 const fs = require('fs');
 const path = require('path');
-const { DEFAULT_TEMPLATES, DEFAULT_RULES, cleanTemplates, MAX_TPL } = require('../shared/templates');
+const { DEFAULT_TEMPLATES, DEFAULT_RULES, cleanTemplates, migrateTemplates, TEMPLATE_MIGRATIONS, MAX_TPL } = require('../shared/templates');
 const { ACTIONS } = require('../shared/danger');
+const P = require('../shared/providers');
+const HW = require('./hwinfo');
+
+const DEFAULT_HWINFO = () => ({ zip: null, key: null, dest: HW.DEST_DEFAULT, cleanup: true });
 
 const DEFAULT_SETTINGS = () => ({
   staffName: '',
-  model: { format: 'openai', baseUrl: '', model: '', vision: false, apiKeyEnc: null },
+  model: P.defaultModelSettings(),
+  hwinfo: DEFAULT_HWINFO(),
   rules: DEFAULT_RULES,
   danger: { overrides: {}, custom: [], unknownAsk: true },
   defaultAction: 'allow',
@@ -26,11 +32,24 @@ class Store {
     this.crypto = crypto || null;
     fs.mkdirSync(dir, { recursive: true });
     this.settings = this._loadSettings();
+    if (this._migratedModel) {
+      // 3.3.1 → 3.4.0: keep the old file once, then write the new shape.
+      try { if (!fs.existsSync(this._file('settings-3.3.1.json'))) fs.copyFileSync(this._file('settings.json'), this._file('settings-3.3.1.json')); } catch (_) {}
+      this.saveSettings();
+    }
     this.customers = this._load('customers.json', {}) || {};
     if (typeof this.customers !== 'object' || Array.isArray(this.customers)) this.customers = {};
     const tpl = this._load('templates.json', null);
-    this.templates = (tpl && cleanTemplates(tpl.list)) || DEFAULT_TEMPLATES.map(t => ({ ...t }));
+    const list = tpl && cleanTemplates(tpl.list);
+    this.templates = list || DEFAULT_TEMPLATES.map(t => ({ ...t }));
     this.usage = (tpl && tpl.usage && typeof tpl.usage === 'object') ? tpl.usage : {};
+    // One-time template changes for existing users (3.4.0: append t15, fix t10/t11). A fresh list already has them.
+    this.tplMigrations = list ? (Array.isArray(tpl.migrations) ? tpl.migrations.filter(x => typeof x === 'string') : []) : TEMPLATE_MIGRATIONS.slice();
+    if (list) {
+      const m = migrateTemplates(this.templates, this.tplMigrations);
+      this.templates = m.list; this.tplMigrations = m.done;
+      if (m.changed) this._saveTemplates();
+    }
     const log = this._load('log.json', null);
     this.log = { connections: [], records: [] };
     if (log && Array.isArray(log.connections)) this.log.connections = log.connections;
@@ -64,13 +83,14 @@ class Store {
     const s = this._load('settings.json', null);
     if (!s || typeof s !== 'object') return d;
     const out = { ...d, ...s };
-    out.model = { ...d.model, ...(s.model || {}) };
+    this._migratedModel = P.isLegacy(s.model);
+    out.model = P.normalizeSettings(this._migratedModel ? P.migrateLegacy(s.model) : s.model);
+    out.hwinfo = this._loadHwinfo(s.hwinfo);
     out.danger = { ...d.danger, ...(s.danger || {}) };
     if (!out.danger.overrides || typeof out.danger.overrides !== 'object') out.danger.overrides = {};
     if (!Array.isArray(out.danger.custom)) out.danger.custom = [];
     out.rustdesk = { ...d.rustdesk, ...(s.rustdesk || {}) };
     out.rustdesk.custom = { ...d.rustdesk.custom, ...((s.rustdesk && s.rustdesk.custom) || {}) };
-    if (!['openai', 'anthropic'].includes(out.model.format)) out.model.format = 'openai';
     if (!['allow', 'ask'].includes(out.defaultAction)) out.defaultAction = 'allow';
     if (typeof out.rules !== 'string') out.rules = DEFAULT_RULES;
     return out;
@@ -88,50 +108,103 @@ class Store {
     return this.settings.controllerId;
   }
 
-  // ---------- model API ----------
-  // The key is decrypted once at start-up (async safeStorage) and kept in memory; only the encrypted form is on disk.
-  async init() {
-    this._key = '';
-    const enc = this.settings.model.apiKeyEnc;
-    if (!enc) return;
-    try {
-      if (enc.startsWith('plain:')) { this._key = Buffer.from(enc.slice(6), 'base64').toString('utf8'); return; }
-      if (!this.crypto || !(await this.crypto.available())) return;
-      const r = await this.crypto.decrypt(Buffer.from(enc, 'base64'));
-      this._key = typeof r === 'string' ? r : (r && r.result) || '';
-      if (r && r.shouldReEncrypt && this._key) { await this.setApiKey(this._key); this.saveSettings(); }
-    } catch (_) {
-      this._key = '';
+  _loadHwinfo(h) {
+    const d = DEFAULT_HWINFO();
+    if (!h || typeof h !== 'object') return d;
+    const dest = HW.validateDest(h.dest);
+    const out = { ...d, dest: dest.ok ? dest.value : d.dest, cleanup: h.cleanup !== false };
+    for (const kind of ['zip', 'key']) {
+      const f = h[kind];
+      // Only when our copy is still there and has the recorded size.
+      if (f && typeof f === 'object' && typeof f.sha256 === 'string' && /^[0-9a-f]{64}$/.test(f.sha256)) {
+        try { if (fs.statSync(HW.filePath(this.hwinfoDir(), kind)).size === f.size) out[kind] = f; } catch (_) {}
+      }
     }
+    return out;
   }
 
-  getApiKey() { return this._key || ''; }
+  hwinfoDir() { return path.join(this.dir, 'hwinfo'); }
 
-  async setApiKey(key) {
-    this._key = key || '';
-    if (!key) { this.settings.model.apiKeyEnc = null; return { encrypted: true }; }
+  // kind = 'zip' | 'key'; meta from hwinfo.importFile (the copy is already in hwinfoDir()).
+  setHwinfoFile(kind, meta) {
+    this.settings.hwinfo[kind] = meta;
+    this.saveSettings();
+  }
+
+  clearHwinfoFile(kind) {
+    HW.removeFile(this.hwinfoDir(), kind);
+    this.settings.hwinfo[kind] = null;
+    this.saveSettings();
+  }
+
+  // Local paths + metadata for an upload, or a message when something is missing.
+  hwinfoFiles() {
+    const h = this.settings.hwinfo;
+    if (!h.zip && !h.key) return { ok: false, message: '請先到「系統設定」選擇 HWiNFO 官方 zip 和授權檔' };
+    if (!h.zip) return { ok: false, message: '請先到「系統設定」選擇 HWiNFO 官方 zip' };
+    if (!h.key) return { ok: false, message: '請先到「系統設定」選擇 HWiNFO 授權檔' };
+    const dir = this.hwinfoDir();
+    return {
+      ok: true, dest: h.dest, cleanup: h.cleanup !== false,
+      zip: { ...h.zip, file: HW.filePath(dir, 'zip') }, key: { ...h.key, file: HW.filePath(dir, 'key') }
+    };
+  }
+
+  // ---------- model API keys (one per provider) ----------
+  // Keys are decrypted once at start-up (async safeStorage) and kept in memory; only the encrypted form is on disk.
+  async init() {
+    this._keys = {};
+    const encs = this.settings.model.keysEnc || {};
+    let resave = false;
+    for (const [prov, enc] of Object.entries(encs)) {
+      try {
+        if (enc.startsWith('plain:')) { this._keys[prov] = Buffer.from(enc.slice(6), 'base64').toString('utf8'); continue; }
+        if (!this.crypto || !(await this.crypto.available())) continue;
+        const r = await this.crypto.decrypt(Buffer.from(enc, 'base64'));
+        const key = typeof r === 'string' ? r : (r && r.result) || '';
+        if (key) this._keys[prov] = key;
+        if (r && r.shouldReEncrypt && key) { await this.setApiKey(key, prov); resave = true; }
+      } catch (_) { /* unreadable on this machine: treated as not set */ }
+    }
+    if (resave) this.saveSettings();
+  }
+
+  getApiKey(provider) {
+    const p = provider || this.settings.model.provider;
+    return (this._keys && this._keys[p]) || '';
+  }
+
+  async setApiKey(key, provider) {
+    const p = provider || this.settings.model.provider;
+    if (!this._keys) this._keys = {};
+    const k = key || '';
+    if (!k) { delete this._keys[p]; delete this.settings.model.keysEnc[p]; return { encrypted: true }; }
+    this._keys[p] = k;
     if (this.crypto && (await this.crypto.available())) {
-      this.settings.model.apiKeyEnc = Buffer.from(await this.crypto.encrypt(key)).toString('base64');
+      this.settings.model.keysEnc[p] = Buffer.from(await this.crypto.encrypt(k)).toString('base64');
       return { encrypted: true };
     }
     // Only reachable on development machines without an OS keychain.
-    this.settings.model.apiKeyEnc = 'plain:' + Buffer.from(key, 'utf8').toString('base64');
+    this.settings.model.keysEnc[p] = 'plain:' + Buffer.from(k, 'utf8').toString('base64');
     return { encrypted: false };
   }
 
   modelConfigured() {
-    const m = this.settings.model;
-    return !!(m.baseUrl && m.model && this.getApiKey());
+    return !!P.resolveModel(this.settings.model, this.getApiKey());
   }
 
-  // Public view of settings for the renderer: never includes the key itself.
+  // Public view of settings for the renderer: never includes a key itself.
   publicSettings() {
     const s = JSON.parse(JSON.stringify(this.settings));
-    const key = this.getApiKey();
-    delete s.model.apiKeyEnc;
-    s.model.hasKey = !!key;
-    s.model.keyHint = key ? (key.length > 8 ? key.slice(0, 3) + '…' + key.slice(-4) : '已設定') : '';
-    s.model.keyEncrypted = !(this.settings.model.apiKeyEnc || '').startsWith('plain:');
+    const hint = k => (k.length > 8 ? k.slice(0, 3) + '…' + k.slice(-4) : '已設定');
+    s.model.keys = {};
+    for (const p of P.PROVIDERS) {
+      const key = this.getApiKey(p.id);
+      if (key) s.model.keys[p.id] = { hasKey: true, hint: hint(key), encrypted: !(this.settings.model.keysEnc[p.id] || '').startsWith('plain:') };
+    }
+    delete s.model.keysEnc;
+    s.model.hasKey = !!this.getApiKey();
+    s.model.configured = this.modelConfigured();
     return s;
   }
 
@@ -168,7 +241,7 @@ class Store {
     return this.usage[id];
   }
 
-  _saveTemplates() { this._save('templates.json', { list: this.templates, usage: this.usage }); }
+  _saveTemplates() { this._save('templates.json', { list: this.templates, usage: this.usage, migrations: this.tplMigrations }); }
 
   // ---------- operations log (for 運營管理) ----------
   logConnectionStart(rid) {

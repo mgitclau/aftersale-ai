@@ -36,7 +36,8 @@ const S = {
   customers: new Map(), conns: new Map(), templates: [], usage: {}, cats: [], maxTpl: 20, danger: { entries: [], unknown: null },
   openTabs: local.get('openTabs', []), activeId: local.get('activeId', null), page: 'work',
   tplOpen: false, tplQuery: '', big: false, modal: null, connecting: null,
-  clientQuery: '', tplFilter: '全部', riskQuery: '', riskCat: '全部', riskAll: false, riskOpen: new Set(), ops: null
+  clientQuery: '', tplFilter: '全部', riskQuery: '', riskCat: '全部', riskAll: false, riskOpen: new Set(), ops: null,
+  providers: [], stressTools: null, mDraft: null, mListMsg: {}
 };
 
 function cust(rid) { return S.customers.get(rid) || { rid, name: '', device: '', tags: [], memo: '', records: [], remembered: false }; }
@@ -121,7 +122,7 @@ function renderNav() {
   el('sideBottom').innerHTML = `<span class="dot ${live ? '' : 'off'}"></span> <span class="txt">${live ? `${live} 台電腦連線中` : '系統服務執行中'}<br>客服：${esc(staff())}<br><span style="color:#6f839b">RustDesk ${esc((S.manifest && S.manifest.rustdesk) || '')}${S.devDirect ? ' · 開發模式（無 RustDesk）' : ''}</span></span>`;
 }
 ACT.go = p => go(p);
-function go(p) { S.page = p; S.tplOpen = false; if (p === 'ops') loadOps(); renderNav(); renderPage(); }
+function go(p) { S.page = p; S.tplOpen = false; if (p === 'ops') loadOps(); if (p === 'settings') { S.mDraft = null; S.mListMsg = {}; } renderNav(); renderPage(); }
 
 function tabState(rid) {
   const k = conn(rid);
@@ -378,7 +379,7 @@ function statusHTML(rid) {
   const ocVer = st ? ((st.components && st.components.opencode) || (a && a.version)) : last.opencode;
   const mcpVer = st && st.components ? st.components.windowsMcp : null;
   const admin = st ? (st.admin ? '管理員' : '一般權限（無法建立還原點）') : null;
-  return `<div class="card-head"><strong>電腦狀態</strong><span class="src">${on ? '被控端程式回報 · 每 5 秒' : c.lastSeen ? '最後一次回報 · ' + esc(when(c.lastSeen)) : '還沒有回報'}</span></div>${stats}${disks}
+  return `<div class="card-head"><strong>電腦狀態</strong><span class="src">${on ? '被控端程式回報 · 每 5 秒' : c.lastSeen ? '最後一次回報 · ' + esc(when(c.lastSeen)) : '還沒有回報'}</span></div>${stats}${hwStripHTML(rid)}${disks}
   <div class="kv"><div><span>記憶體</span>${mem}</div><div><span>系統</span><span class="wrap" style="color:#b9c8d9">${esc(os)}</span></div><div><span>系統還原點</span><span class="wrap" style="color:#b9c8d9">${esc(rpTxt)}</span></div>${admin ? `<div><span>權限</span>${esc(admin)}</div>` : ''}<div><span>Agent</span><span class="wrap" style="color:#b9c8d9">${esc(agentTxt)}</span></div><div><span>AI 組件</span><b class="vr">${ocVer ? 'OpenCode ' + esc(ocVer) : '未安裝'}${verAction(rid, ocVer)}</b></div>${mcpVer ? `<div><span>畫面操作組件</span>Windows-MCP ${esc(mcpVer)}</div>` : ''}</div>`;
 }
 function verAction(rid, ver) {
@@ -398,6 +399,62 @@ ACT.updateAgent = async rid => {
   const r = await window.as.invoke('conn:agent', { rid, kind: 'update' });
   toast(r.ok ? `${nameOf(rid)} 的電腦正在背景下載 OpenCode ${S.targetVersion}，完成後 Agent 會重新啟動` : '更新失敗：' + (r.message || ''));
 };
+
+/* HWiNFO strip (spec 3.4.0 §3.1): truth = Status.tools.hwinfo; while sending, our own byte progress */
+const fmtMB = b => b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round((b || 0) / 1024)) + ' KB';
+function hwStripHTML(rid) {
+  const k = conn(rid), c = cust(rid);
+  const on = !!(k && k.state === 'connected' && k.status);
+  const box = (cls, t, sub, right, extra) => `<div class="hw-strip ${cls}"><div class="t"><b>HWiNFO</b> ${t}${sub ? `<small>${sub}</small>` : ''}</div>${right || ''}${extra || ''}</div>`;
+  const btn = (act, label, primary) => `<button class="btn small ${primary ? 'primary' : 'ghost'}" data-act="${act}" data-arg="${esc(rid)}">${label}</button>`;
+  if (!on) {
+    if (k && k.state === 'connecting') return '';
+    const st = k && k.status;
+    const last = st ? (st.tools && st.tools.hwinfo) : (c.lastStatus && c.lastStatus.hwinfo);
+    if (!last || !['ready', 'receiving', 'error'].includes(last.state)) return '';
+    if (last.cleanup !== false) return box('', '斷開時已刪除', '客戶電腦上的 HWiNFO 和授權檔已刪除，下次連線要再傳一次');
+    return box('', '留在客戶電腦', '「斷開時刪除」是關閉的' + (last.dir ? ' · ' + esc(last.dir) : ''));
+  }
+  const tools = k.status.tools;
+  if (!tools) return box('', '<span class="upd old">不支援</span>', '被控端版本太舊：客戶的被控端程式要 3.4.0 以上才能接收 HWiNFO');
+  const h = tools.hwinfo || { state: 'none' };
+  const up = k.hw;
+  if (up && (up.st === 'sending' || up.st === 'verifying')) {
+    const p = up.total ? Math.min(100, Math.round(up.sent / up.total * 100)) : 0;
+    const label = up.st === 'verifying' ? '核對 SHA256…' : `傳送中 ${p}%`;
+    const sub = up.st === 'verifying' ? '確認客戶電腦收到的檔案和這裡的一樣' : `${(up.sent / 1048576).toFixed(1)} / ${(up.total / 1048576).toFixed(1)} MB · 程式和授權檔`;
+    return box('', esc(label), esc(sub), btn('hwCancel', '取消'), `<div class="prog"><i style="width:${up.st === 'verifying' ? 100 : p}%"></i></div>`);
+  }
+  const done = up && up.st === 'done';
+  if (h.state === 'ready' || done) {
+    const dir = h.state === 'ready' ? (h.exe || h.dir) : (up.exe || up.dir);
+    const at = h.state === 'ready' ? h.at : up.at;
+    const ver = h.state === 'ready' ? h.version : up.version;
+    const resend = btn('hwSend', '重新傳送');
+    if (k.status.admin === false) return box('warn', '<span class="upd warn">需管理員權限</span>', '已傳送，但被控端是一般權限，讀不到感測器。請客戶在被控端「設定 › 權限檢查」按「以管理員身分重新啟動」', resend);
+    return box('ok', '<span class="upd ok">已就緒</span>', `AI 可以讀溫度、降頻和風扇${ver ? ' · v' + esc(ver) : ''}${at ? ' · ' + esc(clock(at)) + ' 傳送' : ''}`, resend,
+      dir ? `<span class="hint mono path" title="${esc(dir)}">${esc(dir)}</span>` : '');
+  }
+  if (h.state === 'receiving') return box('', '接收中…', '客戶電腦正在接收 HWiNFO');
+  const hw = S.settings.hwinfo || {};
+  const ready = hw.zip && hw.key;
+  const err = up && up.st === 'error' ? up.error : h.state === 'error' ? (h.error || '客戶電腦沒有裝好 HWiNFO') : null;
+  if (err) return box('warn', '<span class="upd warn">傳送失敗</span>', esc(err), ready ? btn('hwSend', '再傳一次', true) : `<button class="btn small" data-act="goHw">前往設定</button>`);
+  if (!ready) return box('', '未設定', hw.key ? '請先在系統設定選擇 HWiNFO 官方 zip' : hw.zip ? '請先在系統設定選擇授權檔' : '請先在系統設定選擇 HWiNFO 官方 zip 和授權檔', `<button class="btn small" data-act="goHw">前往設定</button>`);
+  return box('', '未傳送', '傳到客戶電腦後，AI 能讀到準確的溫度、降頻和風扇', btn('hwSend', '⇪ 傳送 HWiNFO', true));
+}
+ACT.hwSend = async rid => {
+  const r = await window.as.invoke('conn:hwinfo', { rid, kind: 'send' });
+  if (r.ok) {
+    const k = conn(rid);
+    toast(k && k.status && k.status.admin === false ? `已傳到 ${nameOf(rid)} 的電腦。被控端是一般權限，HWiNFO 讀不到感測器，請客戶以管理員身分重新啟動` : `已傳到 ${nameOf(rid)} 的電腦，Agent 可以用 HWiNFO 讀溫度、降頻和風扇了`);
+  } else if (!r.cancelled && r.message) toast(r.message, true);
+};
+ACT.hwCancel = async rid => {
+  const r = await window.as.invoke('conn:hwinfo', { rid, kind: 'cancel' });
+  if (r.ok) toast('已取消，客戶電腦上傳到一半的檔案會自動刪除');
+};
+ACT.goHw = () => { go('settings'); const n = el('hwCard'); if (n) n.scrollIntoView({ block: 'start' }); };
 
 /* notes */
 function notesHTML(rid) { const c = cust(rid); return `<div class="card-head"><strong>標籤與備忘</strong></div><div class="tags" id="tagBox">${tagsHTML(rid)}</div><div class="memo"><textarea id="memo" placeholder="記下這位客戶的注意事項…" data-input="memo">${esc(c.memo)}</textarea><small id="memoState">自動儲存${c.remembered ? '' : ' · 這台電腦沒有被記住，關閉分頁後不保留'}</small></div>`; }
@@ -607,21 +664,199 @@ function opsHTML() {
 }
 
 /* ---------- settings page ---------- */
-const FORMAT_LABEL = { openai: 'OpenAI 相容', anthropic: 'Anthropic' };
+/* Agent 與模型 (spec 3.4.0 §2.1, Demo v7 modelBoxHTML): provider → region → key → model list → model. */
+const FMT_NAME = { openai: 'OpenAI 相容', anthropic: 'Anthropic 相容' };
+const provOf = id => S.providers.find(p => p.id === id) || S.providers[0];
+const regOf = (p, id) => p.regions.find(r => r.id === id) || p.regions.find(r => r.default) || p.regions[0] || null;
+const fmtTok = n => !n ? '—' : n >= 1000000 ? (Math.round(n / 104857.6) / 10).toString().replace(/\.0$/, '') + 'M' : Math.round(n / 1024) + 'K';
+const hostOf = u => { try { return new URL(u).host; } catch (e) { return u; } };
+function mDraft() {
+  if (!S.mDraft) {
+    const m = S.settings.model;
+    S.mDraft = { provider: m.provider, region: m.region, model: m.model, custom: { ...m.custom, context: m.custom.context == null ? '' : String(m.custom.context) }, keys: {} };
+  }
+  return S.mDraft;
+}
+function listOf(p, r) { return r ? (S.settings.model.lists || {})[`${p.id}:${r.id}`] || null : null; }
+// Built-in data wins for known ids; the fetched list (cache) decides which models are offered.
+function modelsOf(p, r) {
+  const l = listOf(p, r);
+  const src = l && l.models && l.models.length ? l.models : p.models;
+  return src.map(x => p.models.find(b => b.id === x.id) || x);
+}
+function curModel(d) {
+  const p = provOf(d.provider); const r = regOf(p, d.region);
+  return modelsOf(p, r).find(m => m.id === d.model) || p.models.find(m => m.id === d.model) || (d.model ? { id: d.model, name: d.model, vision: false, context: null, maxOutput: null, known: false } : null);
+}
+function readModelForm() {
+  const d = mDraft();
+  const k = el('mKey');
+  if (k) { const v = k.value.trim(); if (v) d.keys[d.provider] = v; else delete d.keys[d.provider]; }
+  if (d.provider === 'custom' && el('cFormat')) d.custom = { format: el('cFormat').value, baseUrl: el('cBase').value.trim(), model: el('cModel').value.trim(), vision: el('cVision').checked, context: el('cCtx').value.trim() };
+  return d;
+}
+function modelDirty() {
+  const d = mDraft(), m = S.settings.model;
+  if (Object.keys(d.keys).length) return true;
+  if (d.provider !== m.provider) return true;
+  if (d.provider === 'custom') { const a = d.custom, b = m.custom; return a.format !== b.format || a.baseUrl !== b.baseUrl || a.model !== b.model || !!a.vision !== !!b.vision || String(a.context || '') !== String(b.context == null ? '' : b.context); }
+  return d.region !== m.region || d.model !== m.model;
+}
+function paintDirty() { const s = el('mState'); if (s && (!s.textContent || s.textContent === '尚未儲存')) { s.textContent = modelDirty() ? '尚未儲存' : ''; s.style.color = ''; } }
+function modelBoxHTML() {
+  const d = mDraft(), p = provOf(d.provider);
+  const keyInfo = (S.settings.model.keys || {})[p.id];
+  const tabs = `<div class="prov">${S.providers.map(x => `<button class="${x.id === p.id ? 'on' : ''}" title="${esc(x.fullName || x.name)}" data-act="pickProvider" data-arg="${esc(x.id)}">${esc(x.name)}</button>`).join('')}</div>`;
+  const reg = p.id === 'custom' ? null : regOf(p, d.region);
+  const consoleUrl = reg && reg.keyConsoleUrl;
+  const keyField = `<div class="field"><label>API 金鑰${consoleUrl ? `<a class="lab-link" href="${esc(consoleUrl)}" target="_blank" rel="noopener" title="${esc(consoleUrl)}">到 ${esc(hostOf(consoleUrl))} 建立</a>` : ''}</label><div style="display:flex;gap:8px"><input id="mKey" class="mono" type="password" autocomplete="off" spellcheck="false" value="${esc(d.keys[p.id] || '')}" placeholder="${keyInfo ? '已設定（' + esc(keyInfo.hint) + '）· 留空表示不變' : p.id === 'custom' ? '貼上金鑰' : '貼上 ' + esc(p.name) + ' 的金鑰'}" data-input="mField"><button class="btn small" data-act="toggleKey">顯示</button></div></div>`;
+  if (p.id === 'custom') {
+    const c = d.custom || {};
+    return tabs + `<div class="row2"><div class="field"><label>API 格式</label><select id="cFormat" data-change="mField">${Object.keys(FMT_NAME).map(x => `<option value="${x}" ${c.format === x ? 'selected' : ''}>${FMT_NAME[x]}</option>`).join('')}</select></div><div class="field"><label>模型名稱</label><input id="cModel" class="mono" value="${esc(c.model)}" placeholder="例如 my-model-1" data-input="mField"></div></div>
+  <div class="field"><label>API 地址</label><input id="cBase" class="mono" value="${esc(c.baseUrl)}" placeholder="https://…/v1" data-input="mField"></div>${keyField}
+  <div class="row2"><div class="field"><label>上下文長度（選填，token）</label><input id="cCtx" class="mono" value="${esc(c.context)}" placeholder="不填則用 200K" data-input="mField"></div><div class="field" style="display:flex;align-items:flex-end"><label style="display:flex;gap:6px;align-items:center;margin:0 0 9px;color:#c9d6e5;font-size:13px" title="能看圖時 Agent 才會用截圖分析畫面"><input type="checkbox" id="cVision" style="width:auto" ${c.vision ? 'checked' : ''} data-change="mField"> 模型能看圖</label></div></div>`;
+  }
+  const ms = modelsOf(p, reg);
+  const m = curModel(d);
+  const lst = listOf(p, reg);
+  const region = p.regions.length > 1
+    ? `<div class="field"><label>地區</label><select data-change="pickRegion">${p.regions.map(r => `<option value="${esc(r.id)}" ${r.id === reg.id ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></div>`
+    : `<div class="field"><label>地區</label><input value="${esc(reg.name)}" readonly></div>`;
+  const options = ms.map(x => `<option value="${esc(x.id)}" ${x.id === d.model ? 'selected' : ''}>${esc(x.name)}${x.id === p.defaultModel ? '（推薦）' : ''} · ${x.vision ? '能看圖' : '只讀文字'}</option>`).join('')
+    + (m && !ms.some(x => x.id === m.id) ? `<option value="${esc(m.id)}" selected>${esc(m.name)} · 不在目前的清單裡</option>` : '');
+  const msg = S.mListMsg[`${p.id}:${reg.id}`];
+  const state = msg ? msg : lst ? esc(lst.note) + ' · ' + esc(when(lst.at)) : reg.list ? `目前是內建的 ${p.models.length} 個模型。貼上金鑰後按「取得模型清單」，換成 ${esc(p.name)} 目前可用的模型` : `${esc(p.name)} 沒有提供模型清單，使用內建的 ${p.models.length} 個模型`;
+  const facts = m ? `<div class="mfacts"><span>${m.vision ? '<b class="ok">✓ 能看圖</b>' : '<b class="warn">只讀文字</b>（看不到截圖，畫面改讀介面文字）'}</span><span>上下文 <b>${fmtTok(m.context)}</b></span><span>最大輸出 <b>${fmtTok(m.maxOutput)}</b></span><span>格式 <b>${FMT_NAME[p.format]}</b></span>${m.known === false ? '<span>內建資料沒有這個模型，能力依廠商回報</span>' : ''}<span class="mono" style="flex-basis:100%;color:#8ea2ba">${esc(reg.baseUrl[p.format])}</span></div>` : '';
+  return tabs + `<div class="row2">${region}${keyField}</div>
+  <div class="field"><label>模型</label><div style="display:flex;gap:8px"><select id="mModel" data-change="pickModel">${options}</select><button class="btn small" style="white-space:nowrap" data-act="fetchModels" title="用金鑰向廠商取得目前可用的模型">⟳ 取得模型清單</button></div>
+  <small class="hint" id="mListState" style="display:block;margin-top:5px">${state}</small></div>${facts}`;
+}
+function paintModel() { const n = el('modelBox'); if (n) n.innerHTML = modelBoxHTML(); paintDirty(); }
+ACT.pickProvider = id => {
+  const d = readModelForm(); if (d.provider === id) return;
+  const p = provOf(id); d.provider = p.id;
+  if (p.id !== 'custom') {
+    const r = regOf(p, d.region); d.region = r.id;
+    if (!modelsOf(p, r).some(m => m.id === d.model)) d.model = p.defaultModel;
+  }
+  paintModel();
+};
+ACT.pickRegion = v => {
+  const d = readModelForm(); const p = provOf(d.provider); const r = regOf(p, v); d.region = r.id;
+  if (!modelsOf(p, r).some(m => m.id === d.model)) d.model = p.defaultModel;
+  paintModel();
+};
+ACT.pickModel = v => { readModelForm().model = v; paintModel(); };
+ACT.mField = () => { readModelForm(); paintDirty(); };
+ACT.fetchModels = async () => {
+  const d = readModelForm(); const p = provOf(d.provider); const r = regOf(p, d.region); const k = `${p.id}:${r.id}`;
+  const st = el('mListState');
+  if (!r.list) { S.mListMsg[k] = `${esc(p.name)} 沒有提供模型清單，使用內建的 ${p.models.length} 個模型`; paintModel(); return; }
+  if (!d.keys[p.id] && !(S.settings.model.keys || {})[p.id]) { st.innerHTML = '<span style="color:var(--amber)">請先貼上金鑰</span>'; el('mKey').focus(); return; }
+  st.innerHTML = `<span class="spin"></span> 正在向 ${esc(p.name)} 取得模型清單…`;
+  const res = await window.as.invoke('model:list', { provider: p.id, region: r.id, apiKey: d.keys[p.id] || null });
+  if (res.settings) S.settings = res.settings;
+  if (res.ok) {
+    delete S.mListMsg[k];
+    const ms = modelsOf(p, r);
+    if (d.provider === p.id && d.region === r.id && !ms.some(m => m.id === d.model)) d.model = ms.some(m => m.id === p.defaultModel) ? p.defaultModel : ms[0].id;
+  } else S.mListMsg[k] = `<span style="color:#ffb0b7">${esc(res.message || '無法取得模型清單')}</span>`;
+  if (S.page === 'settings') paintModel();
+};
+ACT.toggleKey = (a, t) => { const k = el('mKey'); k.type = k.type === 'password' ? 'text' : 'password'; t.textContent = k.type === 'password' ? '顯示' : '隱藏'; };
+function draftPayload() {
+  const d = readModelForm();
+  return { provider: d.provider, region: d.region, model: d.model, custom: d.provider === 'custom' ? d.custom : null };
+}
+function setMState(text, color) { const n = el('mState'); if (n) { n.textContent = text; n.style.color = color || ''; } }
+ACT.saveModel = async () => {
+  const f = draftPayload(); const d = mDraft();
+  if (!d.keys[f.provider] && !(S.settings.model.keys || {})[f.provider]) { setMState('請先貼上金鑰', 'var(--amber)'); return; }
+  if (f.custom && !/^https?:\/\//i.test(f.custom.baseUrl)) { setMState('API 地址要以 http:// 或 https:// 開頭', 'var(--amber)'); return; }
+  if (f.custom && !f.custom.model) { setMState('請填模型名稱', 'var(--amber)'); return; }
+  const busy = Array.from(S.conns.values()).filter(c => c.state === 'connected' && c.oc && c.oc.running).length;
+  const go = async () => {
+    setMState('儲存中…');
+    const r = await window.as.invoke('model:save', { ...f, keys: { ...d.keys } });
+    if (!r.ok) { setMState(r.message || '儲存失敗', 'var(--red)'); return; }
+    S.settings = r.settings; S.mDraft = null;
+    if (S.page === 'settings') paintModel();
+    setMState(r.pushed ? `已儲存，並送到 ${r.pushed} 台已連線的電腦` : '已儲存', 'var(--green)');
+    const p = provOf(S.settings.model.provider); const m = p.id === 'custom' ? null : curModel(mDraft());
+    toast(`已改用 ${p.name}${m ? ' · ' + m.name : ''}` + (r.pushed ? `，並送到 ${r.pushed} 台已連線的電腦、啟動 Agent` : '') + (r.encrypted === false ? '（這台電腦無法加密儲存金鑰）' : ''));
+    renderTabs();
+  };
+  if (busy) {
+    openModal('套用新的模型 API？', `<p style="margin:0">有 ${busy} 台電腦的 Agent 正在執行。新的模型 API 會送到所有已連線的電腦，Agent 會重新啟動，進行中的工作會中斷。</p>`,
+      `<button class="btn" data-act="closeModal">取消</button><button class="btn primary" data-act="modalOk">儲存並套用</button>`, { ok: async () => { closeModal(); await go(); } });
+  } else await go();
+};
+ACT.testModel = async () => {
+  const f = draftPayload(); const d = mDraft();
+  if (!d.keys[f.provider] && !(S.settings.model.keys || {})[f.provider]) { setMState('請先貼上金鑰', 'var(--amber)'); return; }
+  setMState('測試中…');
+  const r = await window.as.invoke('model:test', { ...f, apiKey: d.keys[f.provider] || null });
+  setMState((r.ok ? '✓ ' : '✕ ') + r.message, r.ok ? 'var(--green)' : 'var(--red)');
+};
+
+/* 硬體檢測工具（HWiNFO） (spec 3.4.0 §3.1, Demo v7 hwCardInner) */
+const HW_SLOTS = [
+  ['zip', 'HWiNFO 官方免安裝 zip', '一個 zip 同時有 x64 和 ARM 版，傳送時自動挑客戶電腦用的那一個'],
+  ['key', '授權檔（Key）', 'HWiNFO 專業版授權，用來開啟命令列模式。傳到客戶電腦時自動改名為 HWiNFO64_KEY.txt，放在程式旁邊']
+];
+function mdDate(t) { const x = new Date(t || Date.now()); return `${x.getMonth() + 1}/${x.getDate()}`; }
+function hwFileBox([k, label, tip]) {
+  const f = (S.settings.hwinfo || {})[k];
+  const exes = f && Array.isArray(f.exes) ? ' · 含 ' + f.exes.map(x => x === 'arm64' ? 'ARM64' : 'x64').join('、') : '';
+  return `<div class="hw-file ${f ? '' : 'unset'}"><small>${label}</small>${f
+    ? `<b class="mono" title="${esc(f.name)}">${esc(f.name)}</b><span class="meta" title="SHA256 ${esc(f.sha256)}">${fmtMB(f.size)} · SHA256 ${esc(String(f.sha256).slice(0, 12))}…${exes} · ${esc(mdDate(f.at))} 選擇</span>`
+    : `<b class="none">未選擇</b><span class="meta" title="${esc(tip)}">${esc(tip)}</span>`}<div class="acts"><button class="btn small" data-act="hwPick" data-arg="${k}">${f ? '更換' : '選擇檔案'}</button>${f ? `<button class="btn small ghost" data-act="hwClear" data-arg="${k}">清除</button>` : ''}</div></div>`;
+}
+function hwCardInner() {
+  const h = S.settings.hwinfo || {};
+  return `<div class="card-head"><strong>硬體檢測工具（HWiNFO）</strong><span class="sub">連線後在「電腦狀態」按「傳送 HWiNFO」，把這裡選的檔案送到客戶電腦</span></div><div class="set-body">
+  <div class="hw-files">${HW_SLOTS.map(hwFileBox).join('')}</div>
+  <div class="field"><label>放在客戶電腦的位置（固定資料夾，Agent 規則會告訴 AI 到這裡找 HWiNFO）</label><input id="hwDest" class="mono" value="${esc(h.dest || '')}" spellcheck="false" data-change="hwDest"></div>
+  <div class="toggle-row"><div>斷開時刪除<small>客服斷開或連線中斷時，刪除客戶電腦上的整個 HWiNFO 資料夾（含授權檔），和模型 API 金鑰一樣</small></div><label class="sw"><input type="checkbox" ${h.cleanup !== false ? 'checked' : ''} data-change="hwCleanup"><i></i></label></div>
+  <div class="hw-note">· 檔案走 Agent 用的同一條 RustDesk 隧道，到客戶電腦後核對 SHA256。授權檔不寫進 Agent 規則，也不會交給模型。<br>· 傳送時自動寫好 HWiNFO 設定：只開感測器、不聯網、不跳視窗、到時間自己停止。<br>· Agent 規則會自動加上 HWiNFO 的位置和命令列用法，由被控端程式寫入，不用手動填。<br>· HWiNFO 要管理員權限才能讀感測器。被控端是一般權限時照樣能傳，「電腦狀態」會提示請客戶以管理員身分重新啟動。</div></div>`;
+}
+function paintHw() { const n = el('hwCard'); if (n) n.innerHTML = hwCardInner(); }
+ACT.hwPick = async kind => {
+  const r = await window.as.invoke('hwinfo:pick', kind);
+  if (r.settings) S.settings = r.settings;
+  if (r.ok) { paintHw(); toast('已選擇 ' + r.meta.name + '，控制端會另存一份'); }
+  else if (!r.cancelled) toast(r.message || '無法使用這個檔案', true);
+};
+ACT.hwClear = async kind => {
+  const r = await window.as.invoke('hwinfo:clear', kind);
+  if (r.settings) S.settings = r.settings;
+  paintHw(); toast(kind === 'key' ? '已清除授權檔，沒有授權檔就不能傳送' : '已清除');
+};
+ACT.hwDest = async (v, t) => {
+  const r = await window.as.invoke('hwinfo:save', { dest: v });
+  if (r.settings) S.settings = r.settings;
+  if (!r.ok) { toast(r.message, true); t.value = S.settings.hwinfo.dest; return; }
+  t.value = S.settings.hwinfo.dest;
+  toast('已儲存，下次傳送時生效');
+};
+ACT.hwCleanup = async v => {
+  const r = await window.as.invoke('hwinfo:save', { cleanup: !!v });
+  if (r.settings) S.settings = r.settings;
+  toast(v ? '斷開時會刪除客戶電腦上的 HWiNFO' : '斷開後 HWiNFO 會留在客戶電腦上（含授權檔）');
+};
+
 function settingsHTML() {
   const s = S.settings, m = s.model, rd = s.rustdesk;
   const srv = rd.mode === 'custom' ? rd.custom : S.manifest.server;
   const live = Array.from(S.conns.values()).filter(c => c.state === 'connected').length;
+  const plainKey = Object.values(m.keys || {}).some(k => k.encrypted === false);
   return `<div class="section-intro"><h2>系統設定</h2><p>模型 API、Agent 規則、危險命令清單會在連線時寫進客戶電腦，斷開時刪除。</p></div>
  <div class="set-grid">
-  <div class="card"><div class="card-head"><strong>Agent 與模型</strong><span class="sub">只改設定，不改 Agent 原始碼</span></div><div class="set-body">
-   <div class="row2"><div class="field"><label>API 格式</label><select id="mFormat">${['openai', 'anthropic'].map(x => `<option value="${x}" ${m.format === x ? 'selected' : ''}>${FORMAT_LABEL[x]}</option>`).join('')}</select></div><div class="field"><label>模型名稱</label><input id="mModel" class="mono" value="${esc(m.model)}" placeholder="例如 deepseek-v4-pro"></div></div>
-   <div class="field"><label>API 地址</label><input id="mBase" class="mono" value="${esc(m.baseUrl)}" placeholder="https://…/v1"></div>
-   <div class="field"><label>API 金鑰</label><div style="display:flex;gap:8px"><input id="mKey" class="mono" type="password" autocomplete="off" value="" placeholder="${m.hasKey ? '已設定（' + esc(m.keyHint) + '）· 留空表示不變' : '貼上金鑰'}"><button class="btn small" data-act="toggleKey">顯示</button></div></div>
-   <label class="check"><input type="checkbox" id="mVision" ${m.vision ? 'checked' : ''}> 模型能看圖（能看圖時 Agent 才會用截圖分析畫面）</label>
-   <p class="hint" style="margin:-4px 0 12px">連線時經 RustDesk 隧道交給客戶電腦上的 Agent，斷開時被控端程式會刪除。金鑰在連線期間存在客戶電腦上，建議用專用金鑰並在供應商設定消費上限。${m.hasKey && !m.keyEncrypted ? '<br><span style="color:var(--amber)">這台電腦無法加密儲存金鑰。</span>' : ''}</p>
+  <div class="card"><div class="card-head"><strong>Agent 與模型</strong><span class="sub">選廠商、貼金鑰、選模型，其他自動帶入</span></div><div class="set-body">
+   <div id="modelBox">${modelBoxHTML()}</div>
+   <p class="hint" style="margin:10px 0 12px">金鑰連線時經 RustDesk 隧道交給客戶電腦上的 Agent，斷開時被控端程式會刪除；建議用專用金鑰並在廠商後台設定消費上限。對話長度不另設上限，依模型最大長度：同一個會話聊得越久，每一輪越貴。${plainKey ? '<br><span style="color:var(--amber)">這台電腦無法加密儲存金鑰。</span>' : ''}</p>
    <div style="display:flex;gap:8px;margin-bottom:16px;align-items:center;flex-wrap:wrap"><button class="btn primary" data-act="saveModel">儲存模型 API</button><button class="btn" data-act="testModel">測試連線</button><span class="hint" id="mState"></span></div>
-   <div class="ver"><div><small>Agent 目標版本</small><select data-change="setTargetVer">${S.manifest.versions.map(v => `<option value="${v}" ${v === S.targetVersion ? 'selected' : ''}>OpenCode ${v}</option>`).join('')}</select><br><span class="hint">只列公司測試過的</span></div><div><small>畫面操作組件</small><b>Windows-MCP ${esc(S.manifest.windowsMcp || '')}</b><br><span class="hint">只開放畫面工具</span></div><div><small>組件來源</small><b>官方發佈檔</b><br><span class="hint">缺少時自動下載，核對 SHA256</span></div></div>
+   <div class="ver ver2"><div><small>Agent 目標版本</small><select data-change="setTargetVer">${S.manifest.versions.map(v => `<option value="${v}" ${v === S.targetVersion ? 'selected' : ''}>OpenCode ${v}</option>`).join('')}</select><br><span class="hint">只列公司測試過的</span></div><div><small>畫面操作組件</small><b>Windows-MCP ${esc(S.manifest.windowsMcp || '')}</b><br><span class="hint">只開放畫面工具</span></div><div><small>壓力測試工具</small><b>7-Zip · MemoryChecker · fio · smartctl · memtest_vulkan</b><br><span class="hint">開源，缺少時自動下載${S.stressTools && S.stressTools.version ? '（第 ' + esc(S.stressTools.version) + ' 版）' : ''}；顯示卡項目未實測</span></div><div><small>組件來源</small><b>官方發佈檔</b><br><span class="hint">缺少時自動下載，核對 SHA256</span></div></div>
    <div class="field"><label>Agent 規則（每次自動帶上，不用放進模板）</label><textarea id="rules" class="mono" style="min-height:150px">${esc(s.rules)}</textarea></div>
    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn primary" data-act="saveRules">儲存規則</button>${live ? `<button class="btn" data-act="applyAll">套用到已連線的 ${live} 台</button>` : ''}<span class="hint" id="rulesState"></span></div></div></div>
   <div class="card"><div class="card-head"><strong>遠端連線（RustDesk）</strong><span class="sub">公司自建伺服器</span></div><div class="set-body">
@@ -636,6 +871,7 @@ function settingsHTML() {
    <div class="toggle-row"><div>客服顯示名稱<small>連線時顯示在客戶畫面上</small></div><input id="staffName" value="${esc(s.staffName)}" placeholder="例如 技術支援 01" maxlength="24" data-change="staffName" style="border:1px solid #33465f;background:#0f1724;border-radius:7px;padding:5px 8px;width:170px"></div>
    <div class="toggle-row"><div>介面語言</div><select style="border:1px solid #33465f;background:#0f1724;border-radius:7px;padding:4px 8px"><option>繁體中文（預設）</option><option disabled>English（即將推出）</option></select></div>
    <p class="hint" style="margin:10px 0 0">控制端 ${esc(S.version)} · RustDesk ${esc(S.manifest.rustdesk || '')}${S.rustdeskOk ? '' : '（開發模式：沒有 RustDesk）'}</p></div></div>
+  <div class="card full" id="hwCard">${hwCardInner()}</div>
   <div class="card full"><div class="card-head"><strong>危險命令清單</strong><span class="sub">寫進 Agent 的權限設定。需要確認時，按鈕會出現在 Agent 對話區；其餘命令直接執行。</span></div><div class="set-body">
    <div class="risk-sum" id="riskSum"></div>
    <div class="toggle-row"><div>看不懂的命令一律詢問<small>例如編碼過的、動態拼出來的、執行指令碼檔案的命令</small></div><label class="sw"><input type="checkbox" ${s.danger.unknownAsk !== false ? 'checked' : ''} data-change="unknownAsk"><i></i></label></div>
@@ -647,36 +883,6 @@ function settingsHTML() {
    <div class="apply-bar"><span class="hint" id="riskState">變更會立即儲存，下次連線時寫入客戶電腦。</span>${live ? `<button class="btn small" data-act="applyAll">套用到已連線的 ${live} 台</button>` : ''}</div></div></div>
  </div>`;
 }
-ACT.toggleKey = (a, t) => { const k = el('mKey'); k.type = k.type === 'password' ? 'text' : 'password'; t.textContent = k.type === 'password' ? '顯示' : '隱藏'; };
-function modelForm() {
-  const key = el('mKey').value.trim();
-  return { format: el('mFormat').value, baseUrl: el('mBase').value.trim(), model: el('mModel').value.trim(), vision: el('mVision').checked, apiKey: key || null };
-}
-ACT.saveModel = async () => {
-  const f = modelForm();
-  if (!f.baseUrl || !f.model || (!f.apiKey && !S.settings.model.hasKey)) { el('mState').textContent = '請填 API 地址、金鑰和模型名稱'; return; }
-  const busy = Array.from(S.conns.values()).filter(c => c.state === 'connected' && c.oc && c.oc.running).length;
-  const go = async () => {
-    el('mState').textContent = '儲存中…';
-    const r = await window.as.invoke('model:save', f);
-    S.settings = r.settings;
-    const n = el('mState'); if (n) n.textContent = r.pushed ? `已儲存，並送到 ${r.pushed} 台已連線的電腦` : '已儲存';
-    el('mKey').value = ''; el('mKey').placeholder = '已設定（' + (S.settings.model.keyHint || '') + '）· 留空表示不變';
-    toast(r.pushed ? `已儲存，並送到 ${r.pushed} 台已連線的電腦、啟動 Agent` : '模型 API 已儲存');
-    renderTabs();
-  };
-  if (busy) {
-    openModal('套用新的模型 API？', `<p style="margin:0">有 ${busy} 台電腦的 Agent 正在執行。新的模型 API 會送到所有已連線的電腦，Agent 會重新啟動，進行中的工作會中斷。</p>`,
-      `<button class="btn" data-act="closeModal">取消</button><button class="btn primary" data-act="modalOk">儲存並套用</button>`, { ok: async () => { closeModal(); await go(); } });
-  } else await go();
-};
-ACT.testModel = async () => {
-  const f = modelForm();
-  if (!f.baseUrl || (!f.apiKey && !S.settings.model.hasKey)) { el('mState').textContent = '請先填 API 地址和金鑰'; return; }
-  el('mState').textContent = '測試中…';
-  const r = await window.as.invoke('model:test', f);
-  const n = el('mState'); if (n) { n.textContent = (r.ok ? '✓ ' : '✕ ') + r.message; n.style.color = r.ok ? 'var(--green)' : 'var(--red)'; }
-};
 ACT.setTargetVer = async v => {
   const r = await window.as.invoke('settings:save', { targetVersion: v });
   S.settings = r.settings; S.targetVersion = r.targetVersion;
@@ -823,6 +1029,7 @@ setInterval(() => { renderTabs(); }, 30000);
   st.customers.forEach(c => S.customers.set(c.rid, c));
   st.conns.forEach(c => S.conns.set(c.rid, c));
   S.templates = st.templates; S.usage = st.usage; S.cats = st.cats; S.maxTpl = st.maxTemplates; S.danger = st.danger;
+  S.providers = st.providers || []; S.stressTools = st.stressTools || null;
   // Tabs of forgotten/unknown customers are dropped.
   S.openTabs = S.openTabs.filter(rid => S.customers.has(rid) || S.conns.has(rid));
   if (!S.openTabs.includes(S.activeId)) S.activeId = S.openTabs[0] || null;

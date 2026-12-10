@@ -6,7 +6,7 @@ const INVOKE = new Set([
   'init', 'settings:save', 'model:save', 'model:test', 'customer:update', 'customer:delete',
   'templates:save', 'templates:use', 'conn:connect', 'conn:cancel', 'conn:disconnect', 'conn:reconnect',
   'conn:fileTransfer', 'conn:remote', 'conn:agent', 'conn:view', 'conn:applyConfig', 'win:big', 'ops', 'danger:test',
-  'clipboard:write', 'app:quit'
+  'clipboard:write', 'app:quit', 'model:list', 'hwinfo:pick', 'hwinfo:clear', 'hwinfo:save', 'conn:hwinfo'
 ]);
 const EVENTS = new Set(['conn', 'customer', 'toast', 'settings', 'pending']);
 

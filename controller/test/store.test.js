@@ -14,7 +14,10 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'as-store-'));
 
 test('defaults on first start', () => {
   const s = new Store(tmp(), crypto);
-  assert.strictEqual(s.templates.length, 14);
+  assert.strictEqual(s.templates.length, 15);
+  assert.strictEqual(s.templates[14].id, 't15');
+  assert.deepStrictEqual([s.settings.model.provider, s.settings.model.region, s.settings.model.model], ['deepseek', 'global', 'deepseek-flash']);
+  assert.deepStrictEqual(s.settings.hwinfo, { zip: null, key: null, dest: '%LOCALAPPDATA%\\AfterSale\\tools\\HWiNFO', cleanup: true });
   assert.deepStrictEqual(s.templates.map(t => t.title), DEFAULT_TEMPLATES.map(t => t.title));
   assert.strictEqual(s.settings.defaultAction, 'allow');
   assert.strictEqual(s.settings.danger.unknownAsk, true);
@@ -22,24 +25,110 @@ test('defaults on first start', () => {
   assert.strictEqual(s.modelConfigured(), false);
 });
 
-test('API key is stored encrypted and never in publicSettings', async () => {
+test('API keys: one per provider, stored encrypted, never in publicSettings', async () => {
   const dir = tmp();
   const s = new Store(dir, crypto);
   await s.init();
-  s.settings.model.baseUrl = 'https://api.example.com/v1';
-  s.settings.model.model = 'm1';
-  await s.setApiKey('sk-secret-123456');
+  assert.strictEqual(s.modelConfigured(), false);
+  await s.setApiKey('sk-secret-123456'); // current provider (deepseek)
+  await s.setApiKey('kimi-secret-abcdef', 'kimi');
   s.saveSettings();
   const raw = fs.readFileSync(path.join(dir, 'settings.json'), 'utf8');
-  assert.ok(!raw.includes('sk-secret-123456'));
+  assert.ok(!raw.includes('sk-secret-123456') && !raw.includes('kimi-secret-abcdef'));
   const s2 = new Store(dir, crypto);
   await s2.init();
   assert.strictEqual(s2.getApiKey(), 'sk-secret-123456');
+  assert.strictEqual(s2.getApiKey('kimi'), 'kimi-secret-abcdef');
+  assert.strictEqual(s2.getApiKey('glm'), '');
   assert.ok(s2.modelConfigured());
+  s2.settings.model.provider = 'glm';
+  assert.strictEqual(s2.modelConfigured(), false, 'GLM has no key yet');
+  s2.settings.model.provider = 'deepseek';
   const pub = s2.publicSettings();
-  assert.strictEqual(pub.model.apiKeyEnc, undefined);
+  assert.strictEqual(pub.model.keysEnc, undefined);
   assert.strictEqual(pub.model.hasKey, true);
-  assert.ok(!JSON.stringify(pub).includes('sk-secret-123456'));
+  assert.deepStrictEqual(Object.keys(pub.model.keys).sort(), ['deepseek', 'kimi']);
+  assert.strictEqual(pub.model.keys.kimi.hint, 'kim…cdef');
+  assert.ok(!JSON.stringify(pub).includes('sk-secret-123456') && !JSON.stringify(pub).includes('kimi-secret-abcdef'));
+  await s2.setApiKey('', 'kimi');
+  assert.strictEqual(s2.getApiKey('kimi'), '');
+  assert.strictEqual(s2.settings.model.keysEnc.kimi, undefined);
+});
+
+test('3.3.1 settings are migrated once (backup kept, key moves to the provider)', async () => {
+  const dir = tmp();
+  const enc = Buffer.from(await crypto.encrypt('sk-old-key-999')).toString('base64');
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ staffName: '小陳', model: { format: 'openai', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-v4-pro', vision: false, apiKeyEnc: enc }, rules: 'R' }));
+  const s = new Store(dir, crypto);
+  await s.init();
+  assert.deepStrictEqual([s.settings.model.provider, s.settings.model.region, s.settings.model.model], ['deepseek', 'global', 'deepseek-v4-pro']);
+  assert.strictEqual(s.getApiKey(), 'sk-old-key-999');
+  assert.strictEqual(s.settings.staffName, '小陳');
+  assert.ok(fs.existsSync(path.join(dir, 'settings-3.3.1.json')));
+  const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
+  assert.strictEqual(onDisk.model.provider, 'deepseek');
+  assert.strictEqual(onDisk.model.apiKeyEnc, undefined);
+  assert.strictEqual(onDisk.model.keysEnc.deepseek, enc);
+  // custom endpoint → 自訂
+  const dir2 = tmp();
+  fs.writeFileSync(path.join(dir2, 'settings.json'), JSON.stringify({ model: { format: 'anthropic', baseUrl: 'https://llm.example.com/v1', model: 'x-1', vision: true, apiKeyEnc: enc } }));
+  const s2 = new Store(dir2, crypto);
+  await s2.init();
+  assert.strictEqual(s2.settings.model.provider, 'custom');
+  assert.deepStrictEqual(s2.settings.model.custom, { format: 'anthropic', baseUrl: 'https://llm.example.com/v1', model: 'x-1', vision: true, context: null });
+  assert.strictEqual(s2.getApiKey(), 'sk-old-key-999');
+  assert.ok(s2.modelConfigured());
+});
+
+test('HWiNFO settings: files must still exist with the recorded size; dest is re-validated', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'hwinfo'));
+  fs.writeFileSync(path.join(dir, 'hwinfo', 'hwinfo.zip'), 'zipzip');
+  const meta = { name: 'hwi_860.zip', size: 6, sha256: 'a'.repeat(64), at: 1, exes: ['x64'] };
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ hwinfo: { zip: meta, key: { name: 'k', size: 3, sha256: 'b'.repeat(64), at: 1 }, dest: 'C:\\Windows\\HWiNFO', cleanup: false } }));
+  const s = new Store(dir, crypto);
+  assert.deepStrictEqual(s.settings.hwinfo.zip, meta);
+  assert.strictEqual(s.settings.hwinfo.key, null, 'key copy is missing');
+  assert.strictEqual(s.settings.hwinfo.dest, '%LOCALAPPDATA%\\AfterSale\\tools\\HWiNFO');
+  assert.strictEqual(s.settings.hwinfo.cleanup, false);
+  assert.match(s.hwinfoFiles().message, /授權檔/);
+  s.clearHwinfoFile('zip');
+  assert.ok(!fs.existsSync(path.join(dir, 'hwinfo', 'hwinfo.zip')));
+  assert.match(s.hwinfoFiles().message, /zip 和授權檔/);
+});
+
+test('templates: t15 appended once for existing users, t10/t11 fixed only when unedited', () => {
+  const { DEFAULT_TEMPLATES, MAX_TPL } = require('../src/shared/templates');
+  const OLD10 = '這件事需要在畫面上操作：【在此描述，例如在 NVIDIA 控制面板把電源管理模式改成「偏好最高效能」】。能用命令完成就用命令；必須點畫面時，每一步先截圖確認位置再點擊，完成後截圖給我看結果。';
+  const OLD11 = '請截取目前的螢幕畫面，說明客戶現在開著哪些視窗、有沒有錯誤提示。不要點擊任何東西。';
+  const v331 = DEFAULT_TEMPLATES.slice(0, 14).map(t => ({ ...t, text: t.id === 't10' ? OLD10 : t.id === 't11' ? OLD11 + '（我改過）' : t.text }));
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'templates.json'), JSON.stringify({ list: v331, usage: { t1: 3 } }));
+  const s = new Store(dir, crypto);
+  assert.strictEqual(s.templates.length, 15);
+  assert.strictEqual(s.templates[14].title, '壓力測試');
+  assert.strictEqual(s.templates[14].star, true);
+  assert.strictEqual(s.templates[14].cat, '診斷');
+  assert.match(s.templates.find(t => t.id === 't10').text, /先截圖或讀取介面文字確認位置再點擊/);
+  assert.strictEqual(s.templates.find(t => t.id === 't11').text, OLD11 + '（我改過）');
+  assert.strictEqual(s.usage.t1, 3);
+  // the staff deletes t15: it does not come back
+  s.saveTemplates(s.templates.filter(t => t.id !== 't15'));
+  assert.strictEqual(new Store(dir, crypto).templates.some(t => t.id === 't15'), false);
+  // full list (20) → not added, but remembered
+  const dir2 = tmp();
+  const full = v331.concat(Array.from({ length: MAX_TPL - 14 }, (_, i) => ({ id: 'u' + i, cat: '收尾', star: false, title: 'x' + i, text: 'y' })));
+  fs.writeFileSync(path.join(dir2, 'templates.json'), JSON.stringify({ list: full, usage: {} }));
+  const s2 = new Store(dir2, crypto);
+  assert.strictEqual(s2.templates.length, MAX_TPL);
+  assert.ok(!s2.templates.some(t => t.id === 't15'));
+  s2.saveTemplates(s2.templates.slice(0, 19));
+  assert.ok(!new Store(dir2, crypto).templates.some(t => t.id === 't15'));
+  // a fresh install never runs the migrations later
+  const dir3 = tmp();
+  const s3 = new Store(dir3, crypto);
+  s3.saveTemplates(s3.templates.filter(t => t.id !== 't15'));
+  assert.ok(!new Store(dir3, crypto).templates.some(t => t.id === 't15'));
 });
 
 test('customers persist; passwords are not part of the record', () => {

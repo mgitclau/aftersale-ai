@@ -17,6 +17,10 @@ const { blankCustomer, connectWithCustomer } = require('./customers');
 const { RustDeskManager, findExe } = require('./rustdesk/manager');
 const w32 = require('./rustdesk/win32');
 const { testModel } = require('./net');
+const { fetchModelList } = require('./models');
+const HW = require('./hwinfo');
+const { buildAgentConfig } = require('./agentconfig');
+const P = require('../shared/providers');
 const danger = require('../shared/danger');
 const ids = require('../shared/ids');
 const { CATS, MAX_TPL } = require('../shared/templates');
@@ -77,16 +81,7 @@ function serverConfig() {
 function staffName() { return (store.settings.staffName || '').trim() || '客服'; }
 
 function agentConfig() {
-  if (!store.modelConfigured()) return null;
-  const m = store.settings.model;
-  const d = store.settings.danger;
-  return {
-    model: { format: m.format, baseUrl: m.baseUrl, apiKey: store.getApiKey(), model: m.model, vision: !!m.vision },
-    rules: store.settings.rules || '',
-    danger: danger.buildDangerRules({ overrides: d.overrides, custom: d.custom, unknownAsk: d.unknownAsk }),
-    defaultAction: store.settings.defaultAction === 'ask' ? 'ask' : 'allow',
-    targetVersion: targetVersion()
-  };
+  return buildAgentConfig({ settings: store.settings, apiKey: store.getApiKey(), targetVersion: targetVersion() });
 }
 
 // ---------- customers ----------
@@ -138,6 +133,7 @@ function ctxFor() {
     controllerId: () => store.controllerId(),
     leftovers: () => leftovers,
     staffName, agentConfig, serverConfig, targetVersion,
+    hwinfoFiles: () => store.hwinfoFiles(),
     embedMode: () => process.env.AS_EMBED_MODE || (store.settings.embedMode === 'separate' ? 'separate' : 'owned'),
     parentHwnd, toPhysical, relayout,
     hwndInUse: (hwnd, self) => Array.from(conns.values()).some(c => c !== self && c.remote && c.remote.hwnd === hwnd),
@@ -167,10 +163,16 @@ function updateCustomerFromStatus(conn) {
     at: Date.now(), os: sys.os || null, machineName: sys.machineName || null,
     cpu: sys.cpu ? { name: sys.cpu.name } : null, gpus: (sys.gpus || []).map(g => ({ name: g.name })),
     memory: sys.memory ? { totalMB: sys.memory.totalMB } : null, disks: sys.disks || [],
-    restorePoint: st.restorePoint || null, opencode: (st.components && st.components.opencode) || (st.agent && st.agent.version) || null
+    restorePoint: st.restorePoint || null, opencode: (st.components && st.components.opencode) || (st.agent && st.agent.version) || null,
+    // 3.4.0: what is left on the customer PC after 斷開 (電腦狀態 → HWiNFO strip while offline)
+    hwinfo: st.tools && st.tools.hwinfo ? pickHw(st.tools.hwinfo) : null
   };
   const last = statusSaveAt.get(c.rid) || 0;
   if (Date.now() - last > 60000) { statusSaveAt.set(c.rid, Date.now()); putCustomer(c); }
+}
+
+function pickHw(h) {
+  return { state: h.state || 'none', cleanup: h.cleanup !== false, dir: h.dir || null, exe: h.exe || null, version: h.version || null, at: h.at || null };
 }
 
 function hookConn(conn) {
@@ -279,6 +281,7 @@ function publicState() {
     customers: allCustomers(),
     templates: store.templates, usage: store.usage, cats: CATS, maxTemplates: MAX_TPL,
     danger: { entries: danger.ENTRIES, unknown: danger.UNKNOWN_ASK },
+    providers: P.publicProviders(), stressTools: manifest.stressTools ? { version: manifest.stressTools.version || null } : null,
     conns: Array.from(conns.values()).map(c => c.snapshot())
   };
 }
@@ -318,29 +321,109 @@ function registerIpc() {
     return { ok: true, settings: pub, targetVersion: targetVersion() };
   });
 
-  ipcMain.handle('model:save', async (e, m) => {
-    const s = store.settings.model;
-    s.format = m.format === 'anthropic' ? 'anthropic' : 'openai';
-    s.baseUrl = String(m.baseUrl || '').trim();
-    s.model = String(m.model || '').trim();
-    s.vision = !!m.vision;
-    let enc = { encrypted: true };
-    if (typeof m.apiKey === 'string') enc = await store.setApiKey(m.apiKey.trim());
+  // 系統設定 → Agent 與模型 (spec 3.4.0 §2.1). d = { provider, region, model, custom, keys: { <provider>: typed key } }
+  ipcMain.handle('model:save', async (e, d) => {
+    const c = P.cleanDraft(d);
+    if (!c.ok) return { ok: false, message: c.message };
+    const v = c.value;
+    const typed = {};
+    if (d && d.keys && typeof d.keys === 'object') {
+      for (const [prov, k] of Object.entries(d.keys)) if (P.providerOf(prov) && typeof k === 'string' && k.trim()) typed[prov] = k.trim().slice(0, 1000);
+    }
+    if (!typed[v.provider] && !store.getApiKey(v.provider)) return { ok: false, message: '請先貼上金鑰' };
+    if (v.custom) {
+      if (!/^https?:\/\//i.test(v.custom.baseUrl)) return { ok: false, message: 'API 地址要以 http:// 或 https:// 開頭' };
+      if (!v.custom.model) return { ok: false, message: '請填模型名稱' };
+    }
+    const m = store.settings.model;
+    m.provider = v.provider;
+    if (v.custom) m.custom = v.custom;
+    else { m.region = v.region; m.model = v.model; }
+    let encrypted = true;
+    for (const [prov, k] of Object.entries(typed)) { const r = await store.setApiKey(k, prov); if (!r.encrypted) encrypted = false; }
     store.saveSettings();
+    const cfg = agentConfig();
+    log(`model saved: ${v.provider}${v.region ? '/' + v.region : ''} ${cfg ? cfg.model.model : '(incomplete)'}`);
     let pushed = 0;
     if (store.modelConfigured()) {
-      for (const c of conns.values()) if (c.state === 'connected') { await c.pushConfig(); if (!c.configError) pushed++; }
+      for (const cn of conns.values()) if (cn.state === 'connected') { await cn.pushConfig(); if (!cn.configError) pushed++; }
     }
     const pub = store.publicSettings();
     send('settings', { settings: pub, targetVersion: targetVersion() });
-    return { ok: true, pushed, encrypted: enc.encrypted, configured: store.modelConfigured(), settings: pub };
+    return { ok: true, pushed, encrypted, configured: store.modelConfigured(), settings: pub };
   });
 
-  ipcMain.handle('model:test', async (e, m) => {
-    const key = typeof m.apiKey === 'string' && m.apiKey.trim() ? m.apiKey.trim() : store.getApiKey();
-    const r = await testModel({ format: m.format === 'anthropic' ? 'anthropic' : 'openai', baseUrl: m.baseUrl, apiKey: key, model: String(m.model || '').trim() });
-    log(`model test ${m.format} ${String(m.baseUrl || '').replace(/[?#].*$/, '')} → ${r.ok ? 'ok' : 'fail ' + (r.status || '')}`);
+  // 測試連線 with the resolved config of the draft (the typed key, else the stored key of that provider).
+  ipcMain.handle('model:test', async (e, d) => {
+    const c = P.cleanDraft(d);
+    if (!c.ok) return { ok: false, message: c.message };
+    const v = c.value;
+    const key = (d && typeof d.apiKey === 'string' && d.apiKey.trim()) || store.getApiKey(v.provider);
+    if (!key) return { ok: false, message: '請先貼上金鑰' };
+    const m = store.settings.model;
+    const cfg = P.resolveModel({ ...m, provider: v.provider, region: v.region || m.region, model: v.model || m.model, custom: v.custom || m.custom }, key);
+    if (!cfg) return { ok: false, message: v.custom ? '請先填 API 地址和模型名稱' : '設定不完整' };
+    const r = await testModel(cfg);
+    log(`model test ${v.provider} ${cfg.format} ${String(cfg.baseUrl).replace(/[?#].*$/, '')} ${cfg.model} → ${r.ok ? 'ok' : 'fail ' + (r.status || '')}`);
     return r;
+  });
+
+  // 取得模型清單 (main process: the key never goes to the renderer). Cached per provider + region.
+  ipcMain.handle('model:list', async (e, d) => {
+    const p = P.providerOf(d && d.provider);
+    if (!P.isPreset(p)) return { ok: false, message: '自訂廠商沒有模型清單' };
+    const r = P.regionOf(p, d.region);
+    const key = (typeof d.apiKey === 'string' && d.apiKey.trim()) || store.getApiKey(p.id);
+    const res = await fetchModelList(p.id, r.id, key);
+    log(`model list ${p.id}/${r.id} → ${res.ok ? (res.builtin ? 'built-in' : res.models.length + ' models') : 'fail ' + (res.status || '')}`);
+    if (res.ok && !res.builtin) {
+      store.settings.model.lists[P.listKey(p.id, r.id)] = { models: res.models, at: Date.now(), note: res.note, parser: res.parser };
+      store.saveSettings();
+    }
+    const pub = store.publicSettings();
+    if (res.ok && !res.builtin) send('settings', { settings: pub, targetVersion: targetVersion() });
+    return { ...res, settings: pub };
+  });
+
+  // ---------- 硬體檢測工具（HWiNFO） (spec 3.4.0 §3.1) ----------
+  ipcMain.handle('hwinfo:pick', async (e, kind) => {
+    if (kind !== 'zip' && kind !== 'key') return { ok: false };
+    const r = await dialog.showOpenDialog(win, {
+      title: kind === 'zip' ? '選擇 HWiNFO 官方免安裝 zip' : '選擇 HWiNFO 授權檔（Key）',
+      properties: ['openFile'],
+      filters: kind === 'zip' ? [{ name: 'HWiNFO 官方免安裝 zip', extensions: ['zip'] }] : [{ name: '所有檔案', extensions: ['*'] }]
+    });
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, cancelled: true };
+    const imp = await HW.importFile(kind, r.filePaths[0], store.hwinfoDir());
+    if (!imp.ok) return { ok: false, message: imp.message };
+    store.setHwinfoFile(kind, imp.meta);
+    log(kind === 'zip' ? `hwinfo zip: ${imp.meta.name} ${imp.meta.size} bytes, ${imp.meta.exes.join('+')}` : `hwinfo key file set (${imp.meta.size} bytes)`);
+    const pub = store.publicSettings();
+    send('settings', { settings: pub, targetVersion: targetVersion() });
+    return { ok: true, meta: { name: imp.meta.name }, settings: pub };
+  });
+
+  ipcMain.handle('hwinfo:clear', (e, kind) => {
+    if (kind !== 'zip' && kind !== 'key') return { ok: false };
+    store.clearHwinfoFile(kind);
+    const pub = store.publicSettings();
+    send('settings', { settings: pub, targetVersion: targetVersion() });
+    return { ok: true, settings: pub };
+  });
+
+  ipcMain.handle('hwinfo:save', (e, p) => {
+    const h = store.settings.hwinfo;
+    const x = p || {};
+    if (typeof x.dest === 'string') {
+      const v = HW.validateDest(x.dest);
+      if (!v.ok) return { ok: false, message: v.message, settings: store.publicSettings() };
+      h.dest = v.value;
+    }
+    if (typeof x.cleanup === 'boolean') h.cleanup = x.cleanup;
+    store.saveSettings();
+    const pub = store.publicSettings();
+    send('settings', { settings: pub, targetVersion: targetVersion() });
+    return { ok: true, settings: pub };
   });
 
   ipcMain.handle('customer:update', (e, { rid, patch, remember }) => {
@@ -416,6 +499,11 @@ function registerIpc() {
     return { ok: false };
   });
   ipcMain.handle('conn:agent', (e, { rid, kind }) => { const c = connOf(rid); return c ? c.agentAction(kind) : { ok: false }; });
+  ipcMain.handle('conn:hwinfo', (e, { rid, kind }) => {
+    const c = connOf(rid);
+    if (!c) return { ok: false, message: '未連線' };
+    return kind === 'cancel' ? c.cancelHwinfo() : c.sendHwinfo();
+  });
   ipcMain.handle('conn:view', async (e, { rid, kind }) => {
     const c = connOf(rid);
     if (!c) return { ok: false };

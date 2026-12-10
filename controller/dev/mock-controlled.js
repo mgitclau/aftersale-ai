@@ -7,7 +7,10 @@
 //   - real: MOCK_OPENCODE_BIN=/path/to/opencode runs a real `opencode serve` with the received config
 //     and reverse-proxies to it (Host unchanged, streaming, WebSocket upgrade) exactly like contract §2.
 //
-// Usage: node dev/mock-controlled.js [--port 47321] [--id 123456789] [--slow]
+// Usage: node dev/mock-controlled.js [--port 47321] [--id 123456789] [--slow] [--old] [--no-admin] [--arch arm64]
+//   --old       behave like a 3.3.x controlled program: no Status.tools, no PUT /tools/hwinfo (404)
+//   --no-admin  admin=false (HWiNFO strip → 需管理員權限)
+//   MOCK_HW_RATE=<bytes/s> throttles the HWiNFO upload (default 3 MB/s); MOCK_HW_FAIL=<error code> answers that error.
 // Then start the controller with AS_DEV_DIRECT=1 (automatic on macOS / Linux).
 
 const http = require('http');
@@ -22,6 +25,12 @@ const arg = (n, d) => { const i = process.argv.indexOf('--' + n); return i > 0 ?
 const PORT = Number(arg('port', process.env.MOCK_PORT || 47321));
 const RID = arg('id', process.env.MOCK_ID || '123456789');
 const SLOW = process.argv.includes('--slow');
+const OLD = process.argv.includes('--old');
+const ADMIN = !process.argv.includes('--no-admin');
+const ARCH = arg('arch', 'x64');
+const HW_RATE = Number(process.env.MOCK_HW_RATE || 3 * 1024 * 1024);
+const HW_FAIL = process.env.MOCK_HW_FAIL || '';
+const { zipEntryNames } = require('../src/main/hwinfo');
 const OC_BIN = process.env.MOCK_OPENCODE_BIN || '';
 const MANIFEST = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'components', 'manifest.json'), 'utf8')); } catch (_) { return { opencode: { versions: { '2.4.3': {} } } }; } })();
 
@@ -36,6 +45,9 @@ let oc = null; // real OpenCode: { proc, port, password }
 let timers = [];
 const fake = { active: {}, pending: {}, sessions: [] }; // fake OpenCode state
 const startedAt = Date.now();
+// spec 3.4.0 §3.3 Status.tools
+const hwinfo = { state: 'none', version: null, dir: null, exe: null, at: null, error: null, cleanup: true };
+const stress = { state: 'none', version: null, dir: null, progress: null, error: null };
 
 function setAgent(p) { Object.assign(agent, p); log('agent', agent.state, agent.detail || ''); }
 function clearTimers() { timers.forEach(clearTimeout); timers = []; }
@@ -75,6 +87,9 @@ function closeSession(why) {
   session = null;
   config = null; // contract: delete model API config
   stopAgent('close');
+  if (hwUp) { hwUp.destroy(); hwUp = null; }
+  if (hwinfo.state !== 'none' && hwinfo.cleanup) { Object.assign(hwinfo, { state: 'none', version: null, dir: null, exe: null, at: null, error: null }); log('hwinfo: deleted (cleanup on)'); }
+  Object.assign(stress, { state: 'none', progress: null });
 }
 
 // ---------- real OpenCode ----------
@@ -168,7 +183,8 @@ function statusJson() {
     agent: { ...agent },
     components: { opencode: installed, windowsMcp: installed ? '0.9.1' : null },
     restorePoint: session ? { state: Date.now() - session.since > 3000 ? 'created' : 'creating', at: new Date(session.since + 3000).toISOString(), message: null } : { state: 'pending', at: null, message: null },
-    admin: true,
+    admin: ADMIN,
+    ...(OLD ? {} : { tools: { hwinfo: { ...hwinfo }, stress: { ...stress } } }),
     system: {
       os: { caption: 'Microsoft Windows 11 家用版（模擬）', version: '10.0.26100', build: '26100', arch: 'x64' },
       machineName: 'MOCK-PC-' + RID.slice(-3), user: 'mock',
@@ -194,7 +210,7 @@ function authed(req) {
 }
 
 async function api(req, res, p) {
-  if (req.method === 'GET' && p === '/info') return sendJson(res, 200, { product: 'aftersale-controlled', version: '0.0.0-mock', arch: 'x64', rustdeskId: RID, admin: true, machineName: 'MOCK-PC-' + RID.slice(-3), sessionActive: !!session });
+  if (req.method === 'GET' && p === '/info') return sendJson(res, 200, { product: 'aftersale-controlled', version: OLD ? '3.3.1-mock' : '3.4.0-mock', arch: ARCH, rustdeskId: RID, admin: ADMIN, machineName: 'MOCK-PC-' + RID.slice(-3), sessionActive: !!session });
   if (req.method === 'POST' && p === '/session/open') {
     const b = await readBody(req) || {};
     const cid = typeof b.controllerId === 'string' && /^[0-9A-Za-z_-]{8,64}$/.test(b.controllerId) ? b.controllerId : '';
@@ -203,6 +219,7 @@ async function api(req, res, p) {
     if (session && Date.now() - session.last < 20000 && !resumed) return sendJson(res, 409, { error: 'busy' });
     if (session) closeSession(resumed ? 'replaced by the same controller' : 'replaced after timeout');
     session = { token: crypto.randomBytes(24).toString('hex'), staffName: b.staffName || '客服', controllerId: cid, since: Date.now(), last: Date.now() };
+    if (!OLD) setTimeout(() => { if (session) Object.assign(stress, { state: 'ready', version: '1', dir: `C:\\Users\\mock\\AppData\\Local\\AfterSale\\components\\stress\\1-${ARCH}` }); }, 3000);
     log('session open by', session.staffName, 'controller', b.controllerVersion, resumed ? '(resumed)' : '');
     return sendJson(res, 200, { token: session.token, heartbeatMs: 5000, timeoutMs: 20000, resumed });
   }
@@ -212,7 +229,7 @@ async function api(req, res, p) {
     const b = await readBody(req);
     if (!b || !b.model || !Array.isArray(b.danger)) return sendJson(res, 400, { error: 'bad config' });
     config = b;
-    log(`config: ${b.model.format} ${b.model.baseUrl} ${b.model.model} vision=${b.model.vision} danger=${b.danger.length} default=${b.defaultAction} target=${b.targetVersion} key=${b.model.apiKey ? '(set)' : '(none)'}`);
+    log(`config: ${b.model.format} ${b.model.baseUrl} ${b.model.model} vision=${b.model.vision} context=${b.model.context} maxOutput=${b.model.maxOutput} reasoningField=${b.model.reasoningField} hwinfoDir=${b.tools && b.tools.hwinfoDir} danger=${b.danger.length} default=${b.defaultAction} target=${b.targetVersion} key=${b.model.apiKey ? '(set)' : '(none)'}`);
     startAgent();
     return sendJson(res, 200, { ok: true });
   }
@@ -234,7 +251,64 @@ async function api(req, res, p) {
     return sendJson(res, 200, { ok: true });
   }
   if (req.method === 'POST' && p === '/session/close') { closeSession('staff disconnect'); return sendJson(res, 200, { ok: true }); }
+  if (req.method === 'PUT' && p === '/tools/hwinfo' && !OLD) return hwinfoUpload(req, res);
   return sendJson(res, 404, { error: 'not_found' });
+}
+
+// ---------- PUT /tools/hwinfo (spec 3.4.0 §3.2) ----------
+// Streams the body to a temp file (throttled to look like a tunnel), checks both SHA256 and the zip's central
+// directory for the exe of our arch, then reports ready. Nothing is extracted; the key is never logged or kept.
+let hwUp = null;
+const DEST_OK = /^(%[A-Za-z_][A-Za-z0-9_]*%|[A-Za-z]:)\\[^\\]/;
+function hwinfoUpload(req, res) {
+  const fail = (code, error) => { if (!res.headersSent) sendJson(res, code, { error }); req.resume(); };
+  let dest;
+  try { dest = decodeURIComponent(String(req.headers['x-as-dest'] || '')); } catch (_) { return fail(400, 'bad_dest'); }
+  if (!DEST_OK.test(dest) || /\\\.\.(\\|$)/.test(dest) || /^%(windir|systemroot|programfiles)%/i.test(dest)) return fail(400, 'bad_dest');
+  const key = Buffer.from(String(req.headers['x-as-key'] || ''), 'base64');
+  if (!key.length) return fail(400, 'bad_key');
+  if (crypto.createHash('sha256').update(key).digest('hex') !== String(req.headers['x-as-key-sha256'] || '').toLowerCase()) return fail(422, 'hash_mismatch');
+  const len = Number(req.headers['content-length'] || 0);
+  if (len > 64 * 1024 * 1024) return fail(413, 'body_too_large');
+  if (HW_FAIL && HW_FAIL !== 'late') return fail(HW_FAIL === 'bad_dest' || HW_FAIL === 'bad_key' ? 400 : HW_FAIL === 'no_session' ? 409 : 422, HW_FAIL);
+  const cleanup = req.headers['x-as-cleanup'] !== '0';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-mock-hw-'));
+  const tmp = path.join(tmpDir, 'upload.zip');
+  const out = fs.createWriteStream(tmp);
+  const h = crypto.createHash('sha256');
+  let got = 0, done = false;
+  const drop = () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {} };
+  Object.assign(hwinfo, { state: 'receiving', error: null });
+  log(`hwinfo: receiving ${len} bytes → ${dest} (cleanup ${cleanup ? 'on' : 'off'}, key ${key.length} bytes)`);
+  hwUp = req;
+  // throttle: pause after each chunk for chunk/HW_RATE seconds
+  req.on('data', d => {
+    got += d.length; h.update(d); out.write(d);
+    req.pause(); setTimeout(() => req.resume(), Math.round(d.length / HW_RATE * 1000));
+  });
+  const aborted = () => { if (done) return; done = true; out.destroy(); drop(); hwUp = null; Object.assign(hwinfo, { state: 'none' }); log(`hwinfo: client aborted after ${got} bytes, partial files deleted`); };
+  req.on('aborted', aborted);
+  req.on('close', () => { if (!req.complete) aborted(); });
+  req.on('end', () => {
+    if (done) return; done = true; hwUp = null;
+    out.end(() => {
+      setTimeout(() => {
+        let names = [];
+        try { names = zipEntryNames(tmp); } catch (_) { names = null; }
+        drop();
+        const want = ARCH === 'arm64' ? 'hwinfo_arm64.exe' : 'hwinfo64.exe';
+        const err = HW_FAIL === 'late' ? 'hash_mismatch'
+          : h.digest('hex') !== String(req.headers['x-as-zip-sha256'] || '').toLowerCase() ? 'hash_mismatch'
+          : !names ? 'bad_zip' : !names.some(n => n.split(/[\\/]/).pop().toLowerCase() === want) ? 'no_exe_for_arch' : null;
+        if (err) { Object.assign(hwinfo, { state: 'error', error: err }); log('hwinfo: ' + err); return sendJson(res, 422, { error: err }); }
+        const dir = dest.replace(/^%LOCALAPPDATA%/i, 'C:\\Users\\mock\\AppData\\Local').replace(/^%[A-Za-z_]+%/, 'C:\\Users\\mock');
+        const exe = dir + (ARCH === 'arm64' ? '\\HWiNFO_ARM64.exe' : '\\HWiNFO64.exe');
+        Object.assign(hwinfo, { state: 'ready', version: '8.60-6120', dir, exe, at: new Date().toISOString(), error: null, cleanup });
+        log('hwinfo: ready at ' + dir);
+        sendJson(res, 200, { ok: true, version: '8.60-6120', exe, dir });
+      }, SLOW ? 2500 : 800); // SHA256 check + extraction on the real side
+    });
+  });
 }
 
 // ---------- fake OpenCode ----------
@@ -313,7 +387,7 @@ server.on('upgrade', (req, sock, head) => {
 });
 
 setInterval(() => { if (session && Date.now() - session.last > 20000) closeSession('heartbeat timeout'); }, 1000);
-server.listen(PORT, '127.0.0.1', () => log(`mock controlled program on http://127.0.0.1:${PORT} (RustDesk ID ${RID}, agent ${OC_BIN ? 'REAL ' + OC_BIN : 'fake'})`));
+server.listen(PORT, '127.0.0.1', () => log(`mock controlled program on http://127.0.0.1:${PORT} (RustDesk ID ${RID}, agent ${OC_BIN ? 'REAL ' + OC_BIN : 'fake'}${OLD ? ', 3.3.x behaviour (no tools)' : ''}${ADMIN ? '' : ', not admin'}, ${ARCH})`));
 process.on('SIGINT', () => { stopRealOc(); process.exit(0); });
 process.on('SIGTERM', () => { stopRealOc(); process.exit(0); });
 void startedAt;
