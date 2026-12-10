@@ -58,10 +58,12 @@ fn hwinfo_cleanup_runs_without_touching_anything() {
 fn unblock_deletes_only_the_engines_inbound_block_rules() {
     let script = crate::perm::unblock_script();
     let env_key = crate::perm::ENGINE_ENV;
+    // Nothing matches a path that does not exist (the usual case at every start: only the fast COM check runs).
+    let started = std::time::Instant::now();
+    let (_, out) = ps(&script, &[(env_key, r"C:\AfterSaleTest\none\AfterSaleRD.exe")]);
+    assert_eq!(crate::perm::parse_unblock(&out), Some((0, 0)), "{out}");
+    let _ = writeln!(std::io::stderr(), "unblock script without matching rules took {} ms", started.elapsed().as_millis());
     if !elevated() {
-        // Reading works without rights; nothing matches a path that does not exist.
-        let (_, out) = ps(&script, &[(env_key, r"C:\AfterSaleTest\none\AfterSaleRD.exe")]);
-        assert_eq!(crate::perm::parse_unblock(&out), Some((0, 0)), "{out}");
         return;
     }
     let setup = r#"$ErrorActionPreference = 'Stop'

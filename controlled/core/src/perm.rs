@@ -142,16 +142,30 @@ pub fn unblock_script() -> String {
 const UNBLOCK_SCRIPT: &str = r#"
 try {
   if (-not $exe) { throw 'no engine path' }
+  # Fast check through COM (as in 權限檢查): any inbound block rule for the engine at all? The NetSecurity cmdlets
+  # below are slow on some PCs (25 s on the ARM64 CI runner), so they only run when there is something to delete.
+  $found = 0
+  try {
+    $fw = New-Object -ComObject HNetCfg.FwPolicy2
+    foreach ($r in $fw.Rules) {
+      if ($r.Direction -ne 1 -or $r.Action -ne 0) { continue }
+      $a = $r.ApplicationName
+      if ($a -and ([Environment]::ExpandEnvironmentVariables($a) -ieq $exe)) { $found++ }
+    }
+  } catch { $found = -1 }
   $del = 0; $fail = 0
-  # One query for all program filters (a filter's InstanceID is its rule's Name), then only the matching rules.
-  $ids = @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore -ErrorAction Stop | Where-Object {
-    $p = [string]$_.Program
-    $p -and $p -ne 'Any' -and ([Environment]::ExpandEnvironmentVariables($p) -ieq $exe)
-  } | ForEach-Object { [string]$_.InstanceID })
-  if ($ids.Count) {
-    foreach ($r in @(Get-NetFirewallRule -Name $ids -PolicyStore PersistentStore -ErrorAction SilentlyContinue)) {
-      if ([string]$r.Direction -ne 'Inbound' -or [string]$r.Action -ne 'Block') { continue }
-      try { Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore -ErrorAction Stop; $del++ } catch { $fail++ }
+  if ($found -ne 0) {
+    # One query for all program filters (a filter's InstanceID is its rule's Name), then only the matching rules,
+    # removed by that unique Name (a display name may be shared with other programs' rules).
+    $ids = @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore -ErrorAction Stop | Where-Object {
+      $p = [string]$_.Program
+      $p -and $p -ne 'Any' -and ([Environment]::ExpandEnvironmentVariables($p) -ieq $exe)
+    } | ForEach-Object { [string]$_.InstanceID })
+    if ($ids.Count) {
+      foreach ($r in @(Get-NetFirewallRule -Name $ids -PolicyStore PersistentStore -ErrorAction SilentlyContinue)) {
+        if ([string]$r.Direction -ne 'Inbound' -or [string]$r.Action -ne 'Block') { continue }
+        try { Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore -ErrorAction Stop; $del++ } catch { $fail++ }
+      }
     }
   }
   "FWDEL:$del|$fail"
@@ -362,6 +376,9 @@ mod tests {
         let s = unblock_script();
         assert!(s.contains("$exe = [Environment]::GetEnvironmentVariable('AS_ENGINE_PATH')"));
         assert!(s.contains("Get-NetFirewallApplicationFilter -PolicyStore PersistentStore"));
+        // the slow cmdlets only run when the COM pre-check found a block rule (or could not read the rules)
+        assert!(s.find("HNetCfg.FwPolicy2").unwrap() < s.find("Get-NetFirewallApplicationFilter").unwrap());
+        assert!(s.contains("if ($found -ne 0) {"));
         assert!(s.contains("[Environment]::ExpandEnvironmentVariables($p) -ieq $exe"));
         assert!(s.contains("[string]$r.Direction -ne 'Inbound' -or [string]$r.Action -ne 'Block'"));
         // removed by unique id, never by display name (another program's rule may share it)
