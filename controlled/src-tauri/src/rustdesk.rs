@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use aftersale_core::rdapi::{self, Status};
 use aftersale_core::rdconfig::{self, RootValue};
-use aftersale_core::{rdpass, util};
+use aftersale_core::{perm, rdpass, util};
 use sha2::{Digest, Sha256};
 
 use crate::app::{App, RdPhase};
@@ -599,8 +599,10 @@ fn netsh(args: &[&str]) -> bool {
 }
 
 /// Pre-allows our AfterSaleRD.exe in Windows Firewall (admin only) so the customer does not get the
-/// "allow network access" dialog at the first connection. Removed again on exit.
+/// "allow network access" dialog at the first connection. Removed again on exit. (3.4.0) First deletes the engine's
+/// inbound block rules: a block rule wins over any allow rule.
 fn add_firewall_rule(inner: &Path) {
+    unblock_engine(inner);
     let old = format!("name={FIREWALL_RULE_OLD}");
     netsh(&["advfirewall", "firewall", "delete", "rule", old.as_str()]);
     let name = format!("name={FIREWALL_RULE}");
@@ -619,6 +621,30 @@ fn add_firewall_rule(inner: &Path) {
         "profile=any",
     ]);
     log::info!("firewall rule added: {ok}");
+}
+
+/// (3.4.0, V3.3.2-需求) Runs as administrator once per program start, before the engine starts (also after the
+/// elevated hand-over): deletes every inbound block rule of the local firewall policy whose program is our engine
+/// (Windows records one when the customer cancels its "allow access?" prompt), whatever its name or profile. Other
+/// programs' rules are never touched (`aftersale_core::perm::unblock_script`). Group-policy rules cannot be deleted
+/// here; 權限檢查 then still shows 已封鎖 and tells the customer to contact IT.
+fn unblock_engine(engine: &Path) {
+    let exe = engine.to_string_lossy().to_string();
+    let env = [(perm::ENGINE_ENV, exe.as_str())];
+    let started = Instant::now();
+    match win::powershell_env_timeout(&perm::unblock_script(), &env, Duration::from_secs(60)) {
+        Ok(out) => match perm::parse_unblock(&out) {
+            Some((deleted, failed)) => log::info!(
+                "firewall: deleted {deleted} inbound block rule(s) for the engine (failed {failed}) in {} ms",
+                started.elapsed().as_millis()
+            ),
+            None => log::warn!(
+                "firewall: block rules not checked ({})",
+                out.lines().map(str::trim).find(|l| l.starts_with("FWDEL:")).unwrap_or("no answer")
+            ),
+        },
+        Err(e) => log::warn!("firewall: block-rule cleanup failed: {e}"),
+    }
 }
 
 fn delete_firewall_rule() {

@@ -1,7 +1,9 @@
 //! `AgentConfig` (contract §3) → OpenCode 2.4.3 V2 configuration + `AGENTS.md`.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+
+use crate::tools::ps_quote;
 
 pub const PROVIDER_ID: &str = "support";
 pub const MODEL_KEY: &str = "main";
@@ -27,6 +29,43 @@ pub struct ModelConfig {
     pub model: String,
     #[serde(default)]
     pub vision: bool,
+    /// (3.4.0) Context window in tokens → OpenCode `limit.context`. Absent / null / 0 = OpenCode's default.
+    #[serde(default, deserialize_with = "tokens")]
+    pub context: Option<u64>,
+    /// (3.4.0) Maximum output tokens → OpenCode `limit.output`.
+    #[serde(default, deserialize_with = "tokens")]
+    pub max_output: Option<u64>,
+    /// (3.4.0) Assistant-message field that carries the model's reasoning (e.g. `reasoning_content`) → provider
+    /// `compatibility.reasoningField` (OpenCode then sends it back on every earlier assistant message).
+    #[serde(default)]
+    pub reasoning_field: Option<String>,
+}
+
+/// Token counts: any JSON number ≥ 1 (rounded); null, 0 or negative = not given.
+fn tokens<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let v = Option::<f64>::deserialize(d)?;
+    Ok(v.filter(|n| n.is_finite() && *n >= 1.0).map(|n| n.round() as u64))
+}
+
+/// Upper bound for `context` / `maxOutput` (OpenCode stores them as integers; 100 M tokens is far beyond any model).
+const MAX_TOKENS: u64 = 100_000_000;
+/// Fields of an OpenAI chat assistant message that a reasoning field must not overwrite (OpenCode refuses them).
+const RESERVED_REASONING_FIELDS: [&str; 4] = ["role", "content", "refusal", "tool_calls"];
+
+impl ModelConfig {
+    /// The reasoning field to configure, if one was given (blank = none).
+    pub fn reasoning_field(&self) -> Option<&str> {
+        self.reasoning_field.as_deref().map(str::trim).filter(|f| !f.is_empty())
+    }
+}
+
+/// (3.4.0) Tool locations chosen by the staff.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolsConfig {
+    /// HWiNFO folder, unexpanded (e.g. `%LOCALAPPDATA%\AfterSale\tools\HWiNFO`); none = the default folder.
+    #[serde(default)]
+    pub hwinfo_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +111,9 @@ pub struct AgentConfig {
     pub default_action: DefaultAction,
     #[serde(default)]
     pub target_version: String,
+    /// (3.4.0)
+    #[serde(default)]
+    pub tools: Option<ToolsConfig>,
 }
 
 fn default_action() -> DefaultAction {
@@ -98,6 +140,25 @@ impl AgentConfig {
         if m.is_empty() || m.len() > 200 || m.contains(char::is_control) {
             return Err("模型名稱不正確".into());
         }
+        for (name, v) in [("上下文長度", self.model.context), ("最大輸出", self.model.max_output)] {
+            if v.is_some_and(|n| n > MAX_TOKENS) {
+                return Err(format!("模型{name}不正確"));
+            }
+        }
+        if let Some(f) = self.model.reasoning_field() {
+            let ok = f.len() <= 64
+                && f.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !RESERVED_REASONING_FIELDS.contains(&f);
+            if !ok {
+                return Err("模型相容設定（reasoningField）不正確".into());
+            }
+        }
+        if let Some(d) = self.hwinfo_dir() {
+            if d.chars().count() > 260 || d.contains(char::is_control) {
+                return Err("HWiNFO 位置不正確".into());
+            }
+        }
         if self.rules.len() > 512 * 1024 {
             return Err("Agent 規則太長（上限 512 KB）".into());
         }
@@ -111,6 +172,11 @@ impl AgentConfig {
             }
         }
         Ok(())
+    }
+
+    /// HWiNFO folder as the staff set it (unexpanded), if any.
+    pub fn hwinfo_dir(&self) -> Option<&str> {
+        self.tools.as_ref().and_then(|t| t.hwinfo_dir.as_deref()).map(str::trim).filter(|d| !d.is_empty())
     }
 
     /// Base URL as OpenCode expects it. Anthropic-compatible needs the `/v1` suffix
@@ -208,6 +274,22 @@ pub fn opencode_config(cfg: &AgentConfig, paths: &ConfigPaths) -> Value {
     };
     let model_id = cfg.model.model.trim();
     let with_mcp = paths.wmcp_dir.is_some();
+    let mut model = json!({
+        "modelID": model_id,
+        "name": model_id,
+        "capabilities": { "input": input }
+    });
+    // Only what the controller sent: without it OpenCode keeps its defaults (context 200000, output 32000).
+    let mut limit = serde_json::Map::new();
+    if let Some(c) = cfg.model.context {
+        limit.insert("context".into(), json!(c));
+    }
+    if let Some(o) = cfg.model.max_output {
+        limit.insert("output".into(), json!(o));
+    }
+    if !limit.is_empty() {
+        model["limit"] = Value::Object(limit);
+    }
     let mut conf = json!({
         "$schema": "https://opencode.ai/config.json",
         "model": format!("{PROVIDER_ID}/{MODEL_KEY}"),
@@ -227,18 +309,16 @@ pub fn opencode_config(cfg: &AgentConfig, paths: &ConfigPaths) -> Value {
                 "package": package,
                 "env": ["OC_MODEL_API_KEY"],
                 "settings": { "baseURL": cfg.provider_base_url() },
-                "models": {
-                    MODEL_KEY: {
-                        "modelID": model_id,
-                        "name": model_id,
-                        "capabilities": { "input": input }
-                    }
-                }
+                "models": { MODEL_KEY: model }
             }
         },
         "policies": policies(cfg, with_mcp),
         "permissions": permissions(cfg, with_mcp),
     });
+    if let Some(field) = cfg.model.reasoning_field() {
+        // Provider-level defaults inherited by its models (OpenCode V2 `providers.<id>.compatibility`).
+        conf["providers"][PROVIDER_ID]["compatibility"] = json!({ "reasoningField": field });
+    }
     if let Some(dir) = &paths.wmcp_dir {
         let dir = dir.trim_end_matches('\\');
         conf["mcp"] = json!({
@@ -272,33 +352,132 @@ pub fn opencode_config(cfg: &AgentConfig, paths: &ConfigPaths) -> Value {
     conf
 }
 
+/// What the system rules need to know about this PC (paths already expanded).
+#[derive(Debug, Clone)]
+pub struct RulesEnv {
+    /// The controlled program (and so the agent's shell) runs elevated.
+    pub admin: bool,
+    /// Windows-MCP is available.
+    pub with_mcp: bool,
+    /// HWiNFO folder (from `tools.hwinfoDir`, expanded) and the exe for this PC's architecture.
+    pub hwinfo_dir: String,
+    pub hwinfo_exe: String,
+    /// Folder of the stress-test bundle (`stress-run.ps1`), whether it is installed yet or not.
+    pub stress_dir: String,
+    /// The agent's `%TEMP%` (exists): HWiNFO logs and the stress-test WorkRoot go there.
+    pub temp_dir: String,
+}
+
+impl RulesEnv {
+    /// `stress-run.ps1 -WorkRoot` (also what the program cleans up after the session).
+    pub fn stress_work_root(&self) -> String {
+        format!("{}\\{}", self.temp_dir.trim_end_matches('\\'), crate::tools::STRESS_WORK_DIR)
+    }
+}
+
+fn join(dir: &str, name: &str) -> String {
+    format!("{}\\{name}", dir.trim_end_matches('\\'))
+}
+
 /// `AGENTS.md`: our system rules first, then the staff-editable rules from the controller.
-pub fn agents_md(cfg: &AgentConfig, admin: bool, with_mcp: bool) -> String {
+/// (3.4.0) Short sections: 基本, Shell 命令, 畫面, 工作方法, HWiNFO, 壓力測試.
+pub fn agents_md(cfg: &AgentConfig, env: &RulesEnv) -> String {
+    let p = UTF8_PREFIX;
     let mut s = String::new();
-    s.push_str("# 系統規則（由被控端程式自動加入，優先於後面的規則）\n\n");
-    s.push_str("- 你在客戶的 Windows 電腦上工作，由售後客服遠端指揮。一律用繁體中文回答客服。\n");
-    s.push_str("- Shell 是 Windows PowerShell 5.1（不是 bash、不是 cmd），請用 PowerShell 語法。\n");
-    s.push_str(&format!(
-        "- 每一條 shell 命令都必須以 `{UTF8_PREFIX}` 開頭（中文 Windows 的 PowerShell 預設不是 UTF-8 輸出，不加會亂碼）。例如：`{UTF8_PREFIX} Get-ChildItem C:\\`\n"
+    let mut line = |t: &str| {
+        s.push_str(t);
+        s.push('\n');
+    };
+    line("# 系統規則（由被控端程式自動加入，優先於後面的規則）");
+    line("");
+    line("## 基本");
+    line("- 你在客戶的 Windows 電腦上工作，由售後客服遠端指揮。一律用繁體中文回答客服。");
+    line("- 不要自行重新開機、關機、登出或中斷網路；需要時先向客服說明並等候確認。");
+    line("- 不要嘗試讀取、顯示或外傳環境變數中的金鑰與密碼。");
+    line("- 命令被拒絕（Permission denied 或 Blocked by configuration policy）時，不要換別的寫法繞過，向客服說明原因並等待指示。");
+    line("");
+    line("## Shell 命令");
+    line("- Shell 是 Windows PowerShell 5.1（不是 bash、不是 cmd），請用 PowerShell 語法。");
+    line(&format!(
+        "- 每一條 shell 命令都必須以 `{p}` 開頭（中文 Windows 的 PowerShell 預設不是 UTF-8 輸出，不加會亂碼）。例如：`{p} Get-ChildItem C:\\`"
     ));
-    s.push_str("- 如果命令輸出出現 `?`、`�` 或亂碼，表示你忘了加上面的前綴：加上前綴重新執行。絕對不要猜測或捏造輸出、錯誤訊息或檢查結果。\n");
-    if admin {
-        s.push_str("- 被控端程式以系統管理員權限執行，你的命令也有管理員權限：修改系統前務必先說明影響。\n");
+    line("- 如果命令輸出出現 `?`、`�` 或亂碼，表示你忘了加上面的前綴：加上前綴重新執行。絕對不要猜測或捏造輸出、錯誤訊息或檢查結果。");
+    if env.admin {
+        line("- 被控端程式以系統管理員權限執行，你的命令也有管理員權限：修改系統前務必先說明影響。");
     } else {
-        s.push_str("- 你沒有管理員權限：需要管理員權限的操作（例如修改系統服務、HKLM 登錄、系統檔、建立還原點）會失敗。請改用不需管理員權限的方法，做不到時直接告訴客服。\n");
+        line("- 你沒有管理員權限：需要管理員權限的操作（例如修改系統服務、HKLM 登錄、系統檔、建立還原點）會失敗。請改用不需管理員權限的方法，做不到時直接告訴客服。");
     }
-    if with_mcp {
-        if cfg.model.vision {
-            s.push_str("- 需要看畫面時，可以用 windows-mcp 的 Screenshot 或 Snapshot 工具；先用命令，命令做不到再操作畫面。\n");
+    if env.with_mcp || !cfg.model.vision {
+        line("");
+        line("## 畫面");
+        if env.with_mcp {
+            if cfg.model.vision {
+                line("- 需要看畫面時，可以用 windows-mcp 的 Screenshot 或 Snapshot 工具；先用命令，命令做不到再操作畫面。");
+            } else {
+                line("- 你使用的模型只能讀文字、看不到圖片。需要看畫面時，用 windows-mcp 的 Snapshot 工具讀取介面文字樹（不要設定 use_vision=true，也不要要求截圖），再用 Click(label=編號)、Type 等工具操作。先用命令，命令做不到再操作畫面。");
+            }
         } else {
-            s.push_str("- 你使用的模型只能讀文字、看不到圖片。需要看畫面時，用 windows-mcp 的 Snapshot 工具讀取介面文字樹（不要設定 use_vision=true，也不要要求截圖），再用 Click(label=編號)、Type 等工具操作。先用命令，命令做不到再操作畫面。\n");
+            line("- 你使用的模型只能讀文字、看不到圖片。");
         }
-    } else if !cfg.model.vision {
-        s.push_str("- 你使用的模型只能讀文字、看不到圖片。\n");
     }
-    s.push_str("- 命令被拒絕（Permission denied 或 Blocked by configuration policy）時，不要換別的寫法繞過，向客服說明原因並等待指示。\n");
-    s.push_str("- 不要自行重新開機、關機、登出或中斷網路；需要時先向客服說明並等候確認。\n");
-    s.push_str("- 不要嘗試讀取、顯示或外傳環境變數中的金鑰與密碼。\n");
+    line("");
+    line("## 工作方法");
+    line("- 先唯讀：先用只讀取資訊的命令了解狀況，找到原因後才修改。");
+    line("- 先蒐集證據再下結論。每個結論標上「已證實」「較可能」或「待驗證」，並寫出證明它的命令；沒有證據的就是「待驗證」。");
+    line("- 優先用 Windows 內建的工具（PowerShell、事件記錄、sfc、DISM 等），不要另外下載或安裝軟體。");
+    line("- 一次只改一個地方，改完重新測試確認效果，再決定下一步。");
+    line("- 會讓客戶電腦變慢或打擾客戶的操作（壓力測試、大量掃描、重新啟動服務或程式等），先告訴客服影響和需要的時間，等客服確認後才做。");
+
+    let hw_exe = join(&env.hwinfo_dir, &env.hwinfo_exe);
+    let csv = join(&env.temp_dir, "hwinfo-1.csv");
+    line("");
+    line("## HWiNFO（溫度、頻率、降頻等感測器）");
+    line(&format!(
+        "- 位置：`{hw_exe}`（金鑰和設定檔已一起放好）。使用前先用 `Test-Path` 確認；不存在時，請客服在「電腦狀態」按「傳送 HWiNFO」，傳好後再繼續。不要自己下載 HWiNFO。"
+    ));
+    if env.admin {
+        line("- 只能用 `Start-Process` 啟動（用 `& exe` 或直接執行會失敗），而且一定要加 `-max_time=<秒>`：啟動後無法提前停止，到時間會自己結束。例如記錄 60 秒：");
+        line(&format!(
+            "  `{p} Start-Process {} -ArgumentList {}`",
+            ps_quote(&hw_exe),
+            ps_quote(&format!("-l\"{csv}\" -poll_rate=2000 -log_format=1 -max_time=60"))
+        ));
+        line("  每次換一個 CSV 檔名；等 max_time 秒後再讀 CSV。");
+    } else {
+        line("- 被控端沒有管理員權限，不能啟動 HWiNFO（會跳出 UAC 視窗，而且之後停不掉）。需要溫度時，請客服讓客戶在被控端「設定 → 權限檢查」按「以管理員身分重新啟動」。");
+    }
+    line("- CSV 是 UTF-8 帶 BOM，第一行是表頭，欄名格式是 `裝置|感測器 [單位]`（例如 `CPU [#0]: …|CPU Package [°C]`），用 `Import-Csv -Encoding UTF8` 讀取。HWiNFO 的結束代碼不代表成敗，以 CSV 內容為準。");
+    line("- 不要修改 HWiNFO64.INI，也不要讀出或顯示金鑰檔 HWiNFO64_KEY.txt 的內容。");
+
+    let script = join(&env.stress_dir, crate::tools::STRESS_RUN);
+    let wr = env.stress_work_root();
+    line("");
+    line("## 壓力測試");
+    line(&format!(
+        "- 只能用內建的測試腳本 `{script}`，不要用其他工具或自己寫壓力測試。檔案不存在表示工具還沒下載好或無法使用：告訴客服，不要自己下載。"
+    ));
+    line("- 開始前：");
+    line("  1. 檢查管理員權限（沒有時讀不到溫度，先請客戶以管理員身分重新啟動）、HWiNFO 是否就緒（見上一節）、C 槽可用空間、是否接著電源（`Get-CimInstance Win32_Battery`；用電池時提醒客服）。");
+    line("  2. 告訴客服測試項目、時間和影響（電腦會變慢、風扇變大聲；SSD 測試會寫入大量資料，並暫時佔用最多 4 GB 空間），等客服確認後才開始。");
+    line("- 啟動：只執行一次下面的命令，用背景執行（background），timeout 設成（秒數 + 300）× 1000 毫秒，例如 600 秒 → 900000：");
+    line(&format!(
+        "  `{p} powershell.exe -NoProfile -ExecutionPolicy Bypass -File {} -Seconds 600 -Tests cpu,ram,ssd -HwinfoDir {} -WorkRoot {}`",
+        ps_quote(&script),
+        ps_quote(env.hwinfo_dir.trim_end_matches('\\')),
+        ps_quote(&wr)
+    ));
+    line("  `-Tests` 可選 cpu,ram,gpu,ssd，`-Seconds` 依客服要求。腳本會自己用 HWiNFO 記錄，不要另外啟動 HWiNFO，也不要同時再執行一次。");
+    line(&format!(
+        "- 等待：啟動後告訴客服預計多久完成，然後結束這一輪回覆。不要輪詢，完成時系統會自動通知你。客服問進度時，才讀一次 `{}`。",
+        join(&wr, "progress.json")
+    ));
+    line(&format!("- 提前停止：`{p} New-Item -ItemType File -Force {}`（2 秒內停止）。", ps_quote(&join(&wr, "STOP"))));
+    line(&format!(
+        "- 結果：腳本最後輸出一個 JSON（也存在 `{}`）。依序寫出每一項的結果（PASS 通過、FAIL 失敗、INCOMPLETE 未完成、SKIPPED 未測，附錯誤數）、最高溫度、有沒有降頻、WHEA 硬體錯誤有沒有增加、SMART 前後變化，最後給結論。`sensors` 為 false 時說明這次沒有溫度資料。",
+        join(&wr, "result.json")
+    ));
+    line("- 顯示卡測試在我們的實驗室還沒實測過：SKIPPED 時寫「未實測」並附原因；有結果時照實列出，結論標「待驗證」。");
+
     let rules = cfg.rules.trim();
     if !rules.is_empty() {
         s.push_str("\n# 客服規則（由控制端下發）\n\n");
@@ -453,18 +632,184 @@ mod tests {
         assert_eq!(policies(&c, true).iter().filter(|r| r["action"] == "tool.use").count(), 600 + 1);
     }
 
+    fn env(admin: bool, mcp: bool) -> RulesEnv {
+        RulesEnv {
+            admin,
+            with_mcp: mcp,
+            hwinfo_dir: r"C:\Users\O'Neil\AppData\Local\AfterSale\tools\HWiNFO".into(),
+            hwinfo_exe: "HWiNFO64.exe".into(),
+            stress_dir: r"C:\Users\O'Neil\AppData\Local\AfterSale\components\stress\1-x64".into(),
+            temp_dir: r"C:\Users\O'Neil\AppData\Local\AfterSale\oc\tmp".into(),
+        }
+    }
+
+    fn system_part(md: &str) -> &str {
+        md.split("\n# 客服規則").next().unwrap()
+    }
+
     #[test]
     fn agents_md_contents() {
         let c = sample(false);
-        let md = agents_md(&c, false, true);
+        let md = agents_md(&c, &env(false, true));
         assert!(md.contains(UTF8_PREFIX));
         assert!(md.contains("你沒有管理員權限"));
         assert!(md.contains("看不到圖片"));
+        assert!(md.contains("Snapshot"));
         assert!(md.contains("繁體中文"));
+        assert!(md.contains("PowerShell 5.1"));
+        assert!(md.contains("不要自行重新開機"));
+        assert!(md.contains("Blocked by configuration policy"));
+        assert!(md.contains("金鑰與密碼"));
         assert!(md.ends_with("先用命令，再用畫面。\n"));
-        let md = agents_md(&sample(true), true, true);
+        let md = agents_md(&sample(true), &env(true, true));
         assert!(md.contains("系統管理員權限執行"));
         assert!(md.contains("Screenshot"));
         assert!(!md.contains("看不到圖片"));
+        // text-only model without Windows-MCP still gets the note; vision without MCP has no 畫面 section
+        assert!(agents_md(&c, &env(true, false)).contains("看不到圖片"));
+        assert!(!agents_md(&sample(true), &env(true, false)).contains("## 畫面"));
+    }
+
+    #[test]
+    fn agents_md_sections_and_length() {
+        for (vision, admin, mcp) in [(false, false, true), (true, true, true), (false, true, false), (true, false, false)] {
+            let md = agents_md(&sample(vision), &env(admin, mcp));
+            let sys = system_part(&md);
+            for h in ["## 基本", "## Shell 命令", "## 工作方法", "## HWiNFO", "## 壓力測試"] {
+                assert!(sys.contains(h), "missing {h}");
+            }
+            let n = sys.lines().count();
+            assert!(n <= 120, "system rules have {n} lines");
+            // every PowerShell command we show starts with the UTF-8 prefix
+            for l in sys.lines().filter(|l| l.trim_start().starts_with('`') && l.contains("-File")) {
+                assert!(l.contains(UTF8_PREFIX), "{l}");
+            }
+        }
+        // no staff rules → no staff section
+        let mut c = sample(false);
+        c.rules = "  ".into();
+        assert!(!agents_md(&c, &env(true, true)).contains("# 客服規則"));
+    }
+
+    #[test]
+    fn agents_md_work_method() {
+        let md = agents_md(&sample(false), &env(true, true));
+        for t in ["先唯讀", "先蒐集證據再下結論", "「已證實」「較可能」或「待驗證」", "證明它的命令", "Windows 內建", "一次只改一個地方", "等客服確認後才做"] {
+            assert!(md.contains(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn agents_md_hwinfo() {
+        let md = agents_md(&sample(false), &env(true, true));
+        assert!(md.contains(r"`C:\Users\O'Neil\AppData\Local\AfterSale\tools\HWiNFO\HWiNFO64.exe`"));
+        assert!(md.contains("「傳送 HWiNFO」"));
+        // elevated: Start-Process only, always -max_time, path quoted for PowerShell
+        assert!(md.contains(r"Start-Process 'C:\Users\O''Neil\AppData\Local\AfterSale\tools\HWiNFO\HWiNFO64.exe' -ArgumentList '-l"));
+        assert!(md.contains("-max_time=60'"));
+        assert!(md.contains("& exe"));
+        assert!(md.contains("UTF-8 帶 BOM") && md.contains("`裝置|感測器 [單位]`"));
+        assert!(md.contains("不要修改 HWiNFO64.INI"));
+        // not elevated: never start it, ask for the restart as administrator
+        let md = agents_md(&sample(false), &env(false, true));
+        assert!(!md.contains("Start-Process"));
+        assert!(md.contains("以管理員身分重新啟動"));
+        // ARM64 exe
+        let mut e = env(true, true);
+        e.hwinfo_exe = "HWiNFO_ARM64.exe".into();
+        assert!(agents_md(&sample(false), &e).contains(r"HWiNFO\HWiNFO_ARM64.exe"));
+    }
+
+    #[test]
+    fn agents_md_stress_test() {
+        let e = env(true, true);
+        assert_eq!(e.stress_work_root(), r"C:\Users\O'Neil\AppData\Local\AfterSale\oc\tmp\AfterSaleStress");
+        let md = agents_md(&sample(false), &e);
+        let cmd = format!(
+            "`{UTF8_PREFIX} powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\\Users\\O''Neil\\AppData\\Local\\AfterSale\\components\\stress\\1-x64\\stress-run.ps1' -Seconds 600 -Tests cpu,ram,ssd -HwinfoDir 'C:\\Users\\O''Neil\\AppData\\Local\\AfterSale\\tools\\HWiNFO' -WorkRoot 'C:\\Users\\O''Neil\\AppData\\Local\\AfterSale\\oc\\tmp\\AfterSaleStress'`"
+        );
+        assert!(md.contains(&cmd), "exact command line:\n{md}");
+        for t in [
+            "背景執行（background）",
+            "（秒數 + 300）× 1000 毫秒",
+            "不要輪詢",
+            r"AfterSaleStress\progress.json",
+            r"New-Item -ItemType File -Force 'C:\Users\O''Neil\AppData\Local\AfterSale\oc\tmp\AfterSaleStress\STOP'",
+            r"AfterSaleStress\result.json",
+            "Win32_Battery",
+            "等客服確認後才開始",
+            "PASS 通過、FAIL 失敗、INCOMPLETE 未完成、SKIPPED 未測",
+            "WHEA",
+            "SMART",
+            "「未實測」",
+            "`sensors` 為 false",
+        ] {
+            assert!(md.contains(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn limit_and_reasoning_field() {
+        // 3.3.1 controllers send neither → nothing written (OpenCode defaults)
+        let c = sample(false);
+        let conf = opencode_config(&c, &paths(false));
+        assert!(conf["providers"]["support"]["models"]["main"].get("limit").is_none());
+        assert!(conf["providers"]["support"].get("compatibility").is_none());
+
+        let v: AgentConfig = serde_json::from_value(json!({
+            "model": { "format": "openai", "baseUrl": "https://api.moonshot.ai/v1", "apiKey": "k", "model": "kimi-k3.1-pro",
+                       "vision": true, "context": 1048576, "maxOutput": 131072, "reasoningField": "reasoning_content" },
+            "tools": { "hwinfoDir": "%LOCALAPPDATA%\\AfterSale\\tools\\HWiNFO" }
+        }))
+        .unwrap();
+        assert!(v.validate().is_ok());
+        assert_eq!(v.hwinfo_dir(), Some(r"%LOCALAPPDATA%\AfterSale\tools\HWiNFO"));
+        let conf = opencode_config(&v, &paths(true));
+        let prov = &conf["providers"]["support"];
+        assert_eq!(prov["models"]["main"]["limit"], json!({ "context": 1048576, "output": 131072 }));
+        assert_eq!(prov["compatibility"], json!({ "reasoningField": "reasoning_content" }));
+        assert_eq!(prov["models"]["main"]["modelID"], "kimi-k3.1-pro");
+
+        // only one of them / nulls / zero
+        let one: AgentConfig = serde_json::from_value(json!({
+            "model": { "format": "anthropic", "baseUrl": "https://api.minimax.io/anthropic/v1", "apiKey": "k", "model": "MiniMax-M4",
+                       "context": null, "maxOutput": 262144.0, "reasoningField": null },
+            "tools": null
+        }))
+        .unwrap();
+        assert_eq!(one.model.context, None);
+        assert_eq!(one.hwinfo_dir(), None);
+        let conf = opencode_config(&one, &paths(false));
+        assert_eq!(conf["providers"]["support"]["models"]["main"]["limit"], json!({ "output": 262144 }));
+        assert!(conf["providers"]["support"].get("compatibility").is_none());
+        let zero: AgentConfig = serde_json::from_value(json!({
+            "model": { "format": "openai", "baseUrl": "https://x.example", "apiKey": "k", "model": "m", "context": 0, "reasoningField": " " },
+            "tools": { "hwinfoDir": "" }
+        }))
+        .unwrap();
+        assert_eq!(zero.model.context, None);
+        assert_eq!(zero.model.reasoning_field(), None);
+        assert_eq!(zero.hwinfo_dir(), None);
+        assert!(opencode_config(&zero, &paths(false))["providers"]["support"]["models"]["main"].get("limit").is_none());
+    }
+
+    #[test]
+    fn invalid_new_fields() {
+        let mut c = sample(false);
+        c.model.reasoning_field = Some("content".into());
+        assert!(c.validate().is_err(), "reserved OpenAI field");
+        c.model.reasoning_field = Some("reasoning content".into());
+        assert!(c.validate().is_err());
+        c.model.reasoning_field = Some("reasoning".into());
+        assert!(c.validate().is_ok());
+        c.model.context = Some(MAX_TOKENS + 1);
+        assert!(c.validate().is_err());
+        let mut c = sample(false);
+        c.tools = Some(ToolsConfig { hwinfo_dir: Some("C:\\a\nb".into()) });
+        assert!(c.validate().is_err());
+        assert!(serde_json::from_value::<AgentConfig>(json!({
+            "model": { "format": "openai", "baseUrl": "https://x.example", "apiKey": "k", "model": "m", "context": "big" }
+        }))
+        .is_err());
     }
 }

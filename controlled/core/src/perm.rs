@@ -126,6 +126,42 @@ try {
 } catch { 'SR:error' }
 "#;
 
+/// (3.4.0) Run as administrator before the engine starts: deletes every **inbound block** rule of the local
+/// firewall policy (`PersistentStore`, where Windows' "allow access?" prompt records a cancel) whose program is our
+/// engine exe (`%AS_ENGINE_PATH%`; any name, any profile, path compared case-insensitively after expanding
+/// environment variables). Rules are removed by their unique id, so no other rule is touched; rules from group
+/// policy are not in that store and stay (the check then still says 已封鎖 → contact IT).
+/// Prints `FWDEL:<deleted>|<failed>` (or `FWDEL:error`).
+pub fn unblock_script() -> String {
+    let mut s = String::from("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n");
+    s.push_str(&format!("$exe = [Environment]::GetEnvironmentVariable('{ENGINE_ENV}')\n"));
+    s.push_str(UNBLOCK_SCRIPT);
+    s
+}
+
+const UNBLOCK_SCRIPT: &str = r#"
+try {
+  if (-not $exe) { throw 'no engine path' }
+  $del = 0; $fail = 0
+  $rules = @(Get-NetFirewallRule -Direction Inbound -Action Block -PolicyStore PersistentStore -ErrorAction Stop)
+  foreach ($r in $rules) {
+    $p = $null
+    try { $p = [string](Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $r -ErrorAction Stop).Program } catch {}
+    if (-not $p -or $p -eq 'Any') { continue }
+    if ([Environment]::ExpandEnvironmentVariables($p) -ine $exe) { continue }
+    try { Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore -ErrorAction Stop; $del++ } catch { $fail++ }
+  }
+  "FWDEL:$del|$fail"
+} catch { 'FWDEL:error' }
+"#;
+
+/// `(deleted, failed)` from [`unblock_script`]; `None` when the script failed.
+pub fn parse_unblock(output: &str) -> Option<(u32, u32)> {
+    let rest = output.lines().map(str::trim).find_map(|l| l.strip_prefix("FWDEL:"))?;
+    let (a, b) = rest.split_once('|')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
 fn flags(rest: &str, n: usize) -> Option<Vec<bool>> {
     let parts: Vec<&str> = rest.split('|').collect();
     if parts.len() < n {
@@ -206,14 +242,26 @@ pub fn firewall_item(admin: bool, fw: Option<FwFacts>) -> CheckItem {
             None,
         );
     }
-    // Block rules win over allow rules in Windows Firewall.
+    // Block rules win over allow rules in Windows Firewall. (3.4.0) As administrator the program deletes the
+    // engine's local block rules before it starts the engine, so one still there comes from group policy.
     if f.block {
-        return item(
-            Level::Warn,
-            "已封鎖",
-            format!("Windows 防火牆裡有封鎖這個程式的規則（通常是之前詢問時沒有按「允許」）。{RELAY_STILL_WORKS}"),
-            Some("可以請客服在「Windows 防火牆 → 允許應用程式」裡改成允許。"),
-        );
+        if admin {
+            return item(
+                Level::Warn,
+                "已封鎖",
+                format!("Windows 防火牆裡有封鎖這個程式的規則，程式無法自動解除，可能是公司 IT 統一設定的防火牆，請聯絡 IT。{RELAY_STILL_WORKS}"),
+                None,
+            );
+        }
+        return CheckItem {
+            action: Some(Action::Elevate),
+            ..item(
+                Level::Warn,
+                "已封鎖",
+                format!("Windows 防火牆裡有封鎖這個程式的規則（通常是之前詢問時沒有按「允許」）。{RELAY_STILL_WORKS}"),
+                Some("以管理員身分重新啟動後會自動解除。"),
+            )
+        };
     }
     if f.allow {
         return item(Level::Ok, "已允許", "客服可以直接連到這台電腦，畫面比較順。".into(), None);
@@ -307,6 +355,27 @@ mod tests {
     }
 
     #[test]
+    fn unblock_script_only_touches_engine_block_rules() {
+        let s = unblock_script();
+        assert!(s.contains("$exe = [Environment]::GetEnvironmentVariable('AS_ENGINE_PATH')"));
+        assert!(s.contains("Get-NetFirewallRule -Direction Inbound -Action Block -PolicyStore PersistentStore"));
+        assert!(s.contains("[Environment]::ExpandEnvironmentVariables($p) -ine $exe"));
+        // removed by unique id, never by display name (another program's rule may share it)
+        assert!(s.contains("Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore"));
+        assert!(!s.contains("DisplayName"));
+        assert!(!s.contains("netsh"));
+        assert!(s.contains("\"FWDEL:$del|$fail\""));
+    }
+
+    #[test]
+    fn parses_unblock_output() {
+        assert_eq!(parse_unblock("x\r\nFWDEL:2|0\r\n"), Some((2, 0)));
+        assert_eq!(parse_unblock("FWDEL:0|1"), Some((0, 1)));
+        assert_eq!(parse_unblock("FWDEL:error"), None);
+        assert_eq!(parse_unblock(""), None);
+    }
+
+    #[test]
     fn parses_both_lines() {
         let (fw, sr) = parse("noise\r\nFW:1|0|1|0\r\nSR:0|0|1|C:\r\n");
         assert_eq!(fw, Some(FwFacts { enabled: true, block_all: false, allow: true, block: false }));
@@ -337,6 +406,14 @@ mod tests {
         // a block rule wins over an allow rule
         let b = firewall_item(true, f(true, false, true, true));
         assert_eq!((b.level, b.state), (Level::Warn, "已封鎖"));
+        // (3.4.0) as administrator the block rules were deleted at start: one left = group policy → IT
+        assert!(b.desc.contains("可能是公司 IT 統一設定的防火牆，請聯絡 IT"));
+        assert_eq!((b.action, b.note), (None, None));
+        // without rights: restart as administrator removes it
+        let nb = firewall_item(false, f(true, false, false, true));
+        assert_eq!((nb.level, nb.state, nb.action), (Level::Warn, "已封鎖", Some(Action::Elevate)));
+        assert_eq!(nb.note, Some("以管理員身分重新啟動後會自動解除。"));
+        assert!(!nb.desc.contains("IT"));
         assert_eq!(firewall_item(false, f(true, false, true, false)).level, Level::Ok);
         let none = firewall_item(false, f(true, false, false, false));
         assert_eq!((none.level, none.state, none.note), (Level::Warn, "未允許", Some("以管理員身分執行時會自動允許。")));

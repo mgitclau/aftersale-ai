@@ -238,8 +238,8 @@ impl Agent {
         // The config is far larger than an environment variable can hold (danger list) → file.
         let conf_text = serde_json::to_string_pretty(&conf).map_err(|e| e.to_string())?;
         std::fs::write(cfg_dir.join("opencode.json"), conf_text).map_err(|e| e.to_string())?;
-        std::fs::write(cfg_dir.join("AGENTS.md"), agentcfg::agents_md(cfg, app.admin, wmcp.is_some()))
-            .map_err(|e| e.to_string())?;
+        let rules_env = crate::tools::rules_env(app, cfg, wmcp.is_some());
+        std::fs::write(cfg_dir.join("AGENTS.md"), agentcfg::agents_md(cfg, &rules_env)).map_err(|e| e.to_string())?;
         if std::path::Path::new(r"C:\ProgramData\opencode").exists() {
             log::warn!("%ProgramData%\\opencode exists and overrides our OpenCode settings");
         }

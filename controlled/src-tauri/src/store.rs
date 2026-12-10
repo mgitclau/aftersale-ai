@@ -1,5 +1,5 @@
 //! Persistent per-user state (`state.dat`, DPAPI-encrypted JSON): the current RustDesk password,
-//! its expiry, and the customer's own RustDesk servers.
+//! its expiry, the customer's own RustDesk servers, and (3.4.0) where HWiNFO was installed.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -16,6 +16,24 @@ pub struct CustomServer {
     pub key: String,
 }
 
+/// (3.4.0) An HWiNFO folder we installed (it holds the staff's Pro key). Recorded before the key is written, so a
+/// crash cannot leave the key behind unnoticed: the next start removes it when `cleanup` is set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HwinfoRecord {
+    /// Random id of this install (a cleanup only removes the install it was started for).
+    pub id: String,
+    pub dir: String,
+    #[serde(default)]
+    pub exe: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub at_ms: i64,
+    /// Delete it when the session ends (the staff's 斷開時刪除 setting).
+    pub cleanup: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Persisted {
@@ -27,6 +45,8 @@ pub struct Persisted {
     pub servers: Vec<CustomServer>,
     #[serde(default)]
     pub active: String,
+    #[serde(default)]
+    pub hwinfo: Option<HwinfoRecord>,
 }
 
 pub struct Store {

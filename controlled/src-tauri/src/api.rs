@@ -70,7 +70,7 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<Body> {
     }
     let allowed: Method = match route {
         "/status" | "/info" => Method::GET,
-        "/agent/config" => Method::PUT,
+        "/agent/config" | "/tools/hwinfo" => Method::PUT,
         "/agent/pair" | "/agent/stop" | "/agent/start" | "/agent/update" | "/session/close" | "/session/open" => Method::POST,
         _ => return err(StatusCode::NOT_FOUND, "not_found", None),
     };
@@ -105,6 +105,8 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<Body> {
             ok()
         }
         "/agent/update" => agent_update(&app, req).await,
+        // (3.4.0) streamed, up to 64 MB (the 8 MB JSON limit is for the other routes)
+        "/tools/hwinfo" => crate::tools::upload_hwinfo(&app, req).await,
         "/session/close" => {
             app.close_session(CloseReason::Staff).await;
             ok()
@@ -189,6 +191,7 @@ async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
     }
     log::info!("session opened by {staff:?} (controller {:?})", body.controller_version);
     crate::restore::start(app);
+    crate::tools::on_session_open(app);
     prefetch_components(app);
     json_resp(
         StatusCode::OK,
@@ -196,9 +199,12 @@ async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
     )
 }
 
-/// Starts downloading missing components as soon as a session opens (before the model config arrives).
+/// Starts downloading missing components as soon as a session opens (before the model config arrives); (3.4.0) then
+/// the stress-test bundle, which never blocks the agent.
 fn prefetch_components(app: &Arc<App>) {
     if components::installed_opencode(app).is_some() && components::installed_wmcp(app).is_some() {
+        let app2 = app.clone();
+        app.rt.spawn(async move { crate::tools::ensure_stress(&app2).await });
         return;
     }
     let app2 = app.clone();
@@ -219,6 +225,9 @@ fn prefetch_components(app: &Arc<App>) {
             log::warn!("prefetch windows-mcp: {e}");
         }
         app2.agent.reset_idle();
+        if app2.session_active() {
+            crate::tools::ensure_stress(&app2).await;
+        }
     });
 }
 
@@ -231,10 +240,14 @@ async fn agent_config(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
         return err(StatusCode::BAD_REQUEST, "invalid_config", Some(&m));
     }
     log::info!(
-        "agent config: format={:?} model={} vision={} danger={} default={:?}",
+        "agent config: format={:?} model={} vision={} context={:?} maxOutput={:?} reasoningField={:?} hwinfoDir={:?} danger={} default={:?}",
         cfg.model.format,
         cfg.model.model,
         cfg.model.vision,
+        cfg.model.context,
+        cfg.model.max_output,
+        cfg.model.reasoning_field(),
+        cfg.hwinfo_dir(),
         cfg.danger.len(),
         cfg.default_action
     );
@@ -312,5 +325,6 @@ pub fn status(app: &App) -> Value {
         "admin": app.admin,
         "system": system,
         "rustdesk": { "id": rd_id, "version": RUSTDESK_VERSION },
+        "tools": app.tools.status(),
     })
 }

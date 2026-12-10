@@ -1,6 +1,6 @@
 //! Built-in component manifest (`components/manifest.json`, compiled in).
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 
 /// The manifest file shipped in the repo. Only versions listed here can ever be installed.
@@ -25,6 +25,14 @@ impl Arch {
         match self {
             Arch::X64 => "x64",
             Arch::Arm64 => "arm64",
+        }
+    }
+    /// `"x64"` / `"arm64"` (e.g. the native OS architecture), anything else = x64.
+    pub fn from_name(name: &str) -> Arch {
+        if name.eq_ignore_ascii_case("arm64") || name.eq_ignore_ascii_case("aarch64") {
+            Arch::Arm64
+        } else {
+            Arch::X64
         }
     }
 }
@@ -79,6 +87,30 @@ impl VersionedComponent {
     }
 }
 
+/// (3.4.0) Stress-test bundle (`stress-run.ps1`, `stress-cleanup.ps1`, tools), GitHub release `stress-v<version>` of
+/// this repo. Downloaded after `session/open`, unpacked to `components\stress\<version>-<arch>`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StressTools {
+    pub version: String,
+    pub x64: Asset,
+    pub arm64: Asset,
+}
+
+impl StressTools {
+    pub fn get(&self, arch: Arch) -> &Asset {
+        match arch {
+            Arch::X64 => &self.x64,
+            Arch::Arm64 => &self.arm64,
+        }
+    }
+}
+
+/// A malformed or missing `stressTools` entry must never break the manifest (it only disables the stress tools).
+fn lenient_stress<'de, D: Deserializer<'de>>(d: D) -> Result<Option<StressTools>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenCode {
     pub default: String,
@@ -104,6 +136,10 @@ pub struct Manifest {
     pub windows_mcp: VersionedComponent,
     #[serde(rename = "rustdeskServer")]
     pub rustdesk_server: RustdeskServer,
+    /// `None` when absent or not parseable. Placeholder values (sha256 `TBD`) parse; [`Asset::is_pinned`] then
+    /// says the release is not available yet.
+    #[serde(rename = "stressTools", default, deserialize_with = "lenient_stress")]
+    pub stress_tools: Option<StressTools>,
 }
 
 impl Manifest {
@@ -138,5 +174,25 @@ mod tests {
         assert!(m.opencode_asset("0.0.0", Arch::X64).is_none());
         assert_eq!(m.rustdesk_server.host, "129.225.174.172");
         assert_eq!(m.windows_mcp.get(Arch::Arm64).file_name(), "windows-mcp-0.9.1-py3.14.10-win-arm64.zip");
+        let st = m.stress_tools.as_ref().expect("stressTools");
+        assert!(!st.version.is_empty());
+        let base = format!("https://github.com/mgitclau/aftersale-ai/releases/download/stress-v{}/", st.version);
+        assert_eq!(st.get(Arch::X64).url, format!("{base}aftersale-stress-{}-x64.zip", st.version));
+        assert_eq!(st.get(Arch::Arm64).url, format!("{base}aftersale-stress-{}-arm64.zip", st.version));
+    }
+
+    #[test]
+    fn stress_tools_entry_is_optional_and_lenient() {
+        let mut v: serde_json::Value = serde_json::from_str(MANIFEST_JSON).unwrap();
+        v["stressTools"] = serde_json::json!({ "version": "1", "x64": { "url": "u", "sha256": "TBD", "size": "TBD" } });
+        let m: Manifest = serde_json::from_value(v.clone()).unwrap();
+        assert!(m.stress_tools.is_none(), "broken entry disables the stress tools only");
+        v["stressTools"] = serde_json::json!({ "version": "1", "x64": { "url": "u", "sha256": "TBD" }, "arm64": { "url": "u", "sha256": "TBD", "size": 0 } });
+        let m: Manifest = serde_json::from_value(v.clone()).unwrap();
+        assert!(!m.stress_tools.unwrap().x64.is_pinned(), "placeholder parses but is not pinned");
+        v.as_object_mut().unwrap().remove("stressTools");
+        assert!(serde_json::from_value::<Manifest>(v).unwrap().stress_tools.is_none());
+        assert_eq!(Arch::from_name("ARM64"), Arch::Arm64);
+        assert_eq!(Arch::from_name("x64"), Arch::X64);
     }
 }

@@ -1,5 +1,5 @@
-//! Downloading, verifying (SHA256 from the compiled-in manifest) and installing OpenCode and the
-//! Windows-MCP bundle into `%LOCALAPPDATA%\AfterSale\components` as the current user.
+//! Downloading, verifying (SHA256 from the compiled-in manifest) and installing OpenCode, the
+//! Windows-MCP bundle and (3.4.0) the stress-test bundle into `%LOCALAPPDATA%\AfterSale\components` as the current user.
 
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aftersale_core::manifest::Asset;
+use aftersale_core::tools::{STRESS_CLEANUP, STRESS_RUN};
 use sha2::{Digest, Sha256};
 
 use crate::app::App;
@@ -133,6 +134,58 @@ pub async fn ensure_wmcp(app: &Arc<App>, progress: Progress<'_>, cancelled: &(dy
     .await;
     log::info!("windows-mcp warm-up: {:?}", warm.map(|r| r.map_err(|e| e.to_string())));
     Ok(bundle)
+}
+
+/// (3.4.0) Folder of the stress-test bundle for this PC's own architecture (`components\stress\<version>-<arch>`),
+/// installed or not; `None` when the manifest has no `stressTools`.
+pub fn stress_dir(app: &App) -> Option<PathBuf> {
+    let st = app.manifest.stress_tools.as_ref()?;
+    Some(app.paths.components.join("stress").join(format!("{}-{}", st.version, crate::tools::native_arch().as_str())))
+}
+
+fn stress_complete(dir: &Path) -> bool {
+    dir.join(STRESS_RUN).is_file() && dir.join(STRESS_CLEANUP).is_file()
+}
+
+/// Version and folder of the installed stress-test bundle.
+pub fn installed_stress(app: &App) -> Option<(String, PathBuf)> {
+    let st = app.manifest.stress_tools.as_ref()?;
+    let dir = stress_dir(app)?;
+    if marker_ok(&dir, st.get(crate::tools::native_arch())) && stress_complete(&dir) {
+        Some((st.version.clone(), dir))
+    } else {
+        None
+    }
+}
+
+/// Ensures the stress-test bundle is installed; returns its folder. The caller serialises calls (it does not take
+/// the OpenCode/Windows-MCP lock, so it never delays the agent).
+pub async fn ensure_stress(app: &Arc<App>, progress: Progress<'_>, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<PathBuf, String> {
+    if let Some((_, dir)) = installed_stress(app) {
+        return Ok(dir);
+    }
+    let st = app.manifest.stress_tools.as_ref().ok_or("這個版本沒有壓力測試工具")?;
+    let asset = st.get(crate::tools::native_arch()).clone();
+    if !asset.is_pinned() {
+        return Err("壓力測試工具尚未發佈（缺少校驗值）".into());
+    }
+    let dir = stress_dir(app).ok_or("這個版本沒有壓力測試工具")?;
+    let label = format!("壓力測試工具 {}", st.version);
+    install(app, &asset, &dir, &label, progress, cancelled).await?;
+    if !stress_complete(&dir) {
+        remove_dir_retry(&dir);
+        return Err("壓力測試工具壓縮檔內容不正確".into());
+    }
+    // Other versions / architectures of the bundle (their cleanup already ran at the end of their sessions).
+    if let Ok(rd) = std::fs::read_dir(app.paths.components.join("stress")) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && !crate::paths::same_path(&p, &dir) && !p.to_string_lossy().contains(".tmp") {
+                remove_dir_retry(&p);
+            }
+        }
+    }
+    Ok(dir)
 }
 
 async fn install(

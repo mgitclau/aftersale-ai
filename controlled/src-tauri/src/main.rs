@@ -13,6 +13,7 @@ mod rustdesk;
 mod server;
 mod store;
 mod sysinfo;
+mod tools;
 mod win;
 
 use std::sync::atomic::Ordering;
@@ -150,6 +151,7 @@ fn run(paths: Paths, admin: bool) {
         }
     }
     cleanup_stale_connection_dirs(&app);
+    tools::startup(&app);
     sysinfo::spawn(app.sys.clone());
     *app.rd_tx.lock().unwrap() = Some(rustdesk::spawn(app.clone()));
     app.rd_send(RdCmd::Restart);
@@ -254,6 +256,11 @@ fn shutdown(app: &Arc<App>) {
     let _ = app.rt.block_on(async move {
         tokio::time::timeout(Duration::from_secs(10), a.close_session(CloseReason::Exit)).await
     });
+    // (3.4.0) stress-test leftovers and HWiNFO (with the key) when it is to be deleted
+    let a = app.clone();
+    if app.rt.block_on(async move { tokio::time::timeout(Duration::from_secs(40), tools::on_exit(&a)).await }).is_err() {
+        log::warn!("tools cleanup did not finish at exit; it is repeated at the next start");
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     app.rd_send(RdCmd::Shutdown(tx));
     let _ = rx.recv_timeout(Duration::from_secs(15));

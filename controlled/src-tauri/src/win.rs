@@ -501,6 +501,45 @@ pub fn powershell(script: &str) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Same, synchronous, with extra environment variables and a time limit (the process is killed after `timeout`).
+pub fn powershell_env_timeout(script: &str, env: &[(&str, &str)], timeout: std::time::Duration) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(powershell_exe());
+    cmd.args(powershell_args(script))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn()?;
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no answer within {} s", timeout.as_secs())));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let out = reader.join().unwrap_or_default();
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// Same, async, with extra environment variables (to pass values without quoting them into the script); the
 /// process is killed when it runs longer than `timeout`.
 pub async fn powershell_async(script: &str, env: &[(&str, &str)], timeout: std::time::Duration) -> std::io::Result<String> {

@@ -89,6 +89,8 @@ pub struct App {
     pub session: Mutex<Option<Session>>,
     pub agent: Agent,
     pub components: Components,
+    /// (3.4.0) HWiNFO sent by the staff and the stress-test bundle.
+    pub tools: crate::tools::Tools,
     pub restore: Mutex<RestoreStatus>,
     pub sys: Arc<Mutex<Option<SystemSnapshot>>>,
     pub http_error: Mutex<Option<String>>,
@@ -142,6 +144,7 @@ impl App {
             session: Mutex::new(None),
             agent: Agent::new(),
             components: Components::new(),
+            tools: crate::tools::Tools::new(),
             restore: Mutex::new(restore),
             sys: Arc::new(Mutex::new(None)),
             http_error: Mutex::new(None),
@@ -257,6 +260,11 @@ impl App {
         self.agent.clear_config();
         let _guard = self.closing.lock().await;
         self.agent.stop(self).await;
+        // (3.4.0) The agent's Job has ended the test tools; clean up after them and delete HWiNFO if asked to
+        // (background; at program exit `tools::on_exit` does it instead).
+        if had.is_some() && reason != CloseReason::Exit {
+            crate::tools::on_session_end(self, reason);
+        }
         if let Some(n) = notice {
             if had.is_some() {
                 // Let the controller learn from /info that the customer ended it, then cut (see the constant).
