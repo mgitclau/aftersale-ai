@@ -4,6 +4,7 @@
 
 const P = require('../shared/providers');
 const { friendlyNetError } = require('./net');
+const { httpFetch } = require('./http');
 
 const TIMEOUT_MS = 10000;
 
@@ -14,7 +15,7 @@ async function fetchModelList(providerId, regionId, apiKey, fetchImpl, opts) {
   const r = P.regionOf(p, regionId);
   if (!r.listModels) return { ok: true, builtin: true, models: P.modelsFor(null, p, r), note: P.builtinNote(p), parser: null };
   if (!apiKey) return { ok: false, message: '請先貼上金鑰' };
-  const f = fetchImpl || fetch;
+  const f = fetchImpl || httpFetch; // IPv4 first: a dual-stack PC with broken IPv6 must not time out (3.4.0 O-4)
   const timeoutMs = (opts && opts.timeoutMs) || TIMEOUT_MS;
   let res, text;
   try {

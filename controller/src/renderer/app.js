@@ -434,8 +434,10 @@ function hwStripHTML(rid) {
     const at = h.state === 'ready' ? h.at : up.at;
     const ver = h.state === 'ready' ? h.version : up.version;
     const resend = btn('hwSend', '重新傳送');
-    if (k.status.admin === false) return box('warn', '<span class="upd warn">需管理員權限</span>', '已傳送，但被控端是一般權限，讀不到感測器。請客戶在被控端「設定 › 權限檢查」按「以管理員身分重新啟動」', resend);
-    return box('ok', '<span class="upd ok">已就緒</span>', `AI 可以讀溫度、降頻和風扇${ver ? ' · v' + esc(ver) : ''}${at ? ' · ' + esc(clock(at)) + ' 傳送' : ''}`, resend,
+    // O-3: a failed re-send leaves the earlier install in place — say so on the strip, not only in a toast
+    const failed = up && up.st === 'error' ? `<small class="fail">重新傳送失敗，仍用之前的版本：${esc(up.error)}</small>` : '';
+    if (k.status.admin === false) return box('warn', '<span class="upd warn">需管理員權限</span>', '已傳送，但被控端是一般權限，讀不到感測器。請客戶在被控端「設定 › 權限檢查」按「以管理員身分重新啟動」' + failed, resend);
+    return box(failed ? 'warn' : 'ok', '<span class="upd ok">已就緒</span>', `AI 可以讀溫度、降頻和風扇${ver ? ' · v' + esc(ver) : ''}${at ? ' · ' + esc(clock(at)) + ' 傳送' : ''}${failed}`, resend,
       dir ? `<span class="hint mono path" title="${esc(dir)}">${esc(dir)}</span>` : '');
   }
   if (h.state === 'receiving') return box('', '接收中…', '客戶電腦正在接收 HWiNFO');

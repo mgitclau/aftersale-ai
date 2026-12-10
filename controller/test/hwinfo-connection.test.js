@@ -71,6 +71,10 @@ test('send → progress → 核對 → ready from Status.tools; 斷開 with clea
   assert.ok(remote.length > 0, 'no progress from Status.tools.hwinfo.received');
   assert.ok(remote.every(g => g.total === files.zip.size && g.sent <= g.total));
   assert.ok(remote.every(g => (g.phase === 'verifying') === (g.sent === g.total)));
+  // B-2: one source only (this mock reports received / total), and the bar never goes backwards
+  assert.ok(progress.every(g => g.source === 'controlled'), JSON.stringify(progress.filter(g => g.source !== 'controlled').slice(0, 2)));
+  const pct = progress.map(g => (g.phase === 'verifying' ? 100 : Math.floor(g.sent / g.total * 100)));
+  assert.ok(pct.every((v, i) => i === 0 || v >= pct[i - 1]), pct.join(','));
   assert.ok(await until(() => c.status.tools.hwinfo.state === 'ready', 3000));
   assert.strictEqual(c.hw, null, 'own marker gives way to Status.tools');
   assert.strictEqual(c.status.tools.hwinfo.exe, 'C:\\Users\\mock\\AppData\\Local\\AfterSale\\tools\\HWiNFO\\HWiNFO64.exe');
@@ -148,21 +152,41 @@ test('bad_dest from the controlled side is answered before the body is sent', as
   await c.disconnect();
 });
 
-test('progress prefers Status.tools.hwinfo received / total over our own count', () => {
+test('progress: received / total only (from 0 %), our own count only for controlled programs without it; never backwards', () => {
   const c = new Connection(ctxFor(1, null), { rid: '123456789', password: '12345678' });
-  c.hw = { st: 'verifying', sent: 1000, total: 1000 }; // everything went into the local RustDesk port already
-  assert.deepStrictEqual(c.hwProgress(), { sent: 1000, total: 1000, phase: 'verifying', source: 'local' });
-  c.status = { tools: { hwinfo: { state: 'receiving', received: 300, total: 985 } } };
+  const idle = { state: 'none', received: null, total: null };
+  // a controlled program that reports received / total (keys present, null while idle)
+  c.status = { tools: { hwinfo: { ...idle } } };
+  c.hw = { st: 'verifying', sent: 1000, total: 1015, zipSize: 985 }; // everything already went into the local RustDesk port
+  c.hwRemoteCapable = true; c.hwShown = null;
+  assert.deepStrictEqual(c.hwProgress(), { sent: 0, total: 985, phase: 'sending', source: 'controlled' });
+  c.status.tools.hwinfo = { state: 'receiving', received: 300, total: 985 };
   assert.deepStrictEqual(c.hwProgress(), { sent: 300, total: 985, phase: 'sending', source: 'controlled' });
   assert.deepStrictEqual(c.snapshot().hw.progress, { sent: 300, total: 985, phase: 'sending', source: 'controlled' });
+  c.status.tools.hwinfo.received = 200; // an older status arriving late: not backwards
+  assert.strictEqual(c.hwProgress().sent, 300);
   c.status.tools.hwinfo.received = 985;
   assert.strictEqual(c.hwProgress().phase, 'verifying');
-  // an older controlled program (no received / total) or a stale state → our own count
-  c.status = { tools: { hwinfo: { state: 'receiving', received: null, total: null } } };
-  assert.strictEqual(c.hwProgress().source, 'local');
-  c.status = { tools: { hwinfo: { state: 'ready', received: null, total: null } } };
-  assert.strictEqual(c.hwProgress().source, 'local');
+  c.status.tools.hwinfo = { ...idle, state: 'ready' }; // installed, our request not answered yet: stays 核對
+  assert.deepStrictEqual(c.hwProgress(), { sent: 985, total: 985, phase: 'verifying', source: 'controlled' });
+  // an older controlled program (no received / total in its Status): our own count, 核對 when our body is sent
+  c.status = { tools: { hwinfo: { state: 'receiving' } } };
+  c.hw = { st: 'sending', sent: 400, total: 1015, zipSize: 985 }; c.hwRemoteCapable = false; c.hwShown = null;
+  assert.deepStrictEqual(c.hwProgress(), { sent: 400, total: 1015, phase: 'sending', source: 'local' });
+  c.hw.st = 'verifying';
+  assert.strictEqual(c.hwProgress().phase, 'verifying');
   c.hw = { st: 'cancelled' };
   assert.strictEqual(c.hwProgress(), null);
   assert.deepStrictEqual(c.snapshot().hw, { st: 'cancelled' });
+});
+
+test('a failed re-send stays on the strip while the earlier install is still ready (O-3)', () => {
+  const c = new Connection(ctxFor(1, null), { rid: '123456789', password: '12345678' });
+  c.state = 'connected';
+  c.hw = { st: 'error', error: '客戶電腦上舊的 HWiNFO 還在執行或被佔用，無法更換。請等它結束後再傳一次' };
+  c.onStatus({ agent: {}, tools: { hwinfo: { state: 'ready', error: '舊的 HWiNFO 正在執行或被佔用', received: null, total: null } } });
+  assert.strictEqual(c.hw.st, 'error');
+  c.hw = { st: 'cancelled' };
+  c.onStatus({ agent: {}, tools: { hwinfo: { state: 'ready', error: '傳送中斷', received: null, total: null } } });
+  assert.strictEqual(c.hw, null);
 });

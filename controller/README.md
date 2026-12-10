@@ -15,6 +15,7 @@ UI = the product owner's Demo v5 (`v3.2/Windows售后AI控制中心_远程连接
 | `src/main/store.js` | JSON files in `%APPDATA%\AfterSaleController` (settings, customers, templates, log); model API keys (one per provider, 3.4.0) encrypted with `safeStorage`; 3.3.1 settings migrated once (old file kept as `settings-3.3.1.json`); HWiNFO zip + key copies in `hwinfo\` |
 | `src/main/net.js` | `/__as/v1` client, free-port search, 測試連線 (real minimal model call) |
 | `src/shared/providers.json`, `providers.js` | 3.4.0 model provider presets (DeepSeek / Kimi / MiniMax / GLM / 自訂; research `model-providers.md` §8): regions, models, list parsers, merge, migration, resolved `AgentConfig.model` |
+| `src/main/http.js` | Outbound HTTPS of the main process (取得模型清單, 測試連線): IPv4 first, IPv6 only as fallback, happy eyeballs — a PC with broken IPv6 no longer times out (VM 3.4.0 O-4) |
 | `src/main/models.js` | 取得模型清單 (`GET <listModels.url>`, Bearer, 10 s) — main process only, the key never reaches the renderer |
 | `src/main/agentconfig.js` | Builds the `AgentConfig` (contract §3; 3.4.0: `model.context / maxOutput / reasoningField`, `tools.hwinfoDir`) |
 | `src/main/hwinfo.js` | 傳送 HWiNFO: 位置 check, zip central-directory check, local copy + SHA256, streamed `PUT /tools/hwinfo` (`Expect: 100-continue`, progress, abort) |

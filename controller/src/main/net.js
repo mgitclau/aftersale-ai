@@ -73,7 +73,7 @@ function joinUrl(base, p) {
 }
 
 async function testModel(cfg, fetchImpl) {
-  const f = fetchImpl || fetch;
+  const f = fetchImpl || require('./http').httpFetch; // IPv4 first (3.4.0 O-4), see http.js
   const started = Date.now();
   const base = String(cfg.baseUrl || '').trim();
   if (!/^https?:\/\//i.test(base)) return { ok: false, message: 'API 地址要以 http:// 或 https:// 開頭' };

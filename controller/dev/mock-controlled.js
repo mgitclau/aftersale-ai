@@ -10,7 +10,8 @@
 // Usage: node dev/mock-controlled.js [--port 47321] [--id 123456789] [--slow] [--old] [--no-admin] [--arch arm64]
 //   --old       behave like a 3.3.x controlled program: no Status.tools, no PUT /tools/hwinfo (404)
 //   --no-admin  admin=false (HWiNFO strip → 需管理員權限)
-//   MOCK_HW_RATE=<bytes/s> throttles the HWiNFO upload (default 3 MB/s); MOCK_HW_FAIL=<error code> answers that error.
+//   MOCK_HW_RATE=<bytes/s> throttles the HWiNFO upload (default 3 MB/s); MOCK_HW_FAIL=<error code> answers that error
+//   (MOCK_HW_FAIL_FROM=2: only from the second upload on, e.g. in_use after a first good one).
 // Then start the controller with AS_DEV_DIRECT=1 (automatic on macOS / Linux).
 
 const http = require('http');
@@ -31,6 +32,8 @@ const ARCH = arg('arch', 'x64');
 const HW_RATE = Number(process.env.MOCK_HW_RATE || 3 * 1024 * 1024);
 const HW_FAIL = process.env.MOCK_HW_FAIL || '';
 const HW_IDLE_MS = Number(process.env.MOCK_HW_IDLE_MS || 5000);
+const HW_FAIL_FROM = Number(process.env.MOCK_HW_FAIL_FROM || 1); // MOCK_HW_FAIL applies from the n-th upload on
+let hwUploads = 0;
 const { zipEntryNames } = require('../src/main/hwinfo');
 const OC_BIN = process.env.MOCK_OPENCODE_BIN || '';
 const MANIFEST = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'components', 'manifest.json'), 'utf8')); } catch (_) { return { opencode: { versions: { '2.4.3': {} } } }; } })();
@@ -272,7 +275,12 @@ function hwinfoUpload(req, res) {
   const len = Number(req.headers['content-length'] || 0);
   if (len > 64 * 1024 * 1024) return fail(413, 'body_too_large');
   const FAIL_STATUS = { bad_dest: 400, bad_key: 400, bad_request: 400, upload_aborted: 400, no_session: 409, busy: 409, in_use: 409, install_failed: 500 };
-  if (HW_FAIL && HW_FAIL !== 'late') return fail(FAIL_STATUS[HW_FAIL] || 422, HW_FAIL);
+  hwUploads++;
+  if (HW_FAIL && HW_FAIL !== 'late' && hwUploads >= HW_FAIL_FROM) {
+    // like tools.rs: a failed re-send keeps the earlier install (ready) with error set
+    if (hwinfo.state === 'ready') hwinfo.error = HW_FAIL === 'in_use' ? '舊的 HWiNFO 正在執行或被佔用，無法取代；請等它結束後再傳' : HW_FAIL;
+    return fail(FAIL_STATUS[HW_FAIL] || 422, HW_FAIL);
+  }
   const cleanup = req.headers['x-as-cleanup'] !== '0';
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-mock-hw-'));
   const tmp = path.join(tmpDir, 'upload.zip');

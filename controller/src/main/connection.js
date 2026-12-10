@@ -110,7 +110,7 @@ class Connection extends EventEmitter {
       view: { state: this.viewState, error: this.viewError },
       oc: { running: this.oc.active.length > 0, pending: this.oc.pending },
       updating: this.updating,
-      hw: this.hw ? { ...this.hw, ...(this.hwProgress() ? { progress: this.hwProgress() } : {}) } : null
+      hw: this.hwSnapshot()
     };
   }
 
@@ -299,26 +299,47 @@ class Connection extends EventEmitter {
   // Progress for the strip while sending (contract §3, Status.tools.hwinfo): the controlled side's received / total
   // (bytes really written on the customer PC) wins over our own count, which only measures what went into the local
   // RustDesk port and can reach 100 % long before the data arrived. 核對 SHA256… once received == total.
+  //
+  // No mixing of the two sources within one upload (VM 3.4.0 B-2: 35 % local → 26 % when the first received / total
+  // arrived): a controlled program that reports received / total (the keys exist in its Status, null when idle — known
+  // before the upload starts) is the only source, starting at 0 %; an older one leaves our own count. As a safety net
+  // a value below the one already shown keeps the shown one (also 核對 SHA256… never falls back to 傳送中).
   hwProgress() {
     const up = this.hw;
     if (!up || (up.st !== 'sending' && up.st !== 'verifying')) return null;
     const h = this.status && this.status.tools && this.status.tools.hwinfo;
+    let g;
     if (h && h.state === 'receiving' && Number.isFinite(h.received) && Number.isFinite(h.total) && h.total > 0) {
       const sent = Math.max(0, Math.min(h.received, h.total));
-      return { sent, total: h.total, phase: sent >= h.total ? 'verifying' : 'sending', source: 'controlled' };
+      g = { sent, total: h.total, phase: sent >= h.total ? 'verifying' : 'sending', source: 'controlled' };
+    } else if (this.hwRemoteCapable) {
+      g = this.hwShown || { sent: 0, total: up.zipSize || up.total || 0, phase: 'sending', source: 'controlled' };
+    } else {
+      g = { sent: up.sent || 0, total: up.total || 0, phase: up.st, source: 'local' };
     }
-    return { sent: up.sent || 0, total: up.total || 0, phase: up.st, source: 'local' };
+    const pct = x => (x.phase === 'verifying' ? 100 : x.total ? Math.floor(x.sent / x.total * 100) : 0);
+    if (this.hwShown && pct(g) < pct(this.hwShown)) g = this.hwShown;
+    this.hwShown = g;
+    return g;
+  }
+
+  hwSnapshot() {
+    if (!this.hw) return null;
+    const progress = this.hwProgress();
+    return progress ? { ...this.hw, progress } : { ...this.hw };
   }
 
   // Status every second while uploading (the 5 s heartbeat is too slow for a progress bar).
   startHwPoll() {
     this.stopHwPoll();
     let busy = false;
-    this.hwPollTimer = setInterval(async () => {
+    const tick = async () => {
       if (busy || !this.hwUpload || this.state !== 'connected') return;
       busy = true;
       try { await this.refreshStatus(); } finally { busy = false; }
-    }, this.ctx.hwPollMs || 1000);
+    };
+    this.hwPollTimer = setInterval(tick, this.ctx.hwPollMs || 1000);
+    setTimeout(tick, 300); // the first received / total as early as possible
   }
 
   stopHwPoll() {
@@ -335,7 +356,10 @@ class Connection extends EventEmitter {
     if (this.status && !this.status.tools) return { ok: false, message: '客戶的被控端程式版本太舊，不支援傳送 HWiNFO' };
     const f = this.ctx.hwinfoFiles();
     if (!f.ok) return f;
-    this.hw = { st: 'sending', sent: f.key.size, total: f.zip.size + f.key.size, started: Date.now() };
+    this.hw = { st: 'sending', sent: f.key.size, total: f.zip.size + f.key.size, zipSize: f.zip.size, started: Date.now() };
+    const h0 = this.status && this.status.tools && this.status.tools.hwinfo;
+    this.hwRemoteCapable = !!(h0 && 'received' in h0 && 'total' in h0);
+    this.hwShown = null;
     this.changed();
     let last = 0;
     let up = null;
@@ -546,7 +570,9 @@ class Connection extends EventEmitter {
     // Our 'done' / 'error' marker gives way to the controlled side's own report once it has one.
     const h = st && st.tools && st.tools.hwinfo;
     if (this.hwUpload && h && h.state === 'receiving' && Number.isFinite(h.received) && h.received !== this.hwRemoteSeen) { this.hwRemoteSeen = h.received; this.hwMovedAt = Date.now(); }
-    if (this.hw && !this.hwUpload && h && ((this.hw.st === 'done' && h.state !== 'receiving' && h.state !== 'none') || (this.hw.st !== 'done' && h.state === 'ready'))) this.hw = null;
+    // A failed re-send keeps 'error' (shown on the strip under 已就緒) until the next successful send or the session
+    // ends (VM 3.4.0 O-3); a cancel marker gives way to a ready install.
+    if (this.hw && !this.hwUpload && h && ((this.hw.st === 'done' && h.state !== 'receiving' && h.state !== 'none') || (this.hw.st === 'cancelled' && h.state === 'ready'))) this.hw = null;
     const a = st.agent || {};
     if (this.updating && a.version === this.updating && a.state === 'running') this.updating = null;
     if (this.updating && a.state === 'error') this.updating = null;
