@@ -58,13 +58,19 @@ test('send → progress → 核對 → ready from Status.tools; 斷開 with clea
   const files = hwFiles(['HWiNFO64.exe', 'HWiNFO_ARM64.exe'], 1536 * 1024);
   const c = new Connection(ctxFor(port, files), { rid: '123456789', password: '12345678' });
   const seen = new Set();
-  c.on('changed', s => { if (s.hw) seen.add(s.hw.st); });
+  const progress = [];
+  c.on('changed', s => { if (s.hw) { seen.add(s.hw.st); if (s.hw.progress) progress.push(s.hw.progress); } });
   assert.strictEqual(await c.connect(), true, c.error);
   assert.ok(await until(() => c.status && c.status.tools, 3000));
   assert.strictEqual(c.status.tools.hwinfo.state, 'none');
   const r = await c.sendHwinfo();
   assert.deepStrictEqual(r, { ok: true, version: '8.60-6120' });
   assert.ok(seen.has('sending') && seen.has('verifying') && seen.has('done'), [...seen].join());
+  // the strip used the controlled side's received / total (polled every second while sending)
+  const remote = progress.filter(g => g.source === 'controlled');
+  assert.ok(remote.length > 0, 'no progress from Status.tools.hwinfo.received');
+  assert.ok(remote.every(g => g.total === files.zip.size && g.sent <= g.total));
+  assert.ok(remote.every(g => (g.phase === 'verifying') === (g.sent === g.total)));
   assert.ok(await until(() => c.status.tools.hwinfo.state === 'ready', 3000));
   assert.strictEqual(c.hw, null, 'own marker gives way to Status.tools');
   assert.strictEqual(c.status.tools.hwinfo.exe, 'C:\\Users\\mock\\AppData\\Local\\AfterSale\\tools\\HWiNFO\\HWiNFO64.exe');
@@ -140,4 +146,23 @@ test('bad_dest from the controlled side is answered before the body is sent', as
   assert.strictEqual(r.ok, false);
   assert.match(r.message, /不能是磁碟根目錄/);
   await c.disconnect();
+});
+
+test('progress prefers Status.tools.hwinfo received / total over our own count', () => {
+  const c = new Connection(ctxFor(1, null), { rid: '123456789', password: '12345678' });
+  c.hw = { st: 'verifying', sent: 1000, total: 1000 }; // everything went into the local RustDesk port already
+  assert.deepStrictEqual(c.hwProgress(), { sent: 1000, total: 1000, phase: 'verifying', source: 'local' });
+  c.status = { tools: { hwinfo: { state: 'receiving', received: 300, total: 985 } } };
+  assert.deepStrictEqual(c.hwProgress(), { sent: 300, total: 985, phase: 'sending', source: 'controlled' });
+  assert.deepStrictEqual(c.snapshot().hw.progress, { sent: 300, total: 985, phase: 'sending', source: 'controlled' });
+  c.status.tools.hwinfo.received = 985;
+  assert.strictEqual(c.hwProgress().phase, 'verifying');
+  // an older controlled program (no received / total) or a stale state → our own count
+  c.status = { tools: { hwinfo: { state: 'receiving', received: null, total: null } } };
+  assert.strictEqual(c.hwProgress().source, 'local');
+  c.status = { tools: { hwinfo: { state: 'ready', received: null, total: null } } };
+  assert.strictEqual(c.hwProgress().source, 'local');
+  c.hw = { st: 'cancelled' };
+  assert.strictEqual(c.hwProgress(), null);
+  assert.deepStrictEqual(c.snapshot().hw, { st: 'cancelled' });
 });

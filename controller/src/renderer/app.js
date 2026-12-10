@@ -420,10 +420,13 @@ function hwStripHTML(rid) {
   const h = tools.hwinfo || { state: 'none' };
   const up = k.hw;
   if (up && (up.st === 'sending' || up.st === 'verifying')) {
-    const p = up.total ? Math.min(100, Math.round(up.sent / up.total * 100)) : 0;
-    const label = up.st === 'verifying' ? '核對 SHA256…' : `傳送中 ${p}%`;
-    const sub = up.st === 'verifying' ? '確認客戶電腦收到的檔案和這裡的一樣' : `${(up.sent / 1048576).toFixed(1)} / ${(up.total / 1048576).toFixed(1)} MB · 程式和授權檔`;
-    return box('', esc(label), esc(sub), btn('hwCancel', '取消'), `<div class="prog"><i style="width:${up.st === 'verifying' ? 100 : p}%"></i></div>`);
+    // progress: the controlled side's received / total when it reports them (main process, Connection.hwProgress)
+    const g = up.progress || { sent: up.sent || 0, total: up.total || 0, phase: up.st, source: 'local' };
+    const p = g.total ? Math.min(100, Math.floor(g.sent / g.total * 100)) : 0;
+    const verifying = g.phase === 'verifying';
+    const label = verifying ? '核對 SHA256…' : `傳送中 ${p}%`;
+    const sub = verifying ? '確認客戶電腦收到的檔案和這裡的一樣' : `${(g.sent / 1048576).toFixed(1)} / ${(g.total / 1048576).toFixed(1)} MB${g.source === 'controlled' ? ' · 客戶電腦已收到' : ' · 程式和授權檔'}`;
+    return box('', esc(label), esc(sub), btn('hwCancel', '取消'), `<div class="prog"><i style="width:${verifying ? 100 : p}%"></i></div>`);
   }
   const done = up && up.st === 'done';
   if (h.state === 'ready' || done) {

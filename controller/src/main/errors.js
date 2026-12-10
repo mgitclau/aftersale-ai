@@ -28,6 +28,11 @@ function apiError(r, what) {
 const HW_ERR = {
   bad_dest: '客戶電腦拒絕這個位置：必須是本機的完整路徑，不能是磁碟根目錄、Windows 或 Program Files。請到系統設定修改',
   bad_key: '客戶電腦讀不懂授權檔，請到系統設定重新選擇 HWiNFO 授權檔',
+  bad_request: '控制端送出的資料不完整（缺少 zip 的 SHA256），請到系統設定重新選擇 HWiNFO 官方 zip 後再傳',
+  upload_aborted: '傳送中斷：客戶電腦 60 秒沒有收到資料，或連線斷了。收到一半的檔案已刪除，請再傳一次',
+  busy: '客戶電腦正在清理上一次的工具，請稍等一下再傳',
+  in_use: '客戶電腦上舊的 HWiNFO 還在執行或被佔用，無法更換。請等它結束後再傳一次',
+  install_failed: '客戶電腦安裝 HWiNFO 失敗，請再傳一次',
   no_session: '這次協助已結束，請重新連線',
   body_too_large: '檔案太大，客戶電腦拒絕（上限 64 MB）',
   hash_mismatch: '傳送途中檔案損壞（SHA256 不相符），請再傳一次',
@@ -47,8 +52,13 @@ function hwinfoError(r) {
   if (r && r.error) return HW_LOCAL[r.error] || ('傳送中連線中斷（' + r.error + '），請再傳一次');
   const code = r && r.json && r.json.error;
   const msg = r && r.json && typeof r.json.message === 'string' ? r.json.message.trim().slice(0, 120) : '';
-  // The controlled side's own text is the more precise one for 位置 (e.g. 目標資料夾已存在且裡面有其他檔案).
+  if (code === 'bad_dest' && /已存在/.test(msg)) {
+    // contract §3: an existing folder must be empty or one we installed — never overwrite (and later delete) the customer's files
+    return '客戶電腦上已經有這個資料夾，而且裡面有不是我們放的檔案。為了不刪到客戶的檔案，請到系統設定把位置改成一個新的資料夾';
+  }
+  // The controlled side's own text is the more precise one for the other 位置 problems (e.g. 無法展開的環境變數).
   if (code === 'bad_dest' && msg) return `客戶電腦拒絕這個位置：${msg}。請到系統設定修改`;
+  if (code === 'install_failed' && msg) return `客戶電腦安裝 HWiNFO 失敗（${msg}），請再傳一次`;
   if (code && HW_ERR[code]) return HW_ERR[code];
   if (r && (r.status === 404 || r.status === 405)) return HW_ERR.not_found;
   return apiError(r, '傳送 HWiNFO');

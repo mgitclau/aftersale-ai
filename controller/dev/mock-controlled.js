@@ -30,6 +30,7 @@ const ADMIN = !process.argv.includes('--no-admin');
 const ARCH = arg('arch', 'x64');
 const HW_RATE = Number(process.env.MOCK_HW_RATE || 3 * 1024 * 1024);
 const HW_FAIL = process.env.MOCK_HW_FAIL || '';
+const HW_IDLE_MS = Number(process.env.MOCK_HW_IDLE_MS || 5000);
 const { zipEntryNames } = require('../src/main/hwinfo');
 const OC_BIN = process.env.MOCK_OPENCODE_BIN || '';
 const MANIFEST = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'components', 'manifest.json'), 'utf8')); } catch (_) { return { opencode: { versions: { '2.4.3': {} } } }; } })();
@@ -46,7 +47,7 @@ let timers = [];
 const fake = { active: {}, pending: {}, sessions: [] }; // fake OpenCode state
 const startedAt = Date.now();
 // spec 3.4.0 §3.3 Status.tools
-const hwinfo = { state: 'none', version: null, dir: null, exe: null, at: null, error: null, cleanup: true };
+const hwinfo = { state: 'none', version: null, dir: null, exe: null, at: null, error: null, cleanup: true, received: null, total: null };
 const stress = { state: 'none', version: null, dir: null, progress: null, error: null };
 
 function setAgent(p) { Object.assign(agent, p); log('agent', agent.state, agent.detail || ''); }
@@ -88,7 +89,7 @@ function closeSession(why) {
   config = null; // contract: delete model API config
   stopAgent('close');
   if (hwUp) { hwUp.destroy(); hwUp = null; }
-  if (hwinfo.state !== 'none' && hwinfo.cleanup) { Object.assign(hwinfo, { state: 'none', version: null, dir: null, exe: null, at: null, error: null }); log('hwinfo: deleted (cleanup on)'); }
+  if (hwinfo.state !== 'none' && hwinfo.cleanup) { Object.assign(hwinfo, { state: 'none', version: null, dir: null, exe: null, at: null, error: null, received: null, total: null }); log('hwinfo: deleted (cleanup on)'); }
   Object.assign(stress, { state: 'none', progress: null });
 }
 
@@ -270,25 +271,29 @@ function hwinfoUpload(req, res) {
   if (crypto.createHash('sha256').update(key).digest('hex') !== String(req.headers['x-as-key-sha256'] || '').toLowerCase()) return fail(422, 'hash_mismatch');
   const len = Number(req.headers['content-length'] || 0);
   if (len > 64 * 1024 * 1024) return fail(413, 'body_too_large');
-  if (HW_FAIL && HW_FAIL !== 'late') return fail(HW_FAIL === 'bad_dest' || HW_FAIL === 'bad_key' ? 400 : HW_FAIL === 'no_session' ? 409 : 422, HW_FAIL);
+  const FAIL_STATUS = { bad_dest: 400, bad_key: 400, bad_request: 400, upload_aborted: 400, no_session: 409, busy: 409, in_use: 409, install_failed: 500 };
+  if (HW_FAIL && HW_FAIL !== 'late') return fail(FAIL_STATUS[HW_FAIL] || 422, HW_FAIL);
   const cleanup = req.headers['x-as-cleanup'] !== '0';
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-mock-hw-'));
   const tmp = path.join(tmpDir, 'upload.zip');
   const out = fs.createWriteStream(tmp);
   const h = crypto.createHash('sha256');
-  let got = 0, done = false;
+  let got = 0, done = false, lastData = Date.now();
   const drop = () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {} };
-  Object.assign(hwinfo, { state: 'receiving', error: null });
+  Object.assign(hwinfo, { state: 'receiving', error: null, received: 0, total: len || null });
   log(`hwinfo: receiving ${len} bytes → ${dest} (cleanup ${cleanup ? 'on' : 'off'}, key ${key.length} bytes)`);
   hwUp = req;
   // throttle: pause after each chunk for chunk/HW_RATE seconds
   req.on('data', d => {
-    got += d.length; h.update(d); out.write(d);
+    got += d.length; h.update(d); out.write(d); hwinfo.received = got; lastData = Date.now();
     req.pause(); setTimeout(() => req.resume(), Math.round(d.length / HW_RATE * 1000));
   });
   const prev = { ...hwinfo };
   // like the real program (tools.rs Receiving::finish): an abort leaves the previous install, or state error
-  const aborted = () => { if (done) return; done = true; out.destroy(); drop(); hwUp = null; Object.assign(hwinfo, prev, { state: prev.state === 'ready' ? 'ready' : 'error', error: '傳送中斷' }); log(`hwinfo: client aborted after ${got} bytes, partial files deleted`); };
+  const aborted = () => { if (done) return; done = true; out.destroy(); drop(); hwUp = null; Object.assign(hwinfo, prev, { state: prev.state === 'ready' ? 'ready' : 'error', error: '傳送中斷', received: null, total: null }); log(`hwinfo: client aborted after ${got} bytes, partial files deleted`); };
+  // like the real program's 60 s rule (upload_aborted), shorter: a paused Node request does not always notice that the
+  // client went away, and a cancel must not leave the mock in "receiving" forever.
+  let idle = setInterval(() => { if (done) return clearInterval(idle); if (Date.now() - lastData > HW_IDLE_MS) { clearInterval(idle); aborted(); } }, 500);
   req.on('aborted', aborted);
   req.on('close', () => { if (!req.complete) aborted(); });
   req.socket.on('close', () => { if (!req.complete) aborted(); });
@@ -303,10 +308,10 @@ function hwinfoUpload(req, res) {
         const err = HW_FAIL === 'late' ? 'hash_mismatch'
           : h.digest('hex') !== String(req.headers['x-as-zip-sha256'] || '').toLowerCase() ? 'hash_mismatch'
           : !names ? 'bad_zip' : !names.some(n => n.split(/[\\/]/).pop().toLowerCase() === want) ? 'no_exe_for_arch' : null;
-        if (err) { Object.assign(hwinfo, { state: 'error', error: err }); log('hwinfo: ' + err); return sendJson(res, 422, { error: err }); }
+        if (err) { Object.assign(hwinfo, { state: 'error', error: err, received: null, total: null }); log('hwinfo: ' + err); return sendJson(res, 422, { error: err }); }
         const dir = dest.replace(/^%LOCALAPPDATA%/i, 'C:\\Users\\mock\\AppData\\Local').replace(/^%[A-Za-z_]+%/, 'C:\\Users\\mock');
         const exe = dir + (ARCH === 'arm64' ? '\\HWiNFO_ARM64.exe' : '\\HWiNFO64.exe');
-        Object.assign(hwinfo, { state: 'ready', version: '8.60-6120', dir, exe, at: new Date().toISOString(), error: null, cleanup });
+        Object.assign(hwinfo, { state: 'ready', version: '8.60-6120', dir, exe, at: new Date().toISOString(), error: null, cleanup, received: null, total: null });
         log('hwinfo: ready at ' + dir);
         sendJson(res, 200, { ok: true, version: '8.60-6120', exe, dir });
       }, SLOW ? 2500 : 800); // SHA256 check + extraction on the real side

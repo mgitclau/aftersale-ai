@@ -166,8 +166,7 @@ test('upload: cleanup off header, early error answer, abort mid-way, stall, miss
 test('upload error codes become zh-Hant text', () => {
   const m = (status, error) => hwinfoError({ status, json: error ? { error } : null });
   assert.match(m(400, 'bad_dest'), /不能是磁碟根目錄/);
-  assert.strictEqual(hwinfoError({ status: 400, json: { error: 'bad_dest', message: '目標資料夾已存在且裡面有其他檔案，請換一個新的資料夾' } }),
-    '客戶電腦拒絕這個位置：目標資料夾已存在且裡面有其他檔案，請換一個新的資料夾。請到系統設定修改');
+
   assert.match(m(400, 'bad_key'), /授權檔/);
   assert.match(m(413, 'body_too_large'), /64 MB/);
   assert.match(m(422, 'hash_mismatch'), /SHA256/);
@@ -175,4 +174,14 @@ test('upload error codes become zh-Hant text', () => {
   assert.match(m(422, 'no_exe_for_arch'), /HWiNFO_ARM64\.exe/);
   assert.match(m(404, 'not_found'), /版本太舊/);
   assert.match(m(500, null), /傳送 HWiNFO失敗（500）/);
+  // contract §3 codes added by the controlled side
+  assert.match(m(400, 'bad_request'), /缺少 zip 的 SHA256/);
+  assert.match(m(400, 'upload_aborted'), /60 秒沒有收到資料.*再傳一次/);
+  assert.match(m(409, 'busy'), /正在清理上一次的工具/);
+  assert.ok(!/其他客服/.test(m(409, 'busy')), 'busy here is not the session busy');
+  assert.match(m(409, 'in_use'), /還在執行或被佔用/);
+  assert.match(m(500, 'install_failed'), /安裝 HWiNFO 失敗/);
+  assert.strictEqual(hwinfoError({ status: 500, json: { error: 'install_failed', message: '寫入暫存檔失敗：磁碟已滿' } }), '客戶電腦安裝 HWiNFO 失敗（寫入暫存檔失敗：磁碟已滿），請再傳一次');
+  assert.match(hwinfoError({ status: 400, json: { error: 'bad_dest', message: '目標資料夾已存在且裡面有其他檔案，請換一個新的資料夾' } }), /已經有這個資料夾.*不是我們放的檔案.*新的資料夾/);
+  assert.match(hwinfoError({ status: 400, json: { error: 'bad_dest', message: 'HWiNFO 位置裡有無法展開的環境變數' } }), /^客戶電腦拒絕這個位置：HWiNFO 位置裡有無法展開的環境變數。/);
 });

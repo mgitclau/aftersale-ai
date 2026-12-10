@@ -110,7 +110,7 @@ class Connection extends EventEmitter {
       view: { state: this.viewState, error: this.viewError },
       oc: { running: this.oc.active.length > 0, pending: this.oc.pending },
       updating: this.updating,
-      hw: this.hw
+      hw: this.hw ? { ...this.hw, ...(this.hwProgress() ? { progress: this.hwProgress() } : {}) } : null
     };
   }
 
@@ -296,6 +296,36 @@ class Connection extends EventEmitter {
     }
   }
 
+  // Progress for the strip while sending (contract §3, Status.tools.hwinfo): the controlled side's received / total
+  // (bytes really written on the customer PC) wins over our own count, which only measures what went into the local
+  // RustDesk port and can reach 100 % long before the data arrived. 核對 SHA256… once received == total.
+  hwProgress() {
+    const up = this.hw;
+    if (!up || (up.st !== 'sending' && up.st !== 'verifying')) return null;
+    const h = this.status && this.status.tools && this.status.tools.hwinfo;
+    if (h && h.state === 'receiving' && Number.isFinite(h.received) && Number.isFinite(h.total) && h.total > 0) {
+      const sent = Math.max(0, Math.min(h.received, h.total));
+      return { sent, total: h.total, phase: sent >= h.total ? 'verifying' : 'sending', source: 'controlled' };
+    }
+    return { sent: up.sent || 0, total: up.total || 0, phase: up.st, source: 'local' };
+  }
+
+  // Status every second while uploading (the 5 s heartbeat is too slow for a progress bar).
+  startHwPoll() {
+    this.stopHwPoll();
+    let busy = false;
+    this.hwPollTimer = setInterval(async () => {
+      if (busy || !this.hwUpload || this.state !== 'connected') return;
+      busy = true;
+      try { await this.refreshStatus(); } finally { busy = false; }
+    }, this.ctx.hwPollMs || 1000);
+  }
+
+  stopHwPoll() {
+    if (this.hwPollTimer) clearInterval(this.hwPollTimer);
+    this.hwPollTimer = null;
+  }
+
   // ---------- 傳送 HWiNFO (spec 3.4.0 §3.1/§3.2) ----------
   // Streams the zip through the tunnel; the key travels base64-encoded in a header. The truth afterwards is
   // Status.tools.hwinfo; while sending, the strip shows our own byte progress.
@@ -323,8 +353,11 @@ class Connection extends EventEmitter {
     });
     this.hwUpload = up;
     this.hwMovedAt = Date.now();
+    this.hwRemoteSeen = null;
+    this.startHwPoll();
     this.log(`hwinfo: sending ${f.zip.size} bytes to ${f.dest} (cleanup ${f.cleanup ? 'on' : 'off'})`);
     const r = await up.done;
+    this.stopHwPoll();
     if (this.hwUpload !== up) return { ok: false, cancelled: true };
     this.hwUpload = null;
     if (r.aborted) {
@@ -352,6 +385,7 @@ class Connection extends EventEmitter {
     const up = this.hwUpload;
     if (!up) return { ok: false };
     this.hwUpload = null;
+    this.stopHwPoll();
     up.abort();
     this.hw = { st: 'cancelled' };
     this.changed();
@@ -511,6 +545,7 @@ class Connection extends EventEmitter {
     this.statusAt = Date.now();
     // Our 'done' / 'error' marker gives way to the controlled side's own report once it has one.
     const h = st && st.tools && st.tools.hwinfo;
+    if (this.hwUpload && h && h.state === 'receiving' && Number.isFinite(h.received) && h.received !== this.hwRemoteSeen) { this.hwRemoteSeen = h.received; this.hwMovedAt = Date.now(); }
     if (this.hw && !this.hwUpload && h && ((this.hw.st === 'done' && h.state !== 'receiving' && h.state !== 'none') || (this.hw.st !== 'done' && h.state === 'ready'))) this.hw = null;
     const a = st.agent || {};
     if (this.updating && a.version === this.updating && a.state === 'running') this.updating = null;
@@ -742,6 +777,7 @@ class Connection extends EventEmitter {
 
   // ---------- disconnect / lost ----------
   async teardown({ closeSession }) {
+    this.stopHwPoll();
     if (this.hwUpload) { const up = this.hwUpload; this.hwUpload = null; up.abort(); }
     this.hw = null;
     this.stopPolling();
