@@ -14,5 +14,8 @@ pub mod session;
 pub mod tools;
 pub mod util;
 
+#[cfg(all(test, windows))]
+mod wintests;
+
 /// Version of the controlled program (also reported by `GET /__as/v1/info`).
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
