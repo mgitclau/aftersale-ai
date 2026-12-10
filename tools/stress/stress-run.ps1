@@ -4,6 +4,7 @@
 #     [-HwinfoDir <dir>] [-RamPercent 50] [-SsdFileMB 4096] [-SsdRateMBps 200] [-MaxCpuTempC 95] [-WorkRoot "$env:TEMP\AfterSaleStress"]
 # While running: <WorkRoot>\progress.json. Stop early: create <WorkRoot>\STOP (honoured within 2 s).
 # End: one JSON object on stdout, also written to <WorkRoot>\result.json.
+# -WorkRoot must be a folder named AfterSaleStress (so stress-cleanup.ps1 can never delete other data); default as above.
 # Exit code 0 whenever the script itself worked (tests may still FAIL), 2 on script failure.
 # Keep this file ASCII-only: PowerShell 5.1 reads BOM-less scripts in the ANSI code page.
 [CmdletBinding(PositionalBinding = $false)]
@@ -66,6 +67,7 @@ $script:Deadline = $null
 $script:Abort = $null          # stop-requested | cpu-temp | test-failed
 $script:AbortDetail = $null
 $script:RunDir = $null
+$script:WorkParent = $null    # parent of WorkRoot = the agent's TEMP when the controlled program starts us
 $script:RunJson = $null
 $script:ProgressJson = $null
 $script:StopFile = $null
@@ -202,7 +204,7 @@ function Save-RunState {
   $tools = [ordered]@{}
   foreach ($t in $Ts.Values) { if ($t.proc) { $tools[$t.name] = $t.proc.Id } }
   $s = [ordered]@{ pid = $PID; startedAt = $result.startedAt; scriptDir = $BundleDir; runDir = $script:RunDir
-                   hwinfoDir = $H.dir; hwinfoPid = $(if ($H.proc) { $H.proc.Id } else { $null }); tools = $tools }
+                   tempDir = $env:TEMP; hwinfoDir = $H.dir; hwinfoPid = $(if ($H.proc) { $H.proc.Id } else { $null }); tools = $tools }
   try { Write-TextFile $script:RunJson (ConvertTo-AsciiJson $s) } catch { }
 }
 
@@ -316,16 +318,48 @@ function Get-WheaEvents([datetime]$Since) {
 }
 
 # ---------------------------------------------------------------- HWiNFO
+# Expands 8.3 short segments (C:\Users\RUNNER~1\...) so paths from different sources compare equal.
+function Get-LongPath([string]$Path) {
+  if (-not $Path) { return $null }
+  $p = $null
+  try { $p = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Path)).TrimEnd('\') } catch { return $null }
+  if ($p.IndexOf('~') -lt 0) { return $p }
+  $parts = $p.Split('\'); $cur = $parts[0]
+  for ($i = 1; $i -lt $parts.Count; $i++) {
+    $next = $cur + '\' + $parts[$i]
+    if ($parts[$i].IndexOf('~') -ge 0) {
+      try { $hit = @([IO.Directory]::GetFileSystemEntries($cur + '\', $parts[$i])); if ($hit.Count -eq 1) { $next = $hit[0].TrimEnd('\') } } catch { }
+    }
+    $cur = $next
+  }
+  return $cur
+}
+
+# Folders HWiNFO may have extracted its driver to: it uses the TEMP of the process that started it (the agent's TEMP,
+# e.g. %LOCALAPPDATA%\AfterSale\oc\tmp, which is also the WorkRoot's parent), or the user's / Windows' TEMP.
+function Get-TempDirs([string[]]$Extra) {
+  $out = @()
+  foreach ($d in (@($env:TEMP, $env:TMP, [Environment]::GetEnvironmentVariable('TEMP', 'User'), [Environment]::GetEnvironmentVariable('TMP', 'User'),
+                    (Join-Path $env:WINDIR 'Temp')) + @($Extra))) {
+    $l = Get-LongPath $d
+    if ($l -and $out -notcontains $l) { $out += $l }
+  }
+  return ,$out
+}
+
 function Remove-HwinfoDriver([string]$Dir) {
   # Kernel driver left behind when HWiNFO is killed or crashes on exit. Admin only; never while any HWiNFO runs.
   if (-not $IsAdmin) { return 'not elevated' }
   if (Get-Process -Name 'HWiNFO*' -ErrorAction SilentlyContinue) { return 'HWiNFO still running' }
   $done = @()
   try {
+    $temps = Get-TempDirs @($script:WorkParent)
+    $hwDir = Get-LongPath $Dir
     foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'HWiNFO*' })) {
       $img = ([string]$d.PathName) -replace '^\\\?\?\\', ''
-      $inDir = $Dir -and $img.StartsWith($Dir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
-      if (-not ($inDir -or $img -match '\\Temp\\[^\\]+\.sys$')) { continue }
+      $imgDir = Get-LongPath (Split-Path $img -Parent)
+      $inDir = $hwDir -and $imgDir -and ($imgDir + '\').StartsWith($hwDir + '\', [StringComparison]::OrdinalIgnoreCase)
+      if (-not ($inDir -or ($imgDir -and $temps -contains $imgDir))) { continue }
       $sc = Join-Path $env:WINDIR 'System32\sc.exe'
       [void](Invoke-Native $sc ('stop "{0}"' -f $d.Name) 15)
       [void](Invoke-Native $sc ('delete "{0}"' -f $d.Name) 15)
@@ -333,7 +367,9 @@ function Remove-HwinfoDriver([string]$Dir) {
       try { if ([IO.File]::Exists($img)) { [IO.File]::Delete($img) } } catch { }
       $done += $d.Name
     }
-    Get-ChildItem -LiteralPath $env:TEMP -Filter 'HWiNFO*.sys' -ErrorAction SilentlyContinue | ForEach-Object { try { Remove-Item -LiteralPath $_.FullName -Force } catch { } }
+    foreach ($t in $temps) {
+      Get-ChildItem -LiteralPath $t -Filter 'HWiNFO*.sys' -File -ErrorAction SilentlyContinue | ForEach-Object { try { Remove-Item -LiteralPath $_.FullName -Force } catch { } }
+    }
   } catch { return ('error: ' + $_.Exception.Message) }
   if ($done.Count) { return ('removed ' + ($done -join ',')) }
   return 'none'
@@ -729,6 +765,8 @@ try {
   $selected = @($TestNames | Where-Object { $want -contains $_ })
   $root = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($WorkRoot)).TrimEnd('\')
   if ($root -notmatch '^[A-Za-z]:\\.+') { throw "-WorkRoot must be a folder on a local drive (not a drive root): $root" }
+  if ((Split-Path $root -Leaf) -ne 'AfterSaleStress') { throw "-WorkRoot must be a folder named AfterSaleStress (e.g. $env:TEMP\AfterSaleStress), got: $root" }
+  $script:WorkParent = Split-Path $root -Parent
   $result.workDir = $root
 
   # --- lock: one run per WorkRoot

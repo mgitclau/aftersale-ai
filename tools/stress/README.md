@@ -27,7 +27,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File <dir>\stress-run.ps1 -Se
   [-HwinfoDir <dir>] [-RamPercent 50] [-SsdFileMB 4096] [-SsdRateMBps 200] [-MaxCpuTempC 95] [-WorkRoot "$env:TEMP\AfterSaleStress"]
 ```
 `-Seconds` 10–86400 and `-Tests` (any subset, comma separated) are required. Env vars in `-HwinfoDir` / `-WorkRoot` are expanded.
-`-WorkRoot` must be a folder on a local drive (not a drive root). One run per WorkRoot (`run.json` is the lock).
+`-WorkRoot` must be a folder named `AfterSaleStress` on a local drive (the controlled program passes
+`<agent TEMP>\AfterSaleStress`); any other name is refused with exit 2, so neither script can ever prune or delete files in
+a folder that is not ours (chosen over a marker file because v1 created WorkRoots without one). One run per WorkRoot
+(`run.json` is the lock).
 
 | Test | Tool and command | FAIL when | Notes |
 |---|---|---|---|
@@ -43,6 +46,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File <dir>\stress-run.ps1 -Se
   second copy. Not elevated → no UAC prompt, `sensors:false` with the reason. The load starts after the first sample (≤ 10 s);
   after a completed run the script lets `-max_time` end HWiNFO (≈ 20–30 s cool-down samples), on an early stop it kills it.
   Then (admin) it removes a leftover `HWiNFO_*` kernel driver (ARM64 8.60 often crashes on exit, see research §2.6).
+  HWiNFO extracts its `.sys` into the TEMP of the process that started it — under the controlled program that is the
+  agent's TEMP `%LOCALAPPDATA%\AfterSale\oc\tmp`, not the user's TEMP — so a driver counts as ours when its `.sys` is in
+  `-HwinfoDir`, the WorkRoot's parent, this process's TEMP/TMP, the user's TEMP/TMP or `%WINDIR%\Temp` (8.3 short names expanded).
 - Temperature guard: hottest CPU temperature column (`CPU Package`, `CPU (Tctl/Tdie)`, `CPU Die (average)`, `Core Max`, `CPU`)
   ≥ `-MaxCpuTempC` on 2 consecutive samples → all tests stop (`abortReason: cpu-temp`). Without sensors there is no guard.
 - STOP: `<WorkRoot>\STOP` is checked every 0.5 s; all tools are killed at once (measured 1.8 s from file to processes gone).
@@ -52,7 +58,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File <dir>\stress-run.ps1 -Se
   `remaining`, `tests` {name: `pending|running|PASS|FAIL|INCOMPLETE|SKIPPED`}, `temps` {`cpuC`,`gpuC`,`driveC`}, `sensors`,
   `abortReason`, `stopFile`, `updatedAt`, `pid`.
 - `result.json` = the stdout JSON. `run-<yyyyMMdd-HHmmss>\` = tool output, `events.log`, `hwinfo.csv` (last 3 runs kept).
-- `run.json` = lock and state for `stress-cleanup.ps1` (pids, bundle dir, HWiNFO dir), deleted at the end.
+- `run.json` = lock and state for `stress-cleanup.ps1` (pids, bundle dir, HWiNFO dir, the run's TEMP), deleted at the end.
 
 ### Result (one JSON line on stdout, non-ASCII escaped as `\uXXXX`)
 `ok`, `version`, `startedAt`, `endedAt`, `secondsRequested`, `duration` (load seconds), `completed`,
@@ -75,12 +81,15 @@ Exit code 0 whenever the script worked (tests may FAIL; OpenCode keeps the proce
 ## stress-cleanup.ps1
 `[-WorkRoot …] [-HwinfoDir …]`: STOP + kill a running stress-run (via `run.json`), kill processes started from the bundle `bin`,
 kill HWiNFO started from `-HwinfoDir` or by the run (admin), delete only the names stress-run creates in WorkRoot (and WorkRoot if
-empty), remove `HWiNFO_*` drivers loaded from `%TEMP%` or `-HwinfoDir` and `%TEMP%\HWiNFO*.sys` (admin, only while no HWiNFO
-runs). Prints one JSON line `{ok, admin, actions[]}`, always exit 0, ≈ 4 s. Without admin it cannot stop elevated processes or
+empty) and only when WorkRoot is named `AfterSaleStress`, remove `HWiNFO_*` drivers whose `.sys` is in `-HwinfoDir` or one of the
+TEMP folders above (WorkRoot's parent, the TEMP recorded in `run.json`, its own and the user's TEMP/TMP, `%WINDIR%\Temp`) and loose
+`HWiNFO*.sys` there (admin, only while no HWiNFO runs). Prints one JSON line `{ok, admin, actions[]}`, always exit 0, ≈ 4 s. Without admin it cannot stop elevated processes or
 remove the driver and says so in `actions`. It does not delete the HWiNFO folder or key (the controlled program does, §3.4).
 
 ## Verified / not verified
 Verified in the Win11 ARM64 VM (no GPU acceleration, QEMU NVMe): cpu/ram/ssd PASS, gpu SKIPPED, elevated HWiNFO run with stats and
-driver cleanup, non-elevated run (no UAC), STOP, simulated temperature guard, lock, kill + cleanup. Smoke-tested on GitHub x64 and
+driver cleanup, non-elevated run (no UAC), STOP, simulated temperature guard, lock, kill + cleanup; v2: driver cleanup with the
+agent's TEMP set to `...\AfterSale\oc\tmp` (by stress-run after STOP, and by stress-cleanup from the WorkRoot parent alone),
+WorkRoot name rule. Smoke-tested on GitHub x64 and
 ARM64 runners. **Not verified**: memtest_vulkan on a real GPU (FAIL/PASS parsing, allocation retries), HWiNFO64.exe on real x64
 hardware (column names for CPU temperature / throttling, driver name), real-hardware temperatures and throttling.
