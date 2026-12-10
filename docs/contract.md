@@ -50,11 +50,11 @@ Auth: `POST /__as/v1/session/open` returns a `token`; every other call except `G
 | `GET /status` | – | `Status` | Polled every 5 s by the controller (= heartbeat). |
 | `PUT /agent/config` | `AgentConfig` | `{"ok":true}` | Stores config in memory only and (re)starts the agent with it. Without this call the agent never starts (`agent.state = "waiting_config"`). |
 | `POST /agent/pair` | – | `{"path":"/auth/connect/<code>"}` | Calls OpenCode `POST /api/pair` (Basic auth, direct to A) and returns the one-time path. Controller loads `http://127.0.0.1:P` + path in the WebContentsView. `409` if agent not running. |
-| `POST /agent/stop` | – | `{"ok":true}` | Interrupt active OpenCode sessions, stop OpenCode. Keeps config. |
+| `POST /agent/stop` | – | `{"ok":true}` | Interrupt active OpenCode sessions, stop OpenCode. Keeps config. (3.4.0) Like `/session/close`, runs to the end even if the connection drops. |
 | `POST /agent/start` | – | `{"ok":true}` | Start again with the stored config. |
 | `POST /agent/update` | `{"version":"2.4.3"}` | `{"ok":true}` | Download that OpenCode version (must exist in the built-in manifest, else `400`), verify, restart agent. |
 | `PUT /tools/hwinfo` | zip (binary, streamed, ≤ 64 MB) + `X-AS-*` headers | `{"ok":true,"version":"8.60-6120","exe":"<full path>","dir":"<full path>"}` | (3.4.0) Installs HWiNFO for the agent, see "HWiNFO upload" below. |
-| `POST /session/close` | – | `{"ok":true}` | Staff disconnect: stop agent, delete model API config, end session, UI back to idle at once (3.2.3: the staff's RustDesk connection, which closes right after this call, is not shown as 遠端連線中 for up to 10 s; still there after that → shown). Password NOT rotated. |
+| `POST /session/close` | – | `{"ok":true}` | Staff disconnect: stop agent, delete model API config, end session, UI back to idle at once (3.2.3: the staff's RustDesk connection, which closes right after this call, is not shown as 遠端連線中 for up to 10 s; still there after that → shown). Password NOT rotated. (3.4.0) Runs on its own task and always finishes — also when the controller closes the tunnel right after the call (before 3.4.0 the agent stop and everything after it could be cut off then; VM test B-1); the answer still comes when it is done. |
 
 Session timeout: if no authenticated call for `timeoutMs` (20 s) → same as `/session/close` (PRD: connection lost ⇒ stop agent, delete key).
 

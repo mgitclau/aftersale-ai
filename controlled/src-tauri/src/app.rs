@@ -234,7 +234,18 @@ impl App {
         }
     }
 
+    /// [`App::close_session`] on its own task, so it always runs to the end. (3.4.0, VM test B-1) An HTTP handler
+    /// must not await `close_session` directly: the controller tears the tunnel down right after `/session/close`,
+    /// hyper then drops the request future, and everything after its first await (agent stop, config-dir
+    /// deletion, the HWiNFO/stress cleanup) was cancelled. Awaiting the returned handle is safe: dropping it
+    /// leaves the task running.
+    pub fn close_session_detached(self: &Arc<Self>, reason: CloseReason) -> tokio::task::JoinHandle<()> {
+        let app = self.clone();
+        self.rt.spawn(async move { app.close_session(reason).await })
+    }
+
     /// Ends the session: stop the agent, forget the model API config, back to idle.
+    /// Call it from a task that cannot be cancelled halfway (see [`App::close_session_detached`]).
     pub async fn close_session(self: &Arc<Self>, reason: CloseReason) {
         let pressed = Instant::now();
         let notice = (reason == CloseReason::Customer).then(|| {

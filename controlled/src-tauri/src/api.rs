@@ -94,7 +94,9 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<Body> {
             }
         },
         "/agent/stop" => {
-            app.agent.stop(&app).await;
+            // On its own task: a dropped connection must not leave the agent half stopped (see close_session_detached).
+            let a = app.clone();
+            let _ = app.rt.spawn(async move { a.agent.stop(&a).await }).await;
             ok()
         }
         "/agent/start" => {
@@ -108,7 +110,9 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<Body> {
         // (3.4.0) streamed, up to 64 MB (the 8 MB JSON limit is for the other routes)
         "/tools/hwinfo" => crate::tools::upload_hwinfo(&app, req).await,
         "/session/close" => {
-            app.close_session(CloseReason::Staff).await;
+            // (3.4.0, B-1) The controller closes the tunnel ~100 ms after this call; the close must not die with
+            // the request. The answer still comes after it (UI already idle), as before.
+            let _ = app.close_session_detached(CloseReason::Staff).await;
             ok()
         }
         _ => err(StatusCode::NOT_FOUND, "not_found", None),
@@ -159,13 +163,15 @@ async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
     };
     match decision {
         OpenDecision::Busy => return err(StatusCode::CONFLICT, "busy", Some("已有客服在連線中")),
-        OpenDecision::ReplaceStale => app.close_session(CloseReason::Timeout).await,
+        OpenDecision::ReplaceStale => {
+            let _ = app.close_session_detached(CloseReason::Timeout).await;
+        }
         OpenDecision::Resume => {
             // Same controller reconnecting (crash / lost tunnel): end its old session (agent stops, key deleted)
             // at once instead of answering busy until the 20 s heartbeat timeout. The controller sends the
             // config again; OpenCode keeps the conversation (PRD 2.3).
             log::info!("session replaced by the same controller (reconnect)");
-            app.close_session(CloseReason::Replaced).await;
+            let _ = app.close_session_detached(CloseReason::Replaced).await;
         }
         OpenDecision::Fresh => {}
     }
