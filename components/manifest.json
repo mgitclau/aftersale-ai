@@ -58,9 +58,9 @@
   },
   "stressTools": {
     "_comment": "3.4.0 stress-test bundle (tools/stress, built by .github/workflows/stress-tools.yml, release stress-v<version>). Controlled program only: downloaded after session/open.",
-    "version": "1",
-    "x64": { "url": "https://github.com/mgitclau/aftersale-ai/releases/download/stress-v1/aftersale-stress-1-x64.zip", "sha256": "589b639bdd35b6a51211243db45fe5e96c3434ec3b1cf1db2bfd04026970ead3", "size": 3621610 },
-    "arm64": { "url": "https://github.com/mgitclau/aftersale-ai/releases/download/stress-v1/aftersale-stress-1-arm64.zip", "sha256": "697054f89a0ccbed400ff0b65067a7f6ef6611426fe3d80c93a01bbbedc9f113", "size": 3591668 }
+    "version": "2",
+    "x64": { "url": "https://github.com/mgitclau/aftersale-ai/releases/download/stress-v2/aftersale-stress-2-x64.zip", "sha256": "6ff60e9a83bec2500839c0197ff1929918f95aaa8e8695b52525899cd4515228", "size": 3622804 },
+    "arm64": { "url": "https://github.com/mgitclau/aftersale-ai/releases/download/stress-v2/aftersale-stress-2-arm64.zip", "sha256": "d12c7b9021d37427475b214728a3cd297cede74a6c366bf7c599a857edc5d6c8", "size": 3592862 }
   },
   "rustdeskServer": {
     "host": "129.225.174.172",
