@@ -179,6 +179,8 @@ mod tests {
         let base = format!("https://github.com/mgitclau/aftersale-ai/releases/download/stress-v{}/", st.version);
         assert_eq!(st.get(Arch::X64).url, format!("{base}aftersale-stress-{}-x64.zip", st.version));
         assert_eq!(st.get(Arch::Arm64).url, format!("{base}aftersale-stress-{}-arm64.zip", st.version));
+        assert!(st.x64.is_pinned() && st.arm64.is_pinned(), "release stress-v1 is published");
+        assert!(st.x64.size > 0 && st.arm64.size > 0);
     }
 
     #[test]

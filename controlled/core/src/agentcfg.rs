@@ -466,14 +466,14 @@ pub fn agents_md(cfg: &AgentConfig, env: &RulesEnv) -> String {
         ps_quote(env.hwinfo_dir.trim_end_matches('\\')),
         ps_quote(&wr)
     ));
-    line("  `-Tests` 可選 cpu,ram,gpu,ssd，`-Seconds` 依客服要求。腳本會自己用 HWiNFO 記錄，不要另外啟動 HWiNFO，也不要同時再執行一次。");
+    line("  `-Tests` 可選 cpu,ram,gpu,ssd，`-Seconds` 依客服要求（10～86400）。腳本會自己用 HWiNFO 記錄，不要另外啟動 HWiNFO；同時只能跑一次（第二次會直接結束並回報 another stress run is active）。");
     line(&format!(
         "- 等待：啟動後告訴客服預計多久完成，然後結束這一輪回覆。不要輪詢，完成時系統會自動通知你。客服問進度時，才讀一次 `{}`。",
         join(&wr, "progress.json")
     ));
     line(&format!("- 提前停止：`{p} New-Item -ItemType File -Force {}`（2 秒內停止）。", ps_quote(&join(&wr, "STOP"))));
     line(&format!(
-        "- 結果：腳本最後輸出一個 JSON（也存在 `{}`）。依序寫出每一項的結果（PASS 通過、FAIL 失敗、INCOMPLETE 未完成、SKIPPED 未測，附錯誤數）、最高溫度、有沒有降頻、WHEA 硬體錯誤有沒有增加、SMART 前後變化，最後給結論。`sensors` 為 false 時說明這次沒有溫度資料。",
+        "- 結果：腳本最後輸出一個 JSON（也存在 `{}`）。依序寫出每一項的結果（PASS 通過、FAIL 失敗、INCOMPLETE 未完成、SKIPPED 未測，附錯誤數）、最高溫度、有沒有降頻、WHEA 硬體錯誤有沒有增加、SMART 前後變化，最後給結論。任何一項 FAIL 會讓全部測試提前結束，提前結束時說明原因（abortReason）；`sensors` 為 false 時說明這次沒有溫度資料。",
         join(&wr, "result.json")
     ));
     line("- 顯示卡測試在我們的實驗室還沒實測過：SKIPPED 時寫「未實測」並附原因；有結果時照實列出，結論標「待驗證」。");
@@ -743,6 +743,9 @@ mod tests {
             "SMART",
             "「未實測」",
             "`sensors` 為 false",
+            "abortReason",
+            "（10～86400）",
+            "同時只能跑一次",
         ] {
             assert!(md.contains(t), "{t}");
         }

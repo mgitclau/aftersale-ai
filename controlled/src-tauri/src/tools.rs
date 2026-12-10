@@ -36,8 +36,12 @@ use crate::store::{now_ms, HwinfoRecord};
 use crate::win;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// Spec §4.4: `stress-cleanup.ps1` runs hidden for at most 20 s.
-const STRESS_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// `stress-cleanup.ps1` usually needs 3–5 s, but once took 40 s under full load (PowerShell itself starting slowly
+/// while the PC was paging). Spec §4.4's 20 s is soft: it runs in the background and never blocks the UI or the
+/// session end; whatever it did not finish, the next program start (which always runs it) does.
+const STRESS_CLEANUP_TIMEOUT: Duration = Duration::from_secs(90);
+/// At program exit only this long (the exit waits for it).
+const STRESS_CLEANUP_EXIT_TIMEOUT: Duration = Duration::from_secs(20);
 const HW_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// No data from the controller for this long: the upload is given up.
 const UPLOAD_IDLE: Duration = Duration::from_secs(60);
@@ -62,11 +66,25 @@ pub struct HwinfoStatus {
     pub error: Option<String>,
     /// Deleted when the session ends.
     pub cleanup: bool,
+    /// While `receiving`: bytes of the zip written to the temp file so far (the controller's own count only says
+    /// what went into its local RustDesk port, which buffers), and the request's `Content-Length`. Otherwise null.
+    pub received: Option<u64>,
+    pub total: Option<u64>,
 }
 
 impl HwinfoStatus {
     fn none() -> HwinfoStatus {
-        HwinfoStatus { state: "none", version: None, dir: None, exe: None, at: None, error: None, cleanup: true }
+        HwinfoStatus {
+            state: "none",
+            version: None,
+            dir: None,
+            exe: None,
+            at: None,
+            error: None,
+            cleanup: true,
+            received: None,
+            total: None,
+        }
     }
     fn from_record(r: &HwinfoRecord) -> HwinfoStatus {
         HwinfoStatus {
@@ -77,6 +95,8 @@ impl HwinfoStatus {
             at: (r.at_ms > 0).then(|| util::iso_utc(r.at_ms)),
             error: None,
             cleanup: r.cleanup,
+            received: None,
+            total: None,
         }
     }
 }
@@ -295,6 +315,8 @@ impl Receiving {
             let _ = std::fs::remove_file(&p);
         }
         let mut s = self.prev.clone();
+        s.received = None;
+        s.total = None;
         if let Some(m) = message {
             if s.state != "ready" {
                 s.state = "error";
@@ -342,6 +364,8 @@ pub async fn upload_hwinfo(app: &Arc<App>, req: Request<Incoming>) -> Response<B
         let mut s = prev.clone();
         s.state = "receiving";
         s.error = None;
+        s.received = Some(0);
+        s.total = declared;
         app.tools.set_hw(s);
     }
     let _ = std::fs::create_dir_all(&app.paths.downloads);
@@ -374,6 +398,7 @@ pub async fn upload_hwinfo(app: &Arc<App>, req: Request<Incoming>) -> Response<B
             if let Err(e) = file.write_all(&data).await {
                 return rx.fail(StatusCode::INTERNAL_SERVER_ERROR, "install_failed", &format!("寫入暫存檔失敗：{e}"));
             }
+            app.tools.hwinfo.lock().unwrap().received = Some(total);
         }
         if !app.session_active() {
             return rx.fail(StatusCode::CONFLICT, "no_session", "連線已結束");
@@ -388,6 +413,11 @@ pub async fn upload_hwinfo(app: &Arc<App>, req: Request<Incoming>) -> Response<B
         return rx.fail(StatusCode::UNPROCESSABLE_ENTITY, "hash_mismatch", "壓縮檔的 SHA256 不符");
     }
     // From here on the install runs to its end even if the controller goes away.
+    {
+        let mut h = app.tools.hwinfo.lock().unwrap();
+        h.received = None;
+        h.total = None;
+    }
     rx.part = None;
     let prev = rx.prev.clone();
     drop(rx);
@@ -633,8 +663,9 @@ fn stress_cleanup_dir(app: &App) -> Option<PathBuf> {
         .find(|p| p.join(ct::STRESS_CLEANUP).is_file() && !p.to_string_lossy().contains(".tmp"))
 }
 
-/// `stress-cleanup.ps1 -WorkRoot <agent TEMP>\AfterSaleStress -HwinfoDir <dir>`, hidden, ≤ 20 s.
-async fn run_stress_cleanup(app: &Arc<App>) {
+/// `stress-cleanup.ps1 -WorkRoot <agent TEMP>\AfterSaleStress -HwinfoDir <dir>` (the same WorkRoot AGENTS.md
+/// passes to `stress-run.ps1`), hidden, killed after `limit`.
+async fn run_stress_cleanup(app: &Arc<App>, limit: Duration) {
     let Some(dir) = stress_cleanup_dir(app) else { return };
     let script = dir.join(ct::STRESS_CLEANUP);
     let hw = {
@@ -656,7 +687,7 @@ async fn run_stress_cleanup(app: &Arc<App>) {
         .creation_flags(CREATE_NO_WINDOW)
         .kill_on_drop(true);
     let res = match cmd.spawn() {
-        Ok(child) => tokio::time::timeout(STRESS_CLEANUP_TIMEOUT, child.wait_with_output()).await,
+        Ok(child) => tokio::time::timeout(limit, child.wait_with_output()).await,
         Err(e) => {
             log::warn!("stress-cleanup.ps1: {e}");
             return;
@@ -669,14 +700,18 @@ async fn run_stress_cleanup(app: &Arc<App>) {
             log::info!("stress cleanup: exit {:?} in {} ms: {text}", out.status.code(), started.elapsed().as_millis());
         }
         Ok(Err(e)) => log::warn!("stress-cleanup.ps1: {e}"),
-        Err(_) => log::warn!("stress-cleanup.ps1 did not finish within {} s; stopped", STRESS_CLEANUP_TIMEOUT.as_secs()),
+        Err(_) => {
+            log::warn!("stress-cleanup.ps1 did not finish within {} s; stopped, runs again at the next start", limit.as_secs());
+            return;
+        }
     }
     app.tools.stress_dirty.store(false, Ordering::SeqCst);
 }
 
 /// Every session end (staff 斷開, heartbeat timeout, customer 斷開; the agent is already stopped, so its Job has
-/// ended the test tools): stress cleanup, and HWiNFO deleted when the staff chose so. A reconnect of the same
-/// controller (`Replaced`) keeps HWiNFO. Runs in the background; a new upload waits for it.
+/// ended the test tools): HWiNFO deleted when the staff chose so, then the stress cleanup. A reconnect of the same
+/// controller (`Replaced`) keeps HWiNFO. Runs in the background (never delays the session end); a new upload waits
+/// for it.
 pub fn on_session_end(app: &Arc<App>, reason: CloseReason) {
     let hw_id = if reason == CloseReason::Replaced {
         None
@@ -686,15 +721,21 @@ pub fn on_session_end(app: &Arc<App>, reason: CloseReason) {
     let app2 = app.clone();
     app.rt.spawn(async move {
         let op = app2.tools.op.clone().lock_owned().await;
-        run_stress_cleanup(&app2).await;
-        if let Some(id) = hw_id {
-            let a = app2.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _op = op;
-                remove_recorded(&a, Some(&id));
-            })
-            .await;
-        }
+        // The key first (it stops HWiNFO from that folder too), then the stress-test leftovers.
+        let op = match hw_id {
+            Some(id) => {
+                let a = app2.clone();
+                tokio::task::spawn_blocking(move || {
+                    remove_recorded(&a, Some(&id));
+                    op
+                })
+                .await
+                .ok()
+            }
+            None => Some(op),
+        };
+        run_stress_cleanup(&app2, STRESS_CLEANUP_TIMEOUT).await;
+        drop(op);
     });
 }
 
@@ -726,7 +767,7 @@ pub fn startup(app: &Arc<App>) {
                 }
             }
         }
-        run_stress_cleanup(&app2).await;
+        run_stress_cleanup(&app2, STRESS_CLEANUP_TIMEOUT).await;
         let a = app2.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let _op = op;
@@ -765,15 +806,19 @@ pub async fn on_exit(app: &Arc<App>) {
             None
         }
     };
-    if app.tools.stress_dirty.load(Ordering::SeqCst) {
-        run_stress_cleanup(app).await;
-    }
+    // The key first; the stress cleanup gets what is left of the exit budget (the next start runs it anyway).
     let a = app.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let _op = op;
+    let op = tokio::task::spawn_blocking(move || {
         remove_recorded(&a, None);
+        op
     })
-    .await;
+    .await
+    .ok()
+    .flatten();
+    if app.tools.stress_dirty.load(Ordering::SeqCst) {
+        run_stress_cleanup(app, STRESS_CLEANUP_EXIT_TIMEOUT).await;
+    }
+    drop(op);
 }
 
 // ------------------------------------------------------------------ stress tools download

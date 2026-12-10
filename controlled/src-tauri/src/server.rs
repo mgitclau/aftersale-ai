@@ -20,6 +20,8 @@ use tokio::net::{TcpSocket, TcpStream};
 use crate::app::App;
 
 pub const PORT: u16 = 47321;
+/// hyper read/write buffer limit per connection (request head included).
+const MAX_HEAD_BUF: usize = 512 * 1024;
 
 pub type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
@@ -104,7 +106,11 @@ pub async fn serve(app: Arc<App>) {
                 let app = app.clone();
                 async move { Ok::<_, Infallible>(handle(app, req, trusted).await) }
             });
+            // The request head must fit into hyper's read buffer. (3.4.0) `PUT /tools/hwinfo` carries the HWiNFO key
+            // base64-encoded in a header (≤ 87 KB for the 64 KB maximum; real keys are < 1 KB): 512 KB, explicitly
+            // (hyper's default is ~400 KB and it has no separate header-size limit on the server side).
             let conn = http1::Builder::new()
+                .max_buf_size(MAX_HEAD_BUF)
                 .timer(TokioTimer::new())
                 .serve_connection(TokioIo::new(stream), svc)
                 .with_upgrades();
