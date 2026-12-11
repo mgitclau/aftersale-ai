@@ -2,20 +2,21 @@
 
 Customer-support remote assistance for Windows: staff connect to a customer PC with RustDesk ID + password, and an AI agent (OpenCode) running on the customer PC diagnoses and fixes problems under the staff's supervision.
 
-## Download 3.3.1
+## Download 3.4.0
 
 | | Windows x64 (most PCs) | Windows ARM64 |
 |---|---|---|
-| **控制端 Controller** (staff, installer) | [AfterSaleController-3.3.1-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.3.1/AfterSaleController-3.3.1-x64-setup.exe) | [AfterSaleController-3.3.1-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.3.1/AfterSaleController-3.3.1-arm64-setup.exe) |
-| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.3.1/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.3.1/AfterSaleAssistant-arm64.exe) |
+| **控制端 Controller** (staff, installer) | [AfterSaleController-3.4.0-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.4.0/AfterSaleController-3.4.0-x64-setup.exe) | [AfterSaleController-3.4.0-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.4.0/AfterSaleController-3.4.0-arm64-setup.exe) |
+| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.4.0/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.4.0/AfterSaleAssistant-arm64.exe) |
 
-SHA256 files and release notes: [controller-v3.3.1](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.3.1) · [controlled-v3.3.1](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.3.1). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
+SHA256 files and release notes: [controller-v3.4.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.4.0) · [controlled-v3.4.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.4.0). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
 
 | Folder | What |
 |---|---|
 | `controller/` | 控制端 — Electron app for support staff (Windows x64 / ARM64) |
 | `controlled/` | 被控端 — small Tauri app the customer runs (Windows x64 / ARM64) |
-| `components/manifest.json` | Pinned third-party components (RustDesk, AfterSaleRD, OpenCode, Windows-MCP) with SHA256 |
+| `components/manifest.json` | Pinned third-party components (RustDesk, AfterSaleRD, OpenCode, Windows-MCP, stress-test tools) with SHA256 |
+| `tools/stress/` | Stress-test bundle: `stress-run.ps1`, `stress-cleanup.ps1`, build script, sources and licences (release `stress-v2`) |
 | `scripts/` | Build scripts (Windows-MCP bundle) |
 | `docs/contract.md` | How the two programs talk to each other |
 | `docs/research/` | Source-verified notes on RustDesk 1.5.3, OpenCode 2.4.3, Windows-MCP 0.9.1 |
@@ -27,11 +28,33 @@ Used unmodified and downloaded from their official releases (or rebuilt from off
 - [RustDesk](https://github.com/rustdesk/rustdesk) 1.5.3 — AGPL-3.0, bundled with the controller (控制端). Source: https://github.com/rustdesk/rustdesk/tree/1.5.3
 - [OpenCode](https://github.com/anomalyco/opencode) 2.4.3 — MIT
 - [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 0.9.1 — MIT; bundled with python.org embeddable CPython 3.14.10 (PSF License)
+- Stress-test tools (since 3.4.0, release [`stress-v2`](https://github.com/mgitclau/aftersale-ai/releases/tag/stress-v2), downloaded by the controlled program when staff connect): 7-Zip 26.06 `7zr` (LZMA SDK, public domain), MemoryChecker 1.2.3 (CC0), memtest_vulkan 0.5.0 (zlib), fio 3.43 (GPL-2.0), smartctl 7.5 (GPL-2.0). Sources and SHA256: `tools/stress/SOURCES.md`; the GPL source archives are attached to the release.
+- HWiNFO is **not** distributed: staff pick their own licensed copy (official zip + licence key) in the controller's settings and send it to the customer PC for the session.
 
 Modified (since 3.2.4):
 - AfterSaleRD 1.5.3-as2 — a modified build of RustDesk 1.5.3, embedded in the controlled program (被控端): renamed (own name, config folder and device ID, so it runs next to a RustDesk the customer already has without touching it) and, since 3.3.0, a headless engine without any window, controlled through a local pipe. AGPL-3.0. Source: https://github.com/mgitclau/rustdesk/tree/1.5.3-as2 (3.2.4 used 1.5.3-as1). Not affiliated with or endorsed by RustDesk.
 
-## Release 3.3.1 — tested
+## Release 3.4.0 — tested
+Tested in the Windows 11 ARM64 VM (x64 controlled program under emulation), first round plus a retest of the fixes. Report: `docs/test-report-2026-12-10-v3.4.0.md`. Both programs changed; a 3.4.0 controller still works with a 3.3.1 controlled program (the HWiNFO card then shows 不支援).
+
+New in 3.4.0:
+- **Model settings in one click** (設定 → 模型): presets for DeepSeek, Kimi, MiniMax and GLM (international endpoints by default; 中國大陸站 for Kimi / MiniMax / GLM) plus 自訂. Paste the key, press 取得模型清單 and pick a model; the facts line shows vision, context length and max output. Each model's real context and max output are passed to OpenCode (no cap). One key is kept per provider (encrypted with DPAPI). 3.3.1 settings are migrated on first start (backup `settings-3.3.1.json`).
+- **Send HWiNFO**: in 設定, pick the official HWiNFO zip (`hwi_*.zip`, contains x64 and ARM64) and your HWiNFO Pro licence key once. After connecting, the HWiNFO card at the lower right sends it to the customer PC (default `%LOCALAPPDATA%\AfterSale\tools\HWiNFO`; 斷開時刪除 on by default) with progress, cancel and a clear state (已就緒 / 需管理員權限 / 不支援 for an older controlled program). The AI may run HWiNFO (sensors only, CSV log) but can never read the key file; the key never appears in logs. On staff or customer 斷開, heartbeat timeout and exit, HWiNFO, its kernel driver, the folder and the key are removed. VM: 19.5 MB in 1–3 s on loopback.
+- **Stress tests**: after connecting, the controlled program downloads the stress bundle (3.6 MB, SHA256 pinned). One command (`stress-run.ps1`) runs CPU, RAM, SSD and GPU loads for a chosen time while HWiNFO logs the sensors (administrator needed for sensors), stops on over-temperature, compares SMART and WHEA errors before and after, and writes one result file. New prompt template 壓力測試; the danger list asks staff before every stress run. GPU (memtest_vulkan) is untested (the VM has no GPU); the SSD test writes about 120 GB per 10 minutes by default.
+- **AI rules for after-sales work**: the system rules the AI reads (AGENTS.md) are rewritten in six parts — basics, PowerShell commands, the screen, a diagnosis method, HWiNFO, stress tests.
+- **Firewall auto-unblock** (planned as 3.3.2): running as administrator, the controlled program removes the Windows Firewall block rules for its own engine (the ones Windows creates when its prompt is cancelled) and nothing else; 權限檢查 then shows 已允許. Without administrator rights it shows 已封鎖 with 以管理員身分重新啟動. VM: 5 block rules removed, 483 other rules unchanged.
+- Fixed during testing: when staff pressed 斷開, the cleanup on the customer PC could be cut off by the closing tunnel (3.3.x had the same flaw with milder effects: the model key was already gone, only the session stayed in 停止中); the upload bar could jump back; a failed re-send now says why on the card; 取得模型清單 / 測試連線 no longer time out on networks with broken IPv6.
+
+Known issues in 3.4.0:
+- As administrator, the engine starts about 2–4 s later (firewall scan), plus about 2.5–3 s per block rule removed (measured on ARM64).
+- Block rules set by group policy cannot be removed (權限檢查 then says to contact IT); this branch is untested.
+- Not tested: anything that needs a real model key (the AI being refused the HWiNFO key, the danger prompt, the AI running a stress test), the GPU stress test, the x64 controller installer, real x64 hardware.
+- Without administrator rights, Windows still asks about the firewall on the first connection, naming the engine "RustDesk Remote Desktop", publisher unknown.
+- Messages and voice calls that staff send from their RustDesk are not shown to the customer (no RustDesk window).
+- Installers and the embedded AfterSaleRD are not code-signed (SmartScreen or antivirus may warn).
+
+<details><summary>Release 3.3.1</summary>
+
 Tested in the Windows 11 ARM64 VM (x64 builds under emulation). Report: `docs/test-report-2026-12-07-v3.3.1.md`.
 
 New in 3.3.1 (controlled program; the controller only changed its version number):
@@ -45,6 +68,8 @@ Known issues in 3.3.1:
 - Messages and voice calls that staff send from their RustDesk are not shown to the customer (no RustDesk window).
 - Controller: if the staff PC already runs its own RustDesk set to another server, the first connection can end in 連線逾時; closing that RustDesk fixes it (not new).
 - Installers and the embedded AfterSaleRD are not code-signed (SmartScreen or antivirus may warn). The controlled program is still a little above the PRD's 15 MB goal (D-6).
+
+</details>
 
 <details><summary>Release 3.3.0</summary>
 
