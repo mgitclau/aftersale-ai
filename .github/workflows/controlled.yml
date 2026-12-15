@@ -43,6 +43,12 @@ jobs:
       - name: cargo test -p aftersale-core
         working-directory: controlled
         run: cargo test --locked -p aftersale-core
+      # DSH guard plugin (spec 3.5.0 §4.3). Node 24 = DSH's runtime; its `node --test` takes a glob, not a folder.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: node --test (DSH guard plugin)
+        run: node --test 'controlled/core/assets/dsh/*.test.mjs'
 
   build:
     name: build ${{ matrix.arch }}
