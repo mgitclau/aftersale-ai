@@ -26,6 +26,7 @@ export const inject = ['tools']
 
 const SHELL_TOOLS = new Set(['pwsh', 'bash'])
 const FILE_TOOLS = { read: 'file_path', read_image: 'file_path', write: 'file_path', edit: 'file_path', str_replace_editor: 'path' }
+const CHANGE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor']) // ask under defaultAction ask (3.4.0: edit = default)
 const SEARCH_TOOLS = new Set(['glob', 'grep'])
 const CODE_TOOLS = { cua_run_code: 'code' } // CU itself stays allowed (own per-app consent); only the protected check
 const ACTIONS = new Set(['allow', 'ask', 'deny'])
@@ -41,6 +42,7 @@ const MSG = {
 const ASK = {
   rule: p => ({ reason: `AfterSale danger list: ${p}`, displayReason: { en: `Needs approval (danger list: ${p})`, zh: `需要确认（危险命令清单：${p}）` } }),
   default: { reason: 'AfterSale default action: ask', displayReason: { en: 'Needs approval (default: commands that are not on the danger list ask too)', zh: '需要确认（默认：危险命令清单以外的命令也要确认）' } },
+  fileChange: { reason: 'AfterSale default action: ask (file change)', displayReason: { en: 'Needs approval (default: file changes ask too)', zh: '需要确认（默认：修改文件也要确认）' } },
   undecodable: { reason: 'AfterSale: encoded command could not be decoded', displayReason: { en: 'Needs approval (an encoded command that cannot be checked)', zh: '需要确认（无法解码检查的编码命令）' } },
   complex: { reason: 'AfterSale: command too complex to check', displayReason: { en: 'Needs approval (command too complex to check)', zh: '需要确认（命令太复杂，无法检查）' } },
 }
@@ -235,10 +237,116 @@ function compileProtect(cfg, env) {
     for (const x of [...out]) out.add(x.replace(QUOTES, ''))
     return [...out]
   }
+  // %VAR% / $env:VAR / ~ → value, for paths written with wildcards or 8.3 names (see expandEnv)
+  const envForms = []
+  for (const [v, forms] of Object.entries(ENV_FORMS)) {
+    const values = [...vals[v]].filter(Boolean)
+    if (!values.length) continue
+    for (const f of forms) {
+      const re = f === '~' ? /(^|[\s'"(=,;|&])~(?=\/|$|[\s'"),;|])/g : new RegExp(f.replace(/[$%{}]/g, '\\$&') + '(?![\\w:])', 'g')
+      envForms.push({ tilde: f === '~', re, values })
+    }
+  }
   return {
     names: [...new Set(names.flatMap(n => [n, n.replace(QUOTES, '')]))].filter(Boolean),
     dirs: dirs.map(d => ({ dir: d, segs: d.split('/').filter(Boolean), spellings: spell(d) })),
+    envForms,
   }
+}
+
+// Lower-case text with %VAR% / $env:VAR / ${env:VAR} / $HOME / ~ replaced by their values (one variant per value
+// when the environment and the protected dirs disagree).
+function expandEnv(protect, t) {
+  if (!protect.envForms?.length || !/[$%~]/.test(t)) return [t]
+  const out = []
+  for (let pick = 0; pick < 2; pick++) {
+    let x = t; let more = false
+    for (const f of protect.envForms) {
+      const val = f.values[Math.min(pick, f.values.length - 1)]
+      if (f.values.length > 1) more = true
+      x = x.replace(f.re, f.tilde ? (m, a) => a + val : () => val)
+    }
+    if (!out.includes(x)) out.push(x)
+    if (!more) break
+  }
+  return out
+}
+
+// One path segment written with wildcards (* ? [..], PowerShell / ripgrep) or as an 8.3 short name (PROGRA~1): could
+// it name the real segment `d`? Unknown syntax counts as yes.
+const FUZZY = /[*?[{]|~\d/
+function segGlob(p, d) {
+  if (p.includes('{')) return true
+  let re = '^'
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i]
+    if (c === '*') re += '.*'
+    else if (c === '?') re += '.'
+    else if (c === '[') {
+      const e = p.indexOf(']', i + 2)
+      if (e < 0) { re += '\\['; continue }
+      const body = p.slice(i + 1, e)
+      re += /^[!^]/.test(body) ? '.' : '[' + body.replace(/\\/g, '\\\\') + ']'
+      i = e
+    } else re += c.replace(/[.+^$()|\\\]]/, '\\$&')
+  }
+  try { return new RegExp(re + '$', 's').test(d) } catch { return true }
+}
+function segCould(p, d) {
+  if (p === d) return true
+  if (/~\d/.test(p)) { // 8.3: first characters of the long name (spaces and dots dropped) + ~N, extension cut to 3
+    const dot = p.lastIndexOf('.')
+    const base = dot > p.search(/~\d/) ? p.slice(0, dot) : p
+    const ext = dot > p.search(/~\d/) ? p.slice(dot + 1) : ''
+    const short = base.slice(0, base.search(/~\d/))
+    const ddot = d.lastIndexOf('.')
+    const dbase = (ext && ddot > 0 ? d.slice(0, ddot) : d).replace(/[\s.]/g, '')
+    if (!segGlob(short + '*', dbase)) return false
+    return !ext || (ddot > 0 && segGlob(ext + '*', d.slice(ddot + 1)))
+  }
+  return FUZZY.test(p) && segGlob(p, d)
+}
+
+// Align a path's segments with a protected dir's segments ("**" = any number of segments): every way the path could
+// be the dir itself ('dir'), something inside it ('inside', with the segments below it) or above it ('ancestor', with
+// the dir's segments still to go).
+function align(ps, ds) {
+  const out = []; const seen = new Set()
+  const walk = (pi, di) => {
+    const key = pi * 4096 + di
+    if (seen.has(key)) return
+    seen.add(key)
+    if (di === ds.length) { out.push({ kind: pi === ps.length ? 'dir' : 'inside', tail: ps.slice(pi) }); return }
+    if (pi === ps.length) { out.push({ kind: 'ancestor', rest: ds.slice(di) }); return }
+    if (ps[pi] === '**') { walk(pi + 1, di); walk(pi, di + 1); return }
+    if (segCould(ps[pi], ds[di])) walk(pi + 1, di + 1)
+  }
+  walk(0, 0)
+  return out
+}
+
+// Shell text: absolute paths written with wildcards or 8.3 names that could reach a protected dir. Same verdicts as
+// for the literal dir: the dir itself (except as -HwinfoDir) or a wildcard / 8.3 / variable below it → protected; one
+// explicit file name below it → fine.
+function fuzzyTouches(protect, v) {
+  if (!protect.dirs.length || !FUZZY.test(v)) return false
+  for (const x of expandEnv(protect, v)) {
+    for (const m of x.matchAll(/[^\s'"\u2018-\u201E`;|&(){}<>,+=]+/g)) {
+      const tok = m[0].replace(/^-[a-z]+:/, '')
+      if (!tok.includes('/') || !FUZZY.test(tok)) continue
+      const sp = canonPath(tok)
+      if (!isAbs(sp) && !sp.startsWith('//')) continue
+      const ps = sp.split('/').filter(Boolean)
+      for (const d of protect.dirs) {
+        for (const r of align(ps, d.segs)) {
+          if (r.kind === 'ancestor') continue
+          if (!r.tail.length) { if (!/-hwinfodir[\s:='"\u2018-\u201E]*$/.test(x.slice(Math.max(0, m.index - 24), m.index))) return true; continue }
+          if (r.tail.some(t => FUZZY.test(t) || /[$%]/.test(t))) return true
+        }
+      }
+    }
+  }
+  return false
 }
 
 // Characters that end a path inside shell text.
@@ -289,10 +397,11 @@ function textTouchesProtected(protect, text) {
           let j = i + sp.length + 1
           while (j < v.length && !PATH_END.test(v[j])) j++
           const rest = v.slice(i + sp.length + 1, j)
-          if (rest === '' || WILD_OR_DYNAMIC.test(rest)) return true
+          if (rest === '' || WILD_OR_DYNAMIC.test(rest) || /~\d/.test(rest)) return true
         }
       }
     }
+    if (fuzzyTouches(protect, v)) return true
   }
   return false
 }
@@ -317,19 +426,26 @@ function mentions(protect, value) {
 // an ancestor of (with the remaining segments down to each dir). Relative paths resolve against cwd; without a cwd
 // they are judged by shape (see below).
 function locate(protect, p, cwd) {
-  let s = canonPath(p)
   const out = { inside: false, ancestorOf: [] }
-  if (!isAbs(s) && !s.startsWith('//') && cwd) s = canonPath(String(cwd) + '/' + String(p).trim())
-  if (isAbs(s) || s.startsWith('//')) {
-    for (const d of protect.dirs) {
-      if (s === d.dir || d.dir.startsWith(s === '/' ? '/' : s + '/')) {
-        if (s === d.dir) { out.inside = true; continue }
-        const rest = d.dir.slice(s === '/' ? 1 : s.length + 1).split('/').filter(Boolean)
-        out.ancestorOf.push(rest)
-      } else if (s.startsWith(d.dir + '/')) out.inside = true
-    }
-    return out
+  const raws = expandEnv(protect, String(p ?? '').trim().replace(/\\/g, '/').toLowerCase())
+  for (const raw of raws) {
+    let s = canonPath(raw)
+    if (!isAbs(s) && !s.startsWith('//') && cwd) s = canonPath(String(cwd) + '/' + raw)
+    if (isAbs(s) || s.startsWith('//')) {
+      // segment by segment, so wildcards (…/tools/*) and 8.3 names (…/HWINFO~1) count too
+      const ps = s.split('/').filter(Boolean)
+      for (const d of protect.dirs) {
+        for (const r of align(ps, d.segs)) {
+          if (r.kind === 'ancestor') out.ancestorOf.push(r.rest)
+          else out.inside = true
+        }
+      }
+    } else relativeShape(protect, s, out)
   }
+  return out
+}
+
+function relativeShape(protect, s, out) {
   // Relative path, unknown working folder. The protected dir is not inside the DSH workspace, so a relative path can
   // only reach it as  [../…/]<a tail of the dir's segments>/… ; and it can only be an ancestor as
   // [../…/]<a run of the dir's segments that stops above the dir>, or as nothing but "..".
@@ -341,15 +457,14 @@ function locate(protect, p, cwd) {
     const ds = d.segs
     for (let j = 0; j < ds.length; j++) {
       const tail = ds.slice(j)
-      if (rest.length >= tail.length && tail.every((x, i) => x === rest[i])) { out.inside = true; break }
+      if (rest.length >= tail.length && tail.every((x, i) => segCould(rest[i], x))) { out.inside = true; break }
     }
     if (out.inside) continue
     if (!rest.length) { if (k > 0) out.ancestorOf.push(null); continue } // "../.." — unknown depth
     for (let j = 0; j + rest.length < ds.length; j++) {
-      if (rest.every((x, i) => x === ds[j + i])) out.ancestorOf.push(ds.slice(j + rest.length))
+      if (rest.every((x, i) => segCould(x, ds[j + i]))) out.ancestorOf.push(ds.slice(j + rest.length))
     }
   }
-  return out
 }
 
 // Could a search from an ancestor root, filtered by a glob (glob's `pattern` / grep's `include`), reach into a dir
@@ -392,16 +507,20 @@ function checkFilePath(protect, p, cwd) {
  */
 export function decidePath(policy, tool, args, { cwd } = {}) {
   const protect = policy.protect
-  if (!protect.names.length && !protect.dirs.length) return ALLOW
   const a = args && typeof args === 'object' ? args : {}
-  if (FILE_TOOLS[tool]) return checkFilePath(protect, a[FILE_TOOLS[tool]], cwd) ?? ALLOW
+  // 3.4.0 gave OpenCode `edit: <defaultAction>`: with defaultAction ask every file change asks (after the protected
+  // check, which denies); reads and searches never asked.
+  const change = CHANGE_TOOLS.has(tool) && !(tool === 'str_replace_editor' && a.command === 'view')
+  const fallback = change && policy.defaultAction === 'ask' ? { action: 'ask', kind: 'default', ...ASK.fileChange } : ALLOW
+  if (!protect.names.length && !protect.dirs.length) return FILE_TOOLS[tool] || tool === 'apply_patch' ? fallback : ALLOW
+  if (FILE_TOOLS[tool]) return checkFilePath(protect, a[FILE_TOOLS[tool]], cwd) ?? fallback
   if (tool === 'apply_patch') {
     const input = typeof a.input === 'string' ? a.input : ''
     for (const m of input.matchAll(/^\s*\*\*\*\s*(?:add file|update file|delete file|move to)\s*:\s*(.+?)\s*$/gim)) {
       const d = checkFilePath(protect, m[1], cwd)
       if (d) return d
     }
-    return ALLOW
+    return fallback
   }
   if (SEARCH_TOOLS.has(tool)) {
     for (const v of [a.path, a.pattern, a.include]) if (mentions(protect, v)) return denyProtected()

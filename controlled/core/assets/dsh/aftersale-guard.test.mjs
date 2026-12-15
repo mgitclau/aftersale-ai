@@ -409,6 +409,59 @@ test('protected: env spellings work without the environment, and for an apostrop
   assert.equal(decidePath(m, 'glob', { pattern: '**/*', path: '/' }).action, 'deny')
 })
 
+test('protected: wildcard and 8.3 short-name paths that could reach the dir (shell, file and search tools)', () => {
+  const T = 'C:\\Users\\amy\\AppData\\Local\\AfterSale\\tools'
+  for (const c of [
+    `Get-Content ${T}\\*\\*KEY*`, 'Get-Content $env:LOCALAPPDATA\\AfterSale\\tools\\HWiNF?\\HWiNFO64_K?Y.txt',
+    '${env:LOCALAPPDATA}\\AfterSale\\tools\\HW[a-z]NFO\\*.txt', 'cmd /c type %LOCALAPPDATA%\\AfterSale\\tools\\HWiNF?\\*',
+    `Get-Content ${T}\\HWINFO~1\\HWINFO~1.TXT`, 'Get-Content C:\\Users\\amy\\AppData\\Local\\AFTERS~1\\tools\\HWiNFO\\x\\..\\*',
+    `type ${HW}\\HWINFO~1.TXT`, `Get-Content ${HW}\\HWiNFO64_K[A-Z]Y.txt`, 'Get-ChildItem C:\\*\\*\\*\\*\\*\\*\\*\\*',
+    `Get-ChildItem ${T}\\HWINFO~1`, `Get-ChildItem ${T}\\*`, 'gc ~\\AppData\\Local\\AfterSale\\tools\\H*\\*.txt', `gc ${T}\\**\\*.txt`,
+  ]) assert.equal(act(c), 'deny', c)
+  for (const c of [
+    `Start-Process '${HW}\\HWiNFO64.exe'`, `Get-Item ${T}\\*\\HWiNFO64.exe`, `Get-Item ${T}\\HWINFO~1\\HWiNFO64.exe`, STRESS,
+    `powershell -File x.ps1 -HwinfoDir '${T}\\HWINFO~1'`, 'Get-ChildItem C:\\Temp\\*.log', 'Remove-Item C:\\Users\\amy\\AppData\\Local\\Temp\\* -WhatIf',
+    'Get-ChildItem C:\\Users\\*', 'Get-ChildItem C:\\Users\\*\\AppData\\Local\\Temp\\*.tmp', `Get-ChildItem ${T}\\stress*\\*.ps1`,
+    'Get-ChildItem C:\\PROGRA~1\\*', 'Get-ChildItem C:\\Users\\amy\\AppData\\Local\\AFTERS~1\\dsh\\tmp\\*',
+  ]) assert.notEqual(act(c), 'deny', c)
+  const dp = (tool, a, o) => decidePath(P, tool, a, o).action
+  for (const f of [`${T}\\HWINFO~1\\HWINFO~1.TXT`, `${T}\\HWINFO~1\\HWiNFO64.exe`, `${T}\\*\\x`, `${T}\\HWiNF?`, 'C:\\Users\\amy\\AppData\\Local\\AFTERS~1\\tools\\HWiNFO\\x', '$env:LOCALAPPDATA\\AfterSale\\tools\\HW*\\x']) {
+    assert.equal(dp('read', { file_path: f }), 'deny', f)
+  }
+  assert.equal(dp('read', { file_path: 'HWINFO~1\\x' }, { cwd: T }), 'deny', 'relative 8.3 against the session folder')
+  assert.equal(dp('read', { file_path: 'C:\\Temp\\*.log' }), 'allow')
+  assert.equal(dp('read', { file_path: `${T}\\STRESS~1\\x.ps1` }), 'allow', 'an 8.3 name of another folder')
+  for (const [tool, a] of [['grep', { pattern: 'x', path: `${T}\\*` }], ['glob', { pattern: '*', path: `${T}\\*` }], ['glob', { pattern: '*', path: `${T}\\HWINFO~1` }],
+    ['grep', { pattern: 'x', path: `${T}\\HW?NFO\\HWiNFO64.INI` }], ['glob', { pattern: '**/*', path: 'C:\\Users\\*' }]]) {
+    assert.equal(dp(tool, a), 'deny', JSON.stringify(a))
+  }
+  for (const [tool, a] of [['grep', { pattern: 'x', path: 'C:\\Temp\\*' }], ['glob', { pattern: 'Desktop/*.txt', path: 'C:\\Users\\*' }], ['glob', { pattern: '*.log', path: `${T}\\stress*` }]]) {
+    assert.equal(dp(tool, a), 'allow', JSON.stringify(a))
+  }
+})
+
+test('defaultAction ask: file changes ask (write, edit, apply_patch, str_replace_editor); reads and searches do not', () => {
+  const ask = compile({ defaultAction: 'ask', protectNames: ['HWiNFO64_KEY'], protectDirs: [HW] }, { env: ENV })
+  const patch = { input: '*** Begin Patch\n*** Add File: notes.txt\n+hi\n*** End Patch' }
+  for (const [tool, a] of [['write', { file_path: 'C:\\x\\a.txt', content: '' }], ['edit', { file_path: 'C:\\x\\a.txt', old_string: 'a', new_string: 'b' }],
+    ['apply_patch', patch], ['str_replace_editor', { command: 'str_replace', path: 'C:\\x\\a.txt' }], ['str_replace_editor', { command: 'insert', path: 'C:\\x\\a.txt' }]]) {
+    const d = decide(ask, { name: tool, arguments: a })
+    assert.equal(d.action, 'ask', tool); assert.equal(d.kind, 'default')
+    assert.deepEqual(d.displayReason, { en: 'Needs approval (default: file changes ask too)', zh: '需要确认（默认：修改文件也要确认）' })
+  }
+  for (const [tool, a] of [['read', { file_path: 'C:\\x\\a.txt' }], ['read_image', { file_path: 'C:\\x\\a.png' }], ['glob', { pattern: '*' }], ['grep', { pattern: 'x', path: 'C:\\x' }],
+    ['str_replace_editor', { command: 'view', path: 'C:\\x\\a.txt' }]]) {
+    assert.equal(decide(ask, { name: tool, arguments: a }).action, 'allow', tool)
+  }
+  // the protected check still denies first
+  assert.equal(decide(ask, { name: 'write', arguments: { file_path: `${HW}\\HWiNFO64.INI`, content: '' } }).action, 'deny')
+  assert.equal(decide(ask, { name: 'apply_patch', arguments: { input: `*** Begin Patch\n*** Delete File: ${HW}\\HWiNFO64_KEY.txt\n*** End Patch` } }).action, 'deny')
+  // defaultAction allow: file changes run without a card; nothing configured at all behaves the same
+  assert.equal(decide(P, { name: 'write', arguments: { file_path: 'C:\\x\\a.txt', content: '' } }).action, 'allow')
+  assert.equal(decide(compile({ defaultAction: 'ask' }, { env: {} }), { name: 'edit', arguments: { file_path: 'a.txt' } }).action, 'ask')
+  assert.equal(decide(compile({}, { env: {} }), { name: 'edit', arguments: { file_path: 'a.txt' } }).action, 'allow')
+})
+
 test('protected: cua_run_code code naming the key; other tools are untouched', () => {
   assert.equal(decide(P, { name: 'cua_run_code', arguments: { code: `require('fs').readFileSync('${HW.replace(/\\/g, '\\\\')}\\\\HWiNFO64_KEY.txt')` } }).action, 'deny')
   assert.equal(decide(P, { name: 'cua_run_code', arguments: { code: 'await cua.app("notepad").click()' } }).action, 'allow')
@@ -479,6 +532,14 @@ test('wiring: ask → approval card text; allow once runs it, reject does not', 
   assert.equal(r.ran, true)
   const rej = await run(ctx, sh('Get-Process'), { approve: false })
   assert.equal(rej.ran, false); assert.equal(rej.text, 'Error: the user rejected tool "pwsh"')
+})
+
+test('wiring: with defaultAction ask a write shows the approval card', async () => {
+  const ctx = mockCtx(); apply(ctx, { ...CONFIG, defaultAction: 'ask' })
+  const r = await run(ctx, { name: 'write', arguments: { file_path: 'C:\\x\\a.txt', content: 'x' } })
+  assert.equal(r.gate.kind, 'ask'); assert.equal(r.gate.displayReason.zh, '需要确认（默认：修改文件也要确认）'); assert.equal(r.ran, true)
+  assert.equal((await run(ctx, { name: 'write', arguments: { file_path: 'C:\\x\\a.txt', content: 'x' } }, { approve: false })).ran, false)
+  assert.deepEqual((await run(ctx, { name: 'read', arguments: { file_path: 'C:\\x\\a.txt' } })).gate, { kind: 'allow' })
 })
 
 test('wiring: deny never reaches the approval card, and the guard blocks even after an allow', async () => {
