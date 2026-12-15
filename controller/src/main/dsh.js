@@ -43,13 +43,35 @@ function setCurrentScript(sessionId) {
   return `(() => { try { localStorage.setItem(${JSON.stringify(CURRENT_KEY)}, ${JSON.stringify(JSON.stringify({ sessionId }))}); return true; } catch (e) { return false; } })()`;
 }
 
-// Agent 執行中 / 待你確認: running sessions from session/list, then session/state of each.
+// Agent 執行中 / 待你確認, every 2.5 s. session/list returns every session with its projections (~1.4 KB each) and
+// DSH_HOME keeps the history between connections, so the full list is asked at most every LIST_EVERY_MS; in between
+// only session/state of the sessions last seen running plus the one the UI shows (localStorage) — through the tunnel
+// that is a few hundred bytes. State lives on the page (globalThis.__asProbe); a failed state call forces a list.
+const LIST_EVERY_MS = 15000;
 const PROBE = `(async () => {
   ${RPC}
-  const items = await list();
-  if (!items) return { ok: false };
+  const g = globalThis.__asProbe || (globalThis.__asProbe = { at: 0, ids: [] });
   const pending = {};
-  for (const s of items) if (s.running) { const st = await rpc('session/state', { request: { sessionId: s.sessionId } }); pending[s.sessionId] = st && Array.isArray(st.pendingInput) ? st.pendingInput : []; }
+  if (!g.at || Date.now() - g.at >= ${LIST_EVERY_MS}) {
+    const items = await list();
+    if (!items) { g.at = 0; return { ok: false }; }
+    g.at = Date.now();
+    for (const s of items) if (s.running) { const st = await rpc('session/state', { request: { sessionId: s.sessionId } }); pending[s.sessionId] = st && Array.isArray(st.pendingInput) ? st.pendingInput : []; }
+    g.ids = items.filter(s => s.running).map(s => s.sessionId);
+    return { ok: true, items, pending };
+  }
+  let cur = null;
+  try { const v = JSON.parse(localStorage.getItem(${JSON.stringify(CURRENT_KEY)}) || 'null'); cur = v && typeof v.sessionId === 'string' ? v.sessionId : null; } catch (e) {}
+  const ids = Array.from(new Set(g.ids.concat(cur ? [cur] : [])));
+  const items = [];
+  for (const id of ids) {
+    const st = await rpc('session/state', { request: { sessionId: id } });
+    if (!st) { g.at = 0; continue; }
+    items.push({ sessionId: id, running: st.running === true });
+    pending[id] = Array.isArray(st.pendingInput) ? st.pendingInput : [];
+  }
+  if (ids.length && !items.length) return { ok: false };
+  g.ids = items.filter(s => s.running).map(s => s.sessionId);
   return { ok: true, items, pending };
 })()`;
 
@@ -111,4 +133,4 @@ function cookieDetails(origin, cookie, now) {
   };
 }
 
-module.exports = { CURRENT_KEY, RPC, resumeScript, setCurrentScript, PROBE, CANCEL, pickResume, parseProbe, pairPlan, cookieDetails };
+module.exports = { CURRENT_KEY, RPC, LIST_EVERY_MS, resumeScript, setCurrentScript, PROBE, CANCEL, pickResume, parseProbe, pairPlan, cookieDetails };

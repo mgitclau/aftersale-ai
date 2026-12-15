@@ -113,6 +113,32 @@ test('in-page probe / cancel / resume scripts speak DSH\'s RPC envelope', async 
   assert.deepStrictEqual(D.parseProbe(await page.run(D.PROBE)), { active: [], pending: 0 });
 });
 
+test('probe asks the full session list only every LIST_EVERY_MS; in between session/state of running + current', async () => {
+  const sessions = [
+    { sessionId: 'old-1', updatedAt: 10, running: false, blank: false },
+    { sessionId: 'run-1', updatedAt: 50, running: true, blank: false },
+    { sessionId: 'cur', updatedAt: 90, running: false, blank: false }
+  ];
+  const page = fakePage(sessions, { localStorage: { 'dsh.sessions.current': JSON.stringify({ sessionId: 'cur' }) } });
+  assert.deepStrictEqual(D.parseProbe(await page.run(D.PROBE)), { active: ['run-1'], pending: 0 });
+  assert.deepStrictEqual(page.calls.map(c => c.method), ['session/list', 'session/state']);
+
+  // staff starts a run in the session the UI shows; it waits for an approval → seen without a list call
+  sessions[2].running = true; sessions[2].pendingInput = ['approval'];
+  page.calls.length = 0;
+  assert.deepStrictEqual(D.parseProbe(await page.run(D.PROBE)), { active: ['run-1', 'cur'], pending: 1 });
+  assert.deepStrictEqual(page.calls.map(c => [c.method, c.body.payload.args.request && c.body.payload.args.request.sessionId]),
+    [['session/state', 'run-1'], ['session/state', 'cur']]);
+
+  // a state call failing (session gone) → not ok this round only if nothing answered, and the next round lists again
+  sessions.splice(1, 1);
+  page.calls.length = 0;
+  assert.deepStrictEqual(D.parseProbe(await page.run(D.PROBE)), { active: ['cur'], pending: 1 });
+  page.calls.length = 0;
+  await page.run(D.PROBE);
+  assert.strictEqual(page.calls[0].method, 'session/list');
+});
+
 test('in-page scripts: an unauthorised page (401) → probe not ok, cancel -1, resume not ok', async () => {
   const page = fakePage([], { status: 401 });
   assert.deepStrictEqual(await page.run(D.PROBE), { ok: false });
