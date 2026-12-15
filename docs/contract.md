@@ -11,6 +11,7 @@ Research (read before coding): `research/rustdesk.md`, `research/opencode.md`, `
 - (3.3.0) AfterSaleRD is now a **headless engine** (tag `1.5.3-as2`, cargo feature `aftersale-headless`): no Flutter, no window at all, not even the connection window; the connection manager runs inside the engine without UI. The controlled program starts `AfterSaleRD.exe --server` and talks to it through a control pipe (§5a). The customer only ever sees our window.
 - Everything is tested inside ONE Windows VM: the controller's RustDesk connects to the controlled program's ID on the same machine (up to 3.2.3 one shared RustDesk connecting to its own ID; since 3.2.4 two separate instances — see §6).
 - Windows x64 + ARM64 only. UI language: Traditional Chinese (same wording as the demos).
+- (3.5.0, spec `spec-3.5.0.md`) The controlled program runs **one of two agents per connection**, each a fixed pair: **DeepSeek Harness** (DSH, `@deepseek-ai/dsh@0.3.0-rc.2`, with its own Computer Use; the new default) or **OpenCode + Windows-MCP** (unchanged from 3.4.0). The controller picks the agent at connect time (`session/open` `agent`, `AgentConfig.agent`); the controlled side downloads only that agent's components. DSH's web UI stays Simplified Chinese.
 
 ## 1. Topology
 
@@ -19,17 +20,20 @@ Controller PC                                   Customer PC
 ┌──────────────────────────┐                    ┌───────────────────────────────────────────┐
 │ Electron controller      │                    │ Tauri controlled program                  │
 │  ├ WebContentsView ──────┼── http://127.0.0.1:P ─► RustDesk tunnel ─► 127.0.0.1:47321 (B)│
-│  │   (OpenCode web UI)   │                    │   B = our HTTP service                    │
+│  │ (OpenCode or DSH UI)  │                    │   B = our HTTP service                    │
 │  ├ main process ─────────┼── /__as/v1/* ──────┤   ├ /__as/v1/*  → our API                 │
 │  └ RustDesk window (embed)│                   │   └ everything else → reverse proxy to    │
-│ RustDesk (official)      │ ═══ RustDesk ════  │       OpenCode 127.0.0.1:A                │
+│ RustDesk (official)      │ ═══ RustDesk ════  │       the agent on 127.0.0.1:A            │
 └──────────────────────────┘   (screen+tunnel)  │ AfterSaleRD engine (headless, no UI)      │
-                                                │ OpenCode serve (Job object) → Windows-MCP │
+                                                │ agent in our Job object, one of:          │
+                                                │  · OpenCode serve → Windows-MCP           │
+                                                │  · (3.5.0) DSH: node bin.js web (+ its    │
+                                                │    Computer Use helper)                   │
                                                 └───────────────────────────────────────────┘
 ```
 
 - **B is fixed: `127.0.0.1:47321`.** Bind 127.0.0.1 only. If the port is taken, show an error in the controlled UI (`連線服務啟動失敗（埠 47321 被佔用）`).
-- **A** (OpenCode) is any free port chosen by the controlled program; it is never exposed.
+- **A** (OpenCode or DSH) is any free port chosen by the controlled program; it is never exposed.
 - **P** is a free local port chosen by the controller per customer tab (search from 47400 upward; check it is really free — RustDesk uses SO_REUSEADDR and will not report conflicts).
 - Only **one** RustDesk port-forward mapping per customer: `[[P, '127.0.0.1', 47321]]`.
 
@@ -38,6 +42,7 @@ Controller PC                                   Customer PC
 - **Forward the `Host` header unchanged** (it will be `127.0.0.1:P`) and do not touch `Origin`/`Cookie`. OpenCode names its session cookie after the Host port and only accepts it when Origin host == Host (research/opencode.md Q1). Rewriting Host breaks login.
 - Must stream: no buffering for SSE (`/api/event`) and chunked responses; must support WebSocket upgrade (PTY terminal).
 - Do not add auth on proxied paths — OpenCode's own auth (password / pair cookie) applies.
+- (3.5.0) DSH: same rules. DSH also names its login cookie after the authority in `Host` (`dsh-auth-<base64url(sha256("127.0.0.1:P"))>`) and only accepts it, and any `/api/*` call, when `Host` is that authority and `Origin` (if sent) equals it. It needs the WebSocket `/api/remote.mux` (streams, approvals) and plain `POST /api/<ns>/<method>` RPC calls; it has no SSE.
 
 ## 3. Our API on B (`/__as/v1`, JSON, UTF-8)
 
@@ -46,13 +51,13 @@ Auth: `POST /__as/v1/session/open` returns a `token`; every other call except `G
 | Method & path | Body | Response | Effect |
 |---|---|---|---|
 | `GET /info` | – | `Info` | Cheap; used by the controller to detect that the tunnel works. |
-| `POST /session/open` | `{"staffName":"小陳","controllerVersion":"3.2.2","controllerId":"<32 hex>"}` | `{"token":"…","heartbeatMs":5000,"timeoutMs":20000,"resumed":false}` | Starts a session: controlled UI shows `客服正在遠端協助你` + staff name + elapsed time + 斷開; creates restore point (async); ensures components (async download if missing). If a live session exists → `409 {"error":"busy"}` — **unless it was opened with the same non-empty `controllerId`** (3.2.2): then it is replaced at once (closed like a timeout: agent stopped, key deleted; `"resumed": true`). If the previous session timed out it is replaced. |
+| `POST /session/open` | `{"staffName":"小陳","controllerVersion":"3.2.2","controllerId":"<32 hex>","agent":"dsh","agentVersion":"0.3.0-rc.2"}` (3.5.0: `agent`/`agentVersion` optional) | `{"token":"…","heartbeatMs":5000,"timeoutMs":20000,"resumed":false}` | Starts a session: controlled UI shows `客服正在遠端協助你` + staff name + elapsed time + 斷開; creates restore point (async); ensures components (async download if missing) — (3.5.0) only those of `agent`: `dsh` → the DSH bundle; `opencode` (also absent/unknown) → OpenCode + Windows-MCP as before; then the stress bundle. If a live session exists → `409 {"error":"busy"}` — **unless it was opened with the same non-empty `controllerId`** (3.2.2): then it is replaced at once (closed like a timeout: agent stopped, key deleted; `"resumed": true`). If the previous session timed out it is replaced. |
 | `GET /status` | – | `Status` | Polled every 5 s by the controller (= heartbeat). |
-| `PUT /agent/config` | `AgentConfig` | `{"ok":true}` | Stores config in memory only and (re)starts the agent with it. Without this call the agent never starts (`agent.state = "waiting_config"`). |
-| `POST /agent/pair` | – | `{"path":"/auth/connect/<code>"}` | Calls OpenCode `POST /api/pair` (Basic auth, direct to A) and returns the one-time path. Controller loads `http://127.0.0.1:P` + path in the WebContentsView. `409` if agent not running. |
+| `PUT /agent/config` | `AgentConfig` | `{"ok":true}` | Stores config in memory only and (re)starts the agent with it. Without this call the agent never starts (`agent.state = "waiting_config"`). (3.5.0) A config for another agent than the running one stops that agent completely (incl. its cleanup) and starts the new one. |
+| `POST /agent/pair` | – | OpenCode: `{"path":"/auth/connect/<code>"}`; (3.5.0) DSH: `{"path":"/","cookie":{"name":"dsh-auth-…","value":"v1.…","maxAge":2592000}}` | OpenCode: calls `POST /api/pair` (Basic auth, direct to A) and returns the one-time path; the controller loads `http://127.0.0.1:P` + path. DSH: see "DSH login" below. `409` if agent not running. |
 | `POST /agent/stop` | – | `{"ok":true}` | Interrupt active OpenCode sessions, stop OpenCode. Keeps config. (3.4.0) Like `/session/close`, runs to the end even if the connection drops. |
 | `POST /agent/start` | – | `{"ok":true}` | Start again with the stored config. |
-| `POST /agent/update` | `{"version":"2.4.3"}` | `{"ok":true}` | Download that OpenCode version (must exist in the built-in manifest, else `400`), verify, restart agent. |
+| `POST /agent/update` | `{"version":"2.4.3","agent":"opencode"}` (3.5.0: `agent` optional) | `{"ok":true}` | Download that version of `agent` (default: the stored config's agent, else `opencode`; must exist in the built-in manifest for that agent, else `400 unknown_version`), verify, restart the agent if it is that agent (otherwise the version is used at that agent's next start). |
 | `PUT /tools/hwinfo` | zip (binary, streamed, ≤ 64 MB) + `X-AS-*` headers | `{"ok":true,"version":"8.60-6120","exe":"<full path>","dir":"<full path>"}` | (3.4.0) Installs HWiNFO for the agent, see "HWiNFO upload" below. |
 | `POST /session/close` | – | `{"ok":true}` | Staff disconnect: stop agent, delete model API config, end session, UI back to idle at once (3.2.3: the staff's RustDesk connection, which closes right after this call, is not shown as 遠端連線中 for up to 10 s; still there after that → shown). Password NOT rotated. (3.4.0) Runs on its own task and always finishes — also when the controller closes the tunnel right after the call (before 3.4.0 the agent stop and everything after it could be cut off then; VM test B-1); the answer still comes when it is done. |
 
@@ -70,15 +75,20 @@ Session timeout: if no authenticated call for `timeoutMs` (20 s) → same as `/s
 - Every session end (staff close, heartbeat timeout, customer 斷開; a reconnect of the same controller only runs the stress part), at program start (always) and at exit (after a session): first the agent is stopped (its Job object ends the test tools), then — in the background, never delaying the session end or the UI, and serialised with uploads by one lock — HWiNFO is removed if marked for cleanup (below; what to remove is decided once that lock is held, and nothing is removed if a new session has started by then), then `<stress dir>\stress-cleanup.ps1 -WorkRoot %LOCALAPPDATA%\AfterSale\oc\tmp\AfterSaleStress -HwinfoDir <dir>` runs hidden (when the bundle is installed). That is the same `-WorkRoot` AGENTS.md passes to `stress-run.ps1` explicitly. The 20 s budget is soft (usually 3–5 s; 40 s seen under full load): killed after 90 s (exit: 20 s); the next program start runs it again anyway. It is skipped when a session is active and stopped as soon as one opens (a new session's stress test uses the same WorkRoot); skipped leftovers are cleaned at that session's end or the next start.
 - HWiNFO with `cleanup = true`: stop HWiNFO processes started from its folder; as administrator, and only while no HWiNFO runs at all, `sc stop` + `sc delete` the `HWiNFO*` kernel driver services whose image lies in `%TEMP%` (user's and agent's) or the folder, and delete `%TEMP%\HWiNFO*.sys`; delete the key, then the folder (and `.as-new`/`.as-old`). Not admin while HWiNFO still runs elevated → logged, the rest deleted, the record stays and the next start tries again (`Status.tools.hwinfo.state = "error"` meanwhile). `cleanup = false` (留在客戶電腦): nothing is deleted; it shows `ready` in the next session.
 
+### DSH login (3.5.0) — `POST /__as/v1/agent/pair` while DSH runs
+DSH prints a random startup token on stdout (`dsh web: http://127.0.0.1:A/?token=<t>`, a new one per process; it can be used repeatedly while the process lives). `GET /?token=<t>` answers `303` + `Set-Cookie: dsh-auth-<hash of the Host authority>=v1.<payload>.<hmac>; Max-Age=2592000; Path=/; HttpOnly; SameSite=Strict`. The cookie is bound to the authority of the `Host` header. So for `/agent/pair` the controlled side itself sends `GET http://127.0.0.1:A/?token=<t>` with `Host: 127.0.0.1:P` — P taken from the `Host` header of the `/agent/pair` request, which must be exactly `127.0.0.1:<port>` (else `400 {"error":"bad_host"}`) — and returns only the cookie: `{"path":"/","cookie":{"name","value","maxAge"}}`. **The token never leaves the customer PC and is never logged.** The controller sets the cookie in the tab's partition (`url: http://127.0.0.1:P`, `path: /`, `httpOnly`, `sameSite: strict`) and loads `http://127.0.0.1:P/`. Verified in the VM through the real RustDesk tunnel (3.5.0). The fallback shape `{"path":"/?token=<t>"}` (load it directly; DSH sets the cookie with its 303) is supported by the controller but not sent by 3.5.0. A failed exchange → `502 pair_failed`.
+The controlled side keeps its own cookie (for `127.0.0.1:A`) for its own calls: readiness (`POST /api/models/catalog` → `default.provider` must be `support`), `session/list` and `session/cancel` at stop. RPC envelope: `POST /api/<ns>/<method>` with `{"type":"client-request","rpcId":"…","method":"<ns>/<method>","payload":{"args":{…}}}` → `{"type":"server-response","result":{"ok":true,"value":…}}`; args by parameter name: `session/list` `{"_request":{}}` → `value.items[]` (`sessionId`, `running`, `blank`, `updatedAt`, `projections.values.title`, …); `session/state` `{"request":{"sessionId"}}` → `{running, active, queue, pendingInput: [] | ["approval"] | ["question"] | ["other"]}`; `session/cancel` `{"request":{"sessionId"}}` → `{"accepted":true}`.
+
 `controllerId` (3.2.2): a random id the controller creates once per installation (`settings.json`). It is not a secret — whoever reaches `/session/open` already passed RustDesk's password check — it only tells "the same controller reconnecting after a crash or a lost tunnel" (PRD 2.3: 重新連上後在原會話繼續; the conversation lives in OpenCode on the customer PC, the agent restarts with the config the controller sends again) from "another staff member" (still `409 busy`). Accepted: 8–64 chars `[0-9A-Za-z_-]`, anything else counts as no id. Logic: `controlled/core/src/session.rs`.
 
 Customer presses 斷開 in the controlled UI → same as `/session/close`, then **rotate password and restart RustDesk** (drops every RustDesk connection so the staff cannot silently reconnect).
 
 ### Implementation notes (controlled 3.2.1 / 3.2.2 — verified in the VM unless marked)
-- Error bodies are `{"error":"<code>","message":"…"?}`. Codes: `400 invalid_json | invalid_config | unknown_version`, `401 unauthorized`, `404 not_found`, `405 method_not_allowed`, `409 busy | agent_not_running (+ "state") | no_config`, `413 body_too_large` (> 8 MB; `/tools/hwinfo`: > 64 MB), `502 pair_failed | agent_unreachable`, proxy `503 agent_not_running (+ "state")`. `/tools/hwinfo` codes: see above.
+- Error bodies are `{"error":"<code>","message":"…"?}`. Codes: `400 invalid_json | invalid_config | unknown_version | bad_host` (3.5.0, `/agent/pair` in DSH mode), `401 unauthorized`, `404 not_found`, `405 method_not_allowed`, `409 busy | agent_not_running (+ "state") | no_config`, `413 body_too_large` (> 8 MB; `/tools/hwinfo`: > 64 MB), `502 pair_failed | agent_unreachable`, proxy `503 agent_not_running (+ "state")`. `/tools/hwinfo` codes: see above.
 - `POST /agent/start` without a stored config → `409 no_config`. `POST /agent/update` without a stored config only downloads (no start).
 - Right after `session/open` the controlled side prefetches missing components, so `agent.state` can be `downloading`/`installing` (with `detail`/`progress`) **before** `PUT /agent/config`; it returns to `waiting_config`.
 - If Windows-MCP cannot be installed the agent still runs (shell only) and `agent.detail` says `畫面操作組件不可用：…`. Windows-MCP tools appear in OpenCode as `windows-mcp_<Tool>` (server key `windows-mcp`).
+- (3.5.0) DSH status texts (`agent.detail`): `下載 DSH 0.3.0-rc.2（45%）` (`downloading`, `progress` 0..1), `解壓 DSH（30%）` (`installing`, `progress` 0..1 — the bundle has ~42k files), `啟動 DSH…` (`starting`). Manifest without a usable `dsh` release (entry missing/malformed, or placeholder sha256) → `error` with `DSH 尚未發佈（缺少校驗值）`; OpenCode is never affected. DSH exiting unexpectedly while `running` → restart ≤ 3× per config, then `error` (as OpenCode).
 - OpenCode exiting unexpectedly while `running` → automatic restart (≤ 3× per config), then `state = "error"`.
 - `restorePoint`: non-admin → `skipped` + `沒有管理員權限，無法建立還原點`; Windows 24 h throttle → `skipped` + explanation; disabled System Restore → `failed` + `系統還原未啟用：…`.
 - `system.os.version` = Windows display version (e.g. `26H2`), `system.os.build` = `26300.9974`; `gpus[].loadPct` from the `GPU Engine` counter (busiest engine type), `tempC` null; `cpu.tempC` from ACPI thermal zone when available, else null.
@@ -91,20 +101,23 @@ Customer presses 斷開 in the controlled UI → same as `/session/close`, then 
 type Info = {
   product: "aftersale-controlled", version: string, arch: "x64" | "arm64",
   rustdeskId: string, admin: boolean, machineName: string,
-  sessionActive: boolean
+  sessionActive: boolean,
+  agents?: ("opencode" | "dsh")[]      // (3.5.0) ["opencode","dsh"]; absent = older program = OpenCode only
 }
 
 type AgentConfig = {
   model: { format: "openai" | "anthropic", baseUrl: string, apiKey: string, model: string, vision: boolean,
-           context?: number | null,        // (3.4.0) tokens → OpenCode providers.support.models.main.limit.context
-           maxOutput?: number | null,      // (3.4.0) tokens → …limit.output
-           reasoningField?: string | null  // (3.4.0) e.g. "reasoning_content" → providers.support.compatibility.reasoningField
+           context?: number | null,        // (3.4.0) tokens → OpenCode providers.support.models.main.limit.context (DSH: models[].contextWindow)
+           maxOutput?: number | null,      // (3.4.0) tokens → …limit.output (DSH: models[].maxTokens)
+           reasoningField?: string | null, // (3.4.0) e.g. "reasoning_content" → providers.support.compatibility.reasoningField; ignored by DSH
+           thinkingFormat?: string | null  // (3.5.0) DSH only: pi-ai compat.thinkingFormat, e.g. "deepseek", "zai"; [A-Za-z0-9_-]{1,64}
          },
   rules: string,                       // staff-editable Agent 規則 (markdown)
   danger: { pattern: string, action: "deny" | "ask" | "allow" }[],  // OpenCode wildcard patterns, matched against the command text
   defaultAction: "allow" | "ask",      // for shell commands matching nothing (PRD default: allow)
-  targetVersion: string,               // OpenCode version to install if none installed
-  tools?: { hwinfoDir?: string | null } // (3.4.0) unexpanded, e.g. "%LOCALAPPDATA%\\AfterSale\\tools\\HWiNFO" (default when absent)
+  targetVersion: string,               // version of `agent` to install if none installed (3.5.0: non-empty → must be in the manifest for that agent, else 400 unknown_version)
+  tools?: { hwinfoDir?: string | null }, // (3.4.0) unexpanded, e.g. "%LOCALAPPDATA%\\AfterSale\\tools\\HWiNFO" (default when absent)
+  agent?: "opencode" | "dsh"           // (3.5.0) absent = "opencode"; another value → 400 invalid_json
 }
 
 type Status = {
@@ -113,10 +126,12 @@ type Status = {
     state: "waiting_config" | "downloading" | "installing" | "starting" | "running" | "stopping" | "stopped" | "error",
     detail: string | null,             // human text in Traditional Chinese, e.g. "下載 OpenCode 2.4.3（45%）"
     progress: number | null,           // 0..1 while downloading
-    version: string | null,            // installed OpenCode version
-    error: string | null
+    version: string | null,            // version of the agent that runs (else the installed one of `kind`)
+    error: string | null,
+    kind: "opencode" | "dsh" | null    // (3.5.0) agent of the stored config, else of the current prefetch (session/open), else null
   },
-  components: { opencode: string | null, windowsMcp: string | null },   // installed versions
+  components: { opencode: string | null, windowsMcp: string | null,
+                dsh: string | null },  // installed versions; (3.5.0) dsh e.g. "0.3.0-rc.2"
   restorePoint: { state: "pending" | "creating" | "created" | "failed" | "skipped", at: string | null, message: string | null },
   admin: boolean,
   system: {
@@ -126,7 +141,8 @@ type Status = {
     gpus: { name: string, loadPct: number | null, tempC: number | null }[],
     memory: { totalMB: number, usedMB: number },
     disks: { mount: string, totalGB: number, freeGB: number }[],
-    uptimeSec: number
+    uptimeSec: number,
+    captureService: "ok" | "disabled" | "unknown"   // (3.5.0) Windows Graphics Capture (needed by DSH's Computer Use)
   },
   rustdesk: { id: string, version: string },  // version of the embedded AfterSaleRD, e.g. "1.5.3-as2" (3.2.4: "1.5.3-as1")
   tools: {                                     // (3.4.0; absent = older controlled program)
@@ -140,6 +156,8 @@ type Status = {
 }
 ```
 Temperatures may be `null` (no admin / no sensor). Never block on sensors.
+
+`system.captureService` (3.5.0): `Start` of `HKLM\SYSTEM\CurrentControlSet\Services\CaptureService` and of every per-user `CaptureService_*` instance; any `4` (disabled) → `disabled`, template key missing or anything unreadable → `unknown`, else `ok`; refreshed every minute. With `disabled` DSH's Computer Use fails as a whole (`0x80070422`); the controller only warns (never auto-enable). The test VM reports `disabled`.
 
 AgentConfig (3.4.0) notes — key names verified in OpenCode v2.4.3 source: `limit` = `{context?, input?, output?}` per model (`packages/schema/src/config/provider.ts:54-58,110`, applied in `packages/core/src/config/plugin/provider.ts:235`); provider-level `compatibility` (`provider.ts:119`, schema `packages/schema/src/model-compatibility.ts:26-57`, merged into each model in `packages/core/src/model.ts:213-216`); with `reasoningField` set OpenCode sends that field on every earlier assistant message (`requireReasoning` defaults to true, `packages/ai/src/protocols/openai-chat.ts:666-672`). The controlled side writes `limit` only with `context`/`maxOutput` (null / 0 / absent = OpenCode's defaults 200000 / 32000), `compatibility` only with a non-blank `reasoningField` (letters, digits, `_`; not `role`/`content`/`refusal`/`tool_calls`, else `400 invalid_config`). 3.3.1 controllers send none of the new fields: unchanged behaviour.
 
@@ -168,10 +186,15 @@ Password handling in the controller: keep it in memory for the tab; "記住這�
 - (3.4.0, V3.3.2-需求) Firewall auto-unblock: when running as administrator (also after the elevated hand-over), once per program start before the engine starts, delete every **inbound block** rule of the local firewall policy (`PersistentStore`) whose program is our engine exe — any name, any profile, path compared case-insensitively after env-var expansion, first one fast COM pass over the rules (`HNetCfg.FwPolicy2`, as in 權限檢查); only if it finds such a rule: one `Get-NetFirewallApplicationFilter -PolicyStore PersistentStore` query → each matching filter's own rule through the CIM association → if Inbound + Block, `Remove-NetFirewallRule -InputObject` (exactly that rule; never by display name, never by `-Name`, which treats `[ ] * ?` in the path-based unique names as wildcards), `core/src/perm.rs` `unblock_script`; Windows CI test `core/src/wintests.rs` creates real rules (one with `[x]` in its name) and checks that only those go. The engine start waits at most 40 s for it (usually a few seconds; 26 s for a deletion on the ARM64 CI runner); the duration is logged — then add our allow rule; the log says how many were deleted (`firewall: deleted N inbound block rule(s)`). Other programs' rules are never touched; group-policy rules are not in that store and stay. Exit unchanged: only our allow rule is deleted.
 - 權限檢查 (3.3.1, 設定 page, only when the customer presses 開始檢查): four items, each ok / warn / bad / 無法檢查 with one line of what to do (`core/src/perm.rs`). 管理員權限 (bad if not elevated → 以管理員身分重新啟動); Windows 防火牆 for the engine exe on the current network profile(s), read with PowerShell through `HNetCfg.FwPolicy2` (firewall off → ok; block-all or a block rule → warn, block rules win; allow rule → ok; none → warn: Windows asks once at the first connection, relay still works; 3.4.0: 已封鎖 as administrator → "可能是公司 IT 統一設定的防火牆，請聯絡 IT", 已封鎖 without rights → 以管理員身分重新啟動 button + "以管理員身分重新啟動後會自動解除。"); 系統還原 on the system drive (admin only, else 無法檢查: policy `DisableSR`, VSS/swprv disabled, `SPP\Clients` lists the drive → on; off → 開啟「系統保護」設定 opens `SystemPropertiesProtection.exe`); 伺服器連線 from the engine state (offline / error → 重試 restarts the engine when nobody is connected). The script prints only 0/1 flags (`FW:` / `SR:` lines, logged); no localized Windows text is parsed.
 - Components: built-in manifest (`components/manifest.json`, compiled in). OpenCode from official GitHub release URL, Windows-MCP bundle from our repo's GitHub Release; verify SHA256 before use; extract as the current user into `%LOCALAPPDATA%\AfterSale\components\…`.
+- (3.5.0) DSH bundle: manifest `"dsh": { "default": "0.3.0-rc.2", "versions": { "0.3.0-rc.2": { "bundle": "as1", "node": "24.24.0", "x64": {url, sha256, size}, "arm64": {…} } } }` (release `dsh-v<version>-<bundle>` of this repo, `aftersale-dsh-<version>-<bundle>-<arch>.zip`: `node\node.exe`, `app\node_modules\@deepseek-ai\dsh\…`, `VERSION`, `SOURCES.md`, `licenses\`; built by `.github/workflows/dsh-bundle.yml`). A missing/malformed entry or a placeholder sha256 only makes DSH unavailable. Downloaded (only when DSH is asked for), verified, unpacked with progress into the short staging folder `components\dsh\_new` (the deepest path in the bundle is 178 characters; the program's file calls use `\\?\` paths beyond MAX_PATH), marker `.installed` = sha256, renamed to `components\dsh\<version>-<arch>` (arch of the program, like OpenCode); other DSH versions are then removed. Unpack: the program's own parallel zip extraction (VM: see the 3.5.0 test report; `tar.exe` took 31–81 s for the same zip).
+- (3.5.0) DSH runtime (`%LOCALAPPDATA%\AfterSale\dsh\`): `home\` = `DSH_HOME` (kept: session history; at every start and stop `.credentials.yaml`, `cordis.patch.yml`, `.env`, `AGENTS.md`, `profiles\`, `storages\cua_permissions_*.json` are deleted), `agents\` = `DSH_AGENTS_HOME` (empty), `docs\` = `workspace-controller.documentsDirectory` (session workspace `docs\deepseek-harness\default-workspace`, kept), `tmp\` = `TEMP`/`TMP` (emptied at stop; stress WorkRoot `tmp\AfterSaleStress`), `work\` = process cwd (empty), `narb\` = `NARB_NATIVE_CACHE_DIR`, `conn-<rand>\` = `aftersale.patch.yml` + `aftersale-guard.mjs` (written at start, deleted at stop). Environment: the customer's minus `SHELL`, `OTEL_*`, `DSH_*`, `*_API_KEY`, `*_BASE_URL`, `NODE_*`, `NPM_CONFIG_*`, `XDG_*` (proxy variables kept, as for OpenCode), plus `DSH_HOME`, `DSH_AGENTS_HOME`, `TEMP`, `TMP`, `NARB_NATIVE_CACHE_DIR`, `DSH_TELEMETRY_DISABLED=1`, `DSH_TELEMETRY_MODE=DISABLED`, `AS_MODEL_API_KEY=<key>` (DSH removes `*KEY*` variables from tool processes).
+- (3.5.0) DSH config: the `--patch` overlay (`core/src/dshcfg.rs`, row ids checked against `dsh web --dump-config` of 0.3.0-rc.2): one pi-ai route `support` (`apiKeyEnv: AS_MODEL_API_KEY`, `openai-completions` with the base URL as given, or `anthropic-messages` with a trailing `/v1` stripped, `compat.thinkingFormat` when known, one model with `contextWindow`/`maxTokens` when given and `input` `[text]` or `[text, image]`) as the default model; DSH's own DeepSeek adapter pointed at an unset key variable; one permission preset `AfterSale` (`danger-full-access` + `ask`); one agent preset `aftersale` with `persona.prefix` = system rules + 客服規則 (system prompt; `{{` broken up because the prefix is a template) and the tools `apply_patch, ask_user_question, cua_run_code, edit, glob, grep, job_kill, job_list, job_output, pwsh, read, todo_write, write` (+ `read_image` for vision models), no instruction files, skills, web tools, plugin manager, sub-agents or schedules; `pwsh-sandbox.pwshPath` = Windows PowerShell 5.1; Computer Use always on (`ui-cua {enabled: true, blockSystemInput: true}`, `cua-windows.helperPath` = the bundle's x64 helper on ARM64); session-log upload, plugin inventory, telemetry, plugin manager, remote connection, staff terminal, open-in-app, web fetch/search, account rows, hmr and the Office rows disabled; the welcome notice pre-acknowledged. The danger list and the HWiNFO key protection come from our guard plugin `aftersale-guard.mjs` (compiled into the exe, `insert` row with its absolute path; config `{defaultAction, rules: danger in the 3.4.0 order, protectNames: [HWiNFO64_KEY], protectDirs: [<HWiNFO folder>]}`; deny = `Blocked by AfterSale policy …`, ask = DSH's approval card). The API key is never in a file. System rules: `agentcfg::dsh_persona` (as 3.4.0 without the UTF-8 prefix rules, DSH's refusal texts, Computer Use instead of Windows-MCP, WorkRoot under `dsh\tmp`).
+- (3.5.0) DSH process: `<comp>\node\node.exe <comp>\app\node_modules\@deepseek-ai\dsh\lib\bin.js web --patch <conn>\aftersale.patch.yml --no-open --host 127.0.0.1 --port A`, cwd `dsh\work`, `CREATE_SUSPENDED | CREATE_NO_WINDOW`, assigned to our kill-on-close Job before it runs, stdin NUL, stdout piped (readiness line; never logged with the token), stderr appended to `logs\dsh.log`. Ready = the stdout line (≤ 120 s), then our own login and the `models/catalog` check. Stop: `session/cancel` for every running session (≤ 3 s) → close the Job (no console tricks; JSONL is fsynced per append, the Computer Use helpers are in our Job) → cleanup: `conn-*`, the `home\` items above, `tmp\` and `work\` emptied, `.ptc-repl-*.js` in the workspace, `dsh-cua-windows.log` next to the helper(s) in `components\dsh\*`; the same cleanup runs at program start for leftovers. Session end additionally runs `stress-cleanup.ps1` for the DSH WorkRoot when it exists (after the OpenCode one, contract "Cleanup (3.4.0)").
 - (3.4.0) Stress-test bundle: manifest `"stressTools": { "version": "1", "x64": {url, sha256, size}, "arm64": {…} }` (release `stress-v<version>` of this repo, `aftersale-stress-<version>-<arch>.zip`; `stress-v1` pinned). A missing or malformed entry only disables it; a placeholder `sha256` (e.g. `TBD`) is reported as not released. Downloaded after `session/open` (after OpenCode/Windows-MCP, with its own lock, so it never delays or blocks the agent), verified, unpacked to `%LOCALAPPDATA%\AfterSale\components\stress\<version>-<native arch>` (must contain `stress-run.ps1` and `stress-cleanup.ps1`; other versions are removed). Reported in `Status.tools.stress`. The agent runs it per AGENTS.md with `-WorkRoot <agent %TEMP%>\AfterSaleStress` (agent `%TEMP%` = `%LOCALAPPDATA%\AfterSale\oc\tmp`).
 - Agent: generate OpenCode config per research/opencode.md (V2 schema: `providers`, `permissions`, `policies`, `mcp.servers`, `shell` = powershell.exe), written to `OPENCODE_CONFIG_DIR\opencode.json` in a per-connection dir (the danger list makes it far larger than the 32,767-char limit of one environment variable, so **not** `OPENCODE_CONFIG_CONTENT`; the API key is not in the file — the provider reads env `OC_MODEL_API_KEY`) + isolated `XDG_*`/`TEMP`; (3.4.0) the HWiNFO Pro key is out of the model's reach by `policies` (not only by the AGENTS.md sentence): `tool.use` deny `shell:*HWiNFO64_KEY*`, `read:*HWiNFO64_KEY*`, `edit:*HWiNFO64_KEY*` and `external_directory:<HWiNFO folder>/*` (OpenCode's read/glob/grep ask for an outside folder first; on Windows these matches ignore case and treat `\` as `/`; `agentcfg::key_policies`). Shell denies match the command text only, so an obfuscated command is not caught; rules → `OPENCODE_CONFIG_DIR\AGENTS.md`; prepend system rules (3.4.0: short sections 基本 / Shell 命令 / 畫面 / 工作方法 / HWiNFO / 壓力測試, ≤ 120 lines; UTF-8 output prefix, admin note, text-only-model note, the HWiNFO path from `tools.hwinfoDir` (or the default) expanded — uploads must go there while that config is active — and the exact `stress-run.ps1` command line; `core/src/agentcfg.rs` `agents_md`). deny entries go into both `permissions` and `policies`. Text-only model ⇒ `capabilities.input = ["text"]` and no `Screenshot` tool. Launch `opencode serve --stdio --hostname 127.0.0.1 --port A` with CREATE_NO_WINDOW inside a kill-on-close Job object, in the interactive desktop session. Stop: interrupt active sessions → close stdin → wait ≤5 s → close Job. On stop delete the per-connection config dir.
 - Restore point: `Checkpoint-Computer` when admin; report `skipped` with reason otherwise (or when Windows' 24 h throttle applies).
 - Status every call: cheap. Cache expensive values (refresh ≤ every 5 s).
+- (3.5.0) Customer window: the agent line stays agent-neutral (`正在準備 AI 助手（n%）` while downloading or unpacking, `AI 助手已啟動`, `AI 助手暫時無法使用`).
 
 ## 5a. AfterSaleRD control pipe (3.3.0)
 - `\\.\pipe\AfterSaleRD\query_aftersale`, served by the `--server` process only when it was started with a token in `AFTERSALE_API_TOKEN` (new random token per start). ACL: current Windows user + SYSTEM. The controlled program also checks that the pipe's server PID is the engine it started.
@@ -206,5 +229,5 @@ On a customer PC the "controller" column is the customer's own RustDesk, if any:
 
 ## 7. Repo, build, release
 - Repo root = this folder (`V3.2.2`; the previous release lives in `V3.2.01`). Paths: `controller/` (Electron), `controlled/` (Tauri), `components/manifest.json`, `scripts/`, `.github/workflows/`.
-- CI (GitHub Actions, public repo): `windows-2025` for x64 and `windows-11-arm` for arm64. Workflows filter on their own paths. Artifacts uploaded per arch; tags `controller-v*`, `controlled-v*`, `wmcp-v*` create releases.
+- CI (GitHub Actions, public repo): `windows-2025` for x64 and `windows-11-arm` for arm64. Workflows filter on their own paths. Artifacts uploaded per arch; tags `controller-v*`, `controlled-v*`, `wmcp-v*`, `stress-v*`, (3.5.0) `dsh-v*` create releases.
 - Secrets never enter the repo (the DeepSeek key is only used as an env var during VM tests).

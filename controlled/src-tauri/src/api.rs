@@ -232,12 +232,16 @@ fn prefetch_components(app: &Arc<App>, kind: AgentKind, version: &str) {
             if let Some(v) = wanted.filter(|_| components::installed_dsh(&app2).is_none()) {
                 let a = app2.clone();
                 let progress = move |state: &'static str, detail: String, frac: Option<f64>| {
-                    if !a.agent.has_config() && a.session_active() {
+                    // A DSH config that arrived meanwhile waits for this download (components lock): keep showing it.
+                    let waiting = a.agent.config_kind() == Some(AgentKind::Dsh)
+                        && matches!(a.agent.status().state, "downloading" | "installing" | "waiting_config" | "stopped");
+                    if (!a.agent.has_config() || waiting) && a.session_active() {
                         a.agent.set_external(state, Some(detail), frac);
                     }
                 };
                 let b = app2.clone();
-                let cancelled = move || !b.session_active();
+                // also stop when the controller configured OpenCode after all (it needs the components lock)
+                let cancelled = move || !b.session_active() || b.agent.config_kind() == Some(AgentKind::Opencode);
                 if let Err(e) = components::ensure_dsh(&app2, &v, &progress, &cancelled).await {
                     log::warn!("prefetch dsh: {e}");
                 }
@@ -264,7 +268,7 @@ fn prefetch_components(app: &Arc<App>, kind: AgentKind, version: &str) {
             }
         };
         let b = app2.clone();
-        let cancelled = move || !b.session_active();
+        let cancelled = move || !b.session_active() || b.agent.config_kind() == Some(AgentKind::Dsh);
         let version = components::installed_opencode(&app2).or(requested).unwrap_or_else(|| app2.manifest.opencode.default.clone());
         if let Err(e) = components::ensure_opencode(&app2, &version, &progress, &cancelled).await {
             log::warn!("prefetch opencode: {e}");
