@@ -558,14 +558,17 @@ impl Agent {
             if cancelled() {
                 return Err("已取消".into());
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(left, lines.next_line()).await {
+            if Instant::now() >= deadline {
+                return Err("DSH 啟動逾時".into());
+            }
+            // short slices so a newer config or a stop does not wait for the whole start (next_line is cancel-safe)
+            match tokio::time::timeout(Duration::from_millis(500), lines.next_line()).await {
                 Ok(Ok(Some(l))) => match dshrun::parse_ready_line(&l) {
                     Some(x) => break x,
                     None => log::info!("dsh: {}", dshrun::redact(&l)),
                 },
                 Ok(_) => return Err("DSH 啟動失敗（詳見 dsh.log）".into()),
-                Err(_) => return Err("DSH 啟動逾時".into()),
+                Err(_) => {}
             }
         };
         log::info!("dsh ready on port {ready_port} in {} ms", started.elapsed().as_millis());

@@ -196,6 +196,45 @@ if (Has 'dshcua') {
   "CU helper processes: " + ((Get-CimInstance Win32_Process -Filter "Name='dsh-cua-windows.exe'" | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }) -join '; ')
   "CU logs now: " + ((Get-ChildItem "$env:LOCALAPPDATA\AfterSale\components\dsh" -Recurse -Filter 'dsh-cua-windows.log' -Force -ErrorAction SilentlyContinue | Select-Object -Expand FullName) -join ',')
 }
+function WatchAgent([int]$sec, [string]$until) {
+  $t0 = Get-Date; $last = ''
+  while (((Get-Date) - $t0).TotalSeconds -lt $sec) {
+    $st = ((Call GET '/__as/v1/status').text | ConvertFrom-Json).agent
+    $line = "$($st.kind) $($st.state) | $($st.detail) | $($st.version) | $($st.error)"
+    if ($line -ne $last) { "  [{0,4:N1}s] {1}" -f ((Get-Date) - $t0).TotalSeconds, $line; $last = $line }
+    if ($until -and $st.state -eq $until) { break }
+    Start-Sleep -Milliseconds 700
+  }
+}
+if (Has 'dshcrash') {
+  # (3.5.0) DSH exiting unexpectedly while running → restart (≤ 3× per config)
+  $main = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.ExecutablePath -like "$env:LOCALAPPDATA\AfterSale\components\dsh\*" -and $_.CommandLine -match ' web --patch ' }
+  "killing DSH node pid(s): " + (($main | ForEach-Object { $_.ProcessId }) -join ',')
+  $main | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+  WatchAgent 90 'running'
+  "conn dirs now: " + ((Get-ChildItem "$env:LOCALAPPDATA\AfterSale\dsh" -Directory -Filter 'conn-*' | Select-Object -Expand Name) -join ',')
+}
+if (Has 'switch') {
+  # (3.5.0) a config for the other agent stops the running one completely (incl. cleanup) and starts the new one
+  $other = if ($Agent -eq 'dsh') { 'opencode' } else { 'dsh' }
+  $ov = if ($other -eq 'dsh') { '0.3.0-rc.2' } else { '2.4.3' }
+  $body = @{ model = @{ format = 'openai'; baseUrl = $BaseUrl; apiKey = $Key; model = $Model; vision = $false }; rules = 'x'; danger = @(); defaultAction = 'allow'; targetVersion = $ov; agent = $other }
+  $r = Call PUT '/__as/v1/agent/config' $body
+  "config -> ${other}: $($r.code)"
+  WatchAgent 300 'running'
+  "dsh conn dirs: " + ((Get-ChildItem "$env:LOCALAPPDATA\AfterSale\dsh" -Directory -Filter 'conn-*' -ErrorAction SilentlyContinue | Select-Object -Expand Name) -join ',') + " | oc conn dirs: " + ((Get-ChildItem "$env:LOCALAPPDATA\AfterSale\oc" -Directory -Filter 'conn-*' -ErrorAction SilentlyContinue | Select-Object -Expand Name) -join ',')
+  "agent processes: " + ((Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$env:LOCALAPPDATA\AfterSale\components\*" } | ForEach-Object { "$($_.Name)" } | Sort-Object -Unique) -join ',')
+  $r = Call POST '/__as/v1/agent/pair'
+  "pair after switch: $($r.code) " + $r.text.Substring(0, [Math]::Min(80, $r.text.Length))
+  $r = Call POST '/__as/v1/agent/update' @{ version = '0.3.0-rc.2' }
+  "update 0.3.0-rc.2 without agent (expect 400 when $other is opencode): $($r.code)"
+  $r = Call POST '/__as/v1/agent/update' @{ version = '9.9.9'; agent = 'dsh' }
+  "update dsh 9.9.9 (expect 400): $($r.code)"
+  $r = Call PUT '/__as/v1/agent/config' @{ model = @{ format = 'openai'; baseUrl = $BaseUrl; apiKey = $Key; model = $Model; thinkingFormat = 'bad format' }; agent = 'dsh' }
+  "bad thinkingFormat (expect 400): $($r.code) $($r.text)"
+  $r = Call PUT '/__as/v1/agent/config' @{ model = @{ format = 'openai'; baseUrl = $BaseUrl; apiKey = $Key; model = $Model }; agent = 'dsh'; targetVersion = '2.4.3' }
+  "dsh with an OpenCode version (expect 400 unknown_version): $($r.code) $($r.text)"
+}
 if (Has 'proxy') {
   $c = & curl.exe -s -m 10 -o NUL -w '%{http_code} %{size_download}' -b "$out\cookies.txt" "$base/"
   "GET / (web UI): $c"
