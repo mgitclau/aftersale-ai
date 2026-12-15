@@ -218,6 +218,20 @@ impl Manifest {
         self.dsh.as_ref().map(|d| d.default.as_str())
     }
 
+    /// (3.5.0) The version an `AgentConfig.targetVersion` stands for: itself when this manifest lists it for that
+    /// agent, else that agent's manifest default (version skew: an older or newer controller may name a version this
+    /// build does not have — the config is accepted, not refused). `None` = no release of that agent in this build.
+    pub fn resolve_target(&self, kind: crate::agentcfg::AgentKind, target: &str, arch: Arch) -> Option<String> {
+        let t = target.trim();
+        if !t.is_empty() && self.agent_version_known(kind, t, arch) {
+            return Some(t.to_string());
+        }
+        match kind {
+            crate::agentcfg::AgentKind::Opencode => Some(self.opencode.default.clone()),
+            crate::agentcfg::AgentKind::Dsh => self.dsh_default().map(str::to_string),
+        }
+    }
+
     /// (3.5.0) Is `version` an installable version of that agent (listed in the manifest)?
     pub fn agent_version_known(&self, kind: crate::agentcfg::AgentKind, version: &str, arch: Arch) -> bool {
         match kind {
@@ -289,6 +303,28 @@ mod tests {
         assert!(!m.agent_version_known(AgentKind::Opencode, &d.default, Arch::X64), "versions are per agent");
         assert!(m.agent_version_known(AgentKind::Opencode, &m.opencode.default, Arch::X64));
         assert!(!m.agent_version_known(AgentKind::Dsh, &m.opencode.default, Arch::X64));
+    }
+
+    #[test]
+    fn unknown_target_version_falls_back_to_the_default() {
+        use crate::agentcfg::AgentKind;
+        let m = Manifest::builtin();
+        let dsh = m.dsh_default().unwrap().to_string();
+        let oc = m.opencode.default.clone();
+        // known → itself
+        assert_eq!(m.resolve_target(AgentKind::Dsh, &format!(" {dsh} "), Arch::Arm64), Some(dsh.clone()));
+        assert_eq!(m.resolve_target(AgentKind::Opencode, &oc, Arch::X64), Some(oc.clone()));
+        // version skew (older/newer controller), empty, or another agent's version → that agent's default
+        assert_eq!(m.resolve_target(AgentKind::Dsh, "0.4.0", Arch::X64), Some(dsh.clone()));
+        assert_eq!(m.resolve_target(AgentKind::Dsh, &oc, Arch::X64), Some(dsh.clone()));
+        assert_eq!(m.resolve_target(AgentKind::Dsh, "", Arch::X64), Some(dsh));
+        assert_eq!(m.resolve_target(AgentKind::Opencode, "2.3.9", Arch::X64), Some(oc.clone()));
+        assert_eq!(m.resolve_target(AgentKind::Opencode, "", Arch::Arm64), Some(oc));
+        // no DSH release in this build → none
+        let mut v: serde_json::Value = serde_json::from_str(MANIFEST_JSON).unwrap();
+        v.as_object_mut().unwrap().remove("dsh");
+        let m: Manifest = serde_json::from_value(v).unwrap();
+        assert_eq!(m.resolve_target(AgentKind::Dsh, "0.3.0-rc.2", Arch::X64), None);
     }
 
     #[test]

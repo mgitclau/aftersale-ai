@@ -6,6 +6,8 @@
 //! The startup token is a secret (whoever has it can log in): nothing here ever puts it into a log line —
 //! [`redact`] removes it from any text that is logged.
 
+use std::path::{Path, PathBuf};
+
 use serde_json::{json, Value};
 
 /// Prefix of DSH's readiness line on stdout: `dsh web: http://127.0.0.1:<port>/?token=<43 chars base64url>`
@@ -190,6 +192,124 @@ pub fn is_ptc_repl_file(name: &str) -> bool {
     n.starts_with(".ptc-repl-") && n.ends_with(".js")
 }
 
+/// Folder name of the stress-test WorkRoot inside DSH's TEMP (`dsh\tmp\AfterSaleStress`).
+pub fn stress_work_root(dsh_root: &Path) -> PathBuf {
+    dsh_root.join("tmp").join(crate::tools::STRESS_WORK_DIR)
+}
+
+/// One step of stopping DSH (and of the leftovers cleanup at program start, which skips the first two).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopStep {
+    /// `session/cancel` for every running session (≤ 3 s).
+    CancelSessions,
+    /// Close our Job: node, shells, test tools, Computer Use helpers end.
+    CloseJob,
+    /// `stress-cleanup.ps1 -WorkRoot dsh\tmp\AfterSaleStress`: it reads the run's record (`run.json`: pids, bin
+    /// folder, the TEMP HWiNFO used) from the WorkRoot, so it must run while `tmp\` is still intact.
+    StressCleanup,
+    /// [`cleanup_dirs`]: `conn-*`, home secrets, `tmp\` + `work\` emptied, PTC scripts, Computer Use logs.
+    CleanDirs,
+}
+
+/// Order of the stop (review 3.5.0 #3: the stress cleanup used to find `tmp\` already emptied).
+pub fn stop_steps(work_root_exists: bool) -> Vec<StopStep> {
+    let mut v = vec![StopStep::CancelSessions, StopStep::CloseJob];
+    if work_root_exists {
+        v.push(StopStep::StressCleanup);
+    }
+    v.push(StopStep::CleanDirs);
+    v
+}
+
+/// What [`cleanup_dirs`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub conn_dirs: usize,
+    pub cua_logs: usize,
+    /// `.credentials.yaml` still there + entries left in `tmp\` (files still locked).
+    pub left: usize,
+}
+
+/// Removes every `conn-*` folder in `root`.
+pub fn remove_conn_dirs(root: &Path, remove_dir: &dyn Fn(&Path)) -> usize {
+    let mut n = 0;
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with("conn-") {
+                remove_dir(&e.path());
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Deletes what may hold secrets or UI-made settings in `DSH_HOME` (spec 3.5.0 §3.2); session history stays.
+pub fn clean_home(home: &Path, remove_dir: &dyn Fn(&Path)) {
+    for f in HOME_CLEAN_FILES {
+        let _ = std::fs::remove_file(home.join(f));
+    }
+    for d in HOME_CLEAN_DIRS {
+        remove_dir(&home.join(d));
+    }
+    if let Ok(rd) = std::fs::read_dir(home.join("storages")) {
+        for e in rd.flatten() {
+            if is_cua_permissions_file(&e.file_name().to_string_lossy()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// Removes everything inside `dir` (the folder itself stays).
+pub fn empty_dir(dir: &Path, remove_dir: &dyn Fn(&Path)) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                remove_dir(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// DSH cleanup (spec 3.5.0 §3.6) of `dsh_root` (`%LOCALAPPDATA%\AfterSale\dsh`) and the component folders
+/// `components_dsh\*` after the Job is closed — and only after [`StopStep::StressCleanup`].
+pub fn cleanup_dirs(dsh_root: &Path, components_dsh: &Path, remove_dir: &dyn Fn(&Path)) -> CleanupReport {
+    let home = dsh_root.join("home");
+    let tmp = dsh_root.join("tmp");
+    let conn_dirs = remove_conn_dirs(dsh_root, remove_dir);
+    clean_home(&home, remove_dir);
+    empty_dir(&tmp, remove_dir);
+    empty_dir(&dsh_root.join("work"), remove_dir);
+    let workspace = dsh_root.join("docs").join("deepseek-harness").join("default-workspace");
+    if let Ok(rd) = std::fs::read_dir(workspace) {
+        for e in rd.flatten() {
+            if is_ptc_repl_file(&e.file_name().to_string_lossy()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let mut cua_logs = 0;
+    if let Ok(rd) = std::fs::read_dir(components_dsh) {
+        for e in rd.flatten() {
+            for arch in ["win-x64", "win-arm64"] {
+                let f = CUA_HELPER_DIR.iter().fold(e.path(), |p, s| p.join(s)).join(arch).join("dsh-cua-windows.log");
+                if f.is_file() && std::fs::remove_file(&f).is_ok() {
+                    cua_logs += 1;
+                }
+            }
+        }
+    }
+    let left = usize::from(home.join(".credentials.yaml").exists()) + std::fs::read_dir(&tmp).map(|r| r.count()).unwrap_or(0);
+    CleanupReport { conn_dirs, cua_logs, left }
+}
+
+/// `app\node_modules\@deepseek-ai\dsh-cua-windows\native\bin` inside a bundle (helpers in `win-x64` / `win-arm64`).
+const CUA_HELPER_DIR: [&str; 6] = ["app", "node_modules", "@deepseek-ai", "dsh-cua-windows", "native", "bin"];
+
 /// Windows Graphics Capture service (needed by DSH's Computer Use), spec §1.4: the `Start` value of
 /// `HKLM\SYSTEM\CurrentControlSet\Services\CaptureService` (`template`) and of every per-user `CaptureService_*`
 /// instance (`instances`; `None` = could not enumerate). Any `4` (disabled) → `disabled`; template missing or
@@ -307,6 +427,76 @@ mod tests {
         assert!(is_ptc_repl_file(".ptc-repl-12.js"));
         assert!(!is_ptc_repl_file("ptc-repl-12.js") && !is_ptc_repl_file(".ptc-repl-1.ts"));
         assert!(HOME_CLEAN_FILES.contains(&".credentials.yaml") && HOME_CLEAN_DIRS.contains(&"profiles"));
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("as-dshrun-{name}-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn touch(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+
+    #[test]
+    fn stop_order_stress_cleanup_before_tmp_is_emptied() {
+        let s = stop_steps(true);
+        assert_eq!(s, vec![StopStep::CancelSessions, StopStep::CloseJob, StopStep::StressCleanup, StopStep::CleanDirs]);
+        let pos = |x| s.iter().position(|y| *y == x).unwrap();
+        assert!(pos(StopStep::CloseJob) < pos(StopStep::StressCleanup), "tools must be dead before the cleanup script");
+        assert!(pos(StopStep::StressCleanup) < pos(StopStep::CleanDirs), "the script needs the WorkRoot record");
+        assert_eq!(stop_steps(false), vec![StopStep::CancelSessions, StopStep::CloseJob, StopStep::CleanDirs]);
+        assert!(stress_work_root(Path::new("/x/dsh")).ends_with(Path::new("tmp").join("AfterSaleStress")));
+    }
+
+    #[test]
+    fn cleanup_dirs_removes_secrets_and_temp_keeps_history() {
+        let root = scratch("root");
+        let comps = scratch("comps");
+        let rm = |p: &Path| {
+            let _ = std::fs::remove_dir_all(p);
+        };
+        // what a DSH run leaves
+        touch(&root.join("conn-ab12").join("aftersale.patch.yml"));
+        touch(&root.join("home").join(".credentials.yaml"));
+        touch(&root.join("home").join("cordis.patch.yml"));
+        touch(&root.join("home").join(".env"));
+        touch(&root.join("home").join("AGENTS.md"));
+        touch(&root.join("home").join("profiles").join("web").join("cordis.yml"));
+        touch(&root.join("home").join("storages").join("cua_permissions_abcd.json"));
+        touch(&root.join("home").join("storages").join("workspace.json"));
+        touch(&root.join("home").join("sessions").join("w").join("s1").join("session.v4.jsonl.zstd"));
+        touch(&stress_work_root(&root).join("run.json"));
+        touch(&root.join("tmp").join("dsh-spill-1"));
+        touch(&root.join("work").join("x.txt"));
+        let ws = root.join("docs").join("deepseek-harness").join("default-workspace");
+        touch(&ws.join(".ptc-repl-3.js"));
+        touch(&ws.join("report.txt"));
+        let helper = CUA_HELPER_DIR.iter().fold(comps.join("0.3.0-rc.2-arm64"), |p, s| p.join(s)).join("win-x64");
+        touch(&helper.join("dsh-cua-windows.log"));
+        touch(&helper.join("dsh-cua-windows.exe"));
+
+        let r = cleanup_dirs(&root, &comps, &rm);
+        assert_eq!(r, CleanupReport { conn_dirs: 1, cua_logs: 1, left: 0 });
+        assert!(!root.join("conn-ab12").exists());
+        for f in [".credentials.yaml", "cordis.patch.yml", ".env", "AGENTS.md", "profiles"] {
+            assert!(!root.join("home").join(f).exists(), "{f}");
+        }
+        assert!(!root.join("home").join("storages").join("cua_permissions_abcd.json").exists());
+        assert!(root.join("home").join("storages").join("workspace.json").exists());
+        assert!(root.join("home").join("sessions").join("w").join("s1").join("session.v4.jsonl.zstd").exists(), "history stays");
+        assert!(root.join("tmp").is_dir() && std::fs::read_dir(root.join("tmp")).unwrap().count() == 0);
+        assert!(!stress_work_root(&root).exists(), "so the stress cleanup has to run before this");
+        assert!(std::fs::read_dir(root.join("work")).unwrap().count() == 0);
+        assert!(!ws.join(".ptc-repl-3.js").exists() && ws.join("report.txt").exists());
+        assert!(!helper.join("dsh-cua-windows.log").exists() && helper.join("dsh-cua-windows.exe").exists());
+        // idempotent, also on a missing tree
+        assert_eq!(cleanup_dirs(&root, &comps, &rm), CleanupReport::default());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&comps);
+        assert_eq!(cleanup_dirs(&root, &comps, &rm), CleanupReport::default());
     }
 
     #[test]

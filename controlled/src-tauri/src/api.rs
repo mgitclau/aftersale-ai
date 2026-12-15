@@ -291,13 +291,16 @@ async fn agent_config(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
     if let Err(m) = cfg.validate() {
         return err(StatusCode::BAD_REQUEST, "invalid_config", Some(&m));
     }
-    // (3.5.0) targetVersion is a version of the config's agent (empty = default). A manifest without a DSH entry is
-    // not an error here: the start then reports "DSH 尚未發佈".
+    // (3.5.0) targetVersion is a version of the config's agent (empty = default). One this build's manifest does not
+    // list (version skew with an older/newer controller) is not refused: the start uses that agent's default.
     let t = cfg.target_version.trim();
     let kind = cfg.kind();
-    let check = !t.is_empty() && (kind == AgentKind::Opencode || app.manifest.dsh.is_some());
-    if check && !app.manifest.agent_version_known(kind, t, app.arch) {
-        return err(StatusCode::BAD_REQUEST, "unknown_version", Some("這個版本不在允許的清單中"));
+    if !t.is_empty() && !app.manifest.agent_version_known(kind, t, app.arch) {
+        log::info!(
+            "agent config: targetVersion {t:?} is not in this build's manifest for {}; using {:?}",
+            kind.as_str(),
+            app.manifest.resolve_target(kind, t, app.arch)
+        );
     }
     log::info!(
         "agent config: agent={} target={t:?} format={:?} model={} vision={} context={:?} maxOutput={:?} reasoningField={:?} thinkingFormat={:?} hwinfoDir={:?} danger={} default={:?}",

@@ -28,7 +28,7 @@ Git: work in `/Users/m/Desktop/AfterSale/V3.5.0` on branch `dev-3.5.0`. Commit o
 Body gains optional `"agent": "opencode" | "dsh"` and `"agentVersion": string`. The prefetch after open downloads that agent's components (DSH: the DSH bundle only; OpenCode: OpenCode + Windows-MCP as today) plus the stress bundle. Absent/unknown → `opencode` + manifest default (3.4.0 behaviour).
 
 ### 1.3 AgentConfig
-`agent?: "opencode" | "dsh"` (absent = `"opencode"`); `targetVersion` is the version **of that agent** (must exist in the manifest for that agent, else `400 unknown_version`).
+`agent?: "opencode" | "dsh"` (absent = `"opencode"`); `targetVersion` is the version **of that agent**. (Fix round) A version this build's manifest does not list for that agent (version skew with an older/newer controller) is **not** refused: the controlled side logs one line and uses that agent's manifest default. (`/agent/update` still answers `400 unknown_version`.)
 `model.thinkingFormat?: string | null` (letters, digits, `-`, `_`; else `400 invalid_config`) — DSH only → pi-ai `compat.thinkingFormat`; OpenCode ignores it. `model.reasoningField` is ignored in DSH mode (pi-ai echoes `reasoning_content` by itself).
 A config with another agent than the one running → stop the running one completely (incl. its cleanup, §3.6), then start the new one.
 
@@ -118,11 +118,11 @@ Same sections and wording as 3.4.0 (基本 / Shell 命令 / 畫面 / 工作方�
 - Drop the UTF-8 prefix rule and the 「輸出亂碼就加前綴重跑」 rule (DSH adds the prefix itself); every example command loses the prefix. Keep 「絕對不要猜測或捏造輸出…」.
 - **畫面** section for DSH: use `cua_run_code` (Computer Use) only when commands cannot do it; the first time an app is operated the staff must press 允許 in the agent UI — if refused, do not retry that app, use commands or ask the staff to do it on the remote screen; UAC prompts, the lock screen (`SESSION_LOCKED`) or any CU error → tell the staff to operate the remote screen themselves. Text-only model: it cannot see images — read the accessibility tree, never ask for screenshots.
 - 「命令被拒絕」 rule mentions DSH's texts: `Blocked by AfterSale policy` and `the user rejected tool`.
-- Stress command: `-WorkRoot <expanded %LOCALAPPDATA%\AfterSale\dsh\tmp>\AfterSaleStress` (DSH gives each shell its own private TEMP subfolder, so the WorkRoot must be explicit). Cleanup (contract "Cleanup (3.4.0)") runs `stress-cleanup.ps1` for the OpenCode **and** the DSH WorkRoot.
+- Stress command: `-WorkRoot <expanded %LOCALAPPDATA%\AfterSale\dsh\tmp>\AfterSaleStress` (DSH gives each shell its own private TEMP subfolder, so the WorkRoot must be explicit). Cleanup (contract "Cleanup (3.4.0)") runs `stress-cleanup.ps1` for the OpenCode **and** the DSH WorkRoot — (fix round) the DSH one inside the DSH stop, after the Job is closed and **before** `dsh\tmp` is emptied (the script reads the run's record in the WorkRoot), and at program start before the leftovers cleanup.
 - ≤ 120 lines incl. staff rules header. `$DSH_HOME\AGENTS.md` is not written.
 
 ### 3.6 Cleanup (DSH)
-On agent stop / session end / program start (leftovers): Job closed; delete `conn-*`; the `home\` items listed in §3.2; empty `tmp\` and `work\`; delete `.ptc-repl-*.js` in the workspace; delete `dsh-cua-windows.log` next to the helper exe(s) in the component folder. Everything else of 3.4.0's cleanup (HWiNFO, stress) unchanged.
+On agent stop / session end / program start (leftovers): Job closed; (fix round) `stress-cleanup.ps1` for `dsh\tmp\AfterSaleStress` when it exists; then delete `conn-*`; the `home\` items listed in §3.2; empty `tmp\` and `work\`; delete `.ptc-repl-*.js` in the workspace; delete `dsh-cua-windows.log` next to the helper exe(s) in the component folder. Everything else of 3.4.0's cleanup (HWiNFO, stress) unchanged.
 
 ### 3.7 Other controlled changes
 - `Info.agents`, `Status` fields (§1.4), `/session/open` + `/agent/update` bodies (§1.2, §1.6).

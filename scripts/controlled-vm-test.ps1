@@ -11,7 +11,7 @@
    Usage (PowerShell 5.1): .\controlled-vm-test.ps1 -Pw <8-digit password shown in the UI> -Key <model API key>
           -Steps 'tunnel,open,config,pair,proxy,direct,restore,ws,chat,close'
    (3.5.0) DeepSeek Harness: -Agent dsh -BaseUrl http://10.0.2.2:18181/v1 -Model mock-text -Key dummy
-          -Steps 'tunnel,open,config,pair,dshproxy,dshchat,close'   (mock model: docs/research/dsh-prototype/mock-llm.py)
+          -Steps 'tunnel,open,config,pair,dshproxy,dshchat,dshstress,close'   (mock model: docs/research/dsh-prototype/mock-llm.py)
    The API key is only sent in the HTTP body to the controlled program; never store it in a file. #>
 param([string]$Pw, [string]$Key, [int]$P = 47401, [string]$Steps = 'tunnel,open,config,pair,proxy,chat,close', [int]$Danger = 1200, [switch]$PfElevated,
       [ValidateSet('opencode', 'dsh')][string]$Agent = 'opencode', [string]$BaseUrl = 'https://api.deepseek.com/v1', [string]$Model = 'deepseek-v4-pro',
@@ -206,6 +206,13 @@ function WatchAgent([int]$sec, [string]$until) {
     Start-Sleep -Milliseconds 700
   }
 }
+if (Has 'dshstress') {
+  # (fix round) a WorkRoot left by a stress test: at DSH stop stress-cleanup.ps1 must run on it BEFORE dsh\tmp is emptied
+  $wr = "$env:LOCALAPPDATA\AfterSale\dsh\tmp\AfterSaleStress"
+  New-Item -ItemType Directory -Force $wr | Out-Null
+  Set-Content -Encoding Ascii "$wr\progress.json" '{}'
+  "fake WorkRoot written: $wr"
+}
 if (Has 'dshcrash') {
   # (3.5.0) DSH exiting unexpectedly while running → restart (≤ 3× per config)
   $main = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.ExecutablePath -like "$env:LOCALAPPDATA\AfterSale\components\dsh\*" -and $_.CommandLine -match ' web --patch ' }
@@ -232,8 +239,11 @@ if (Has 'switch') {
   "update dsh 9.9.9 (expect 400): $($r.code)"
   $r = Call PUT '/__as/v1/agent/config' @{ model = @{ format = 'openai'; baseUrl = $BaseUrl; apiKey = $Key; model = $Model; thinkingFormat = 'bad format' }; agent = 'dsh' }
   "bad thinkingFormat (expect 400): $($r.code) $($r.text)"
+  # (fix round) an unknown targetVersion (version skew) is accepted: the agent's manifest default is used
   $r = Call PUT '/__as/v1/agent/config' @{ model = @{ format = 'openai'; baseUrl = $BaseUrl; apiKey = $Key; model = $Model }; agent = 'dsh'; targetVersion = '2.4.3' }
-  "dsh with an OpenCode version (expect 400 unknown_version): $($r.code) $($r.text)"
+  "dsh with an unknown version (expect 200, DSH default runs): $($r.code) $($r.text)"
+  WatchAgent 300 'running'
+  "log: " + ((Get-Content "$env:LOCALAPPDATA\AfterSale\logs\controlled.log" -Tail 30 | Select-String 'targetVersion .* is not in this build' | Select-Object -Last 1).Line)
 }
 if (Has 'proxy') {
   $c = & curl.exe -s -m 10 -o NUL -w '%{http_code} %{size_download}' -b "$out\cookies.txt" "$base/"
@@ -381,6 +391,12 @@ if (Has 'close') {
     "dsh tmp/work entries (expect 0/0): " + @(Get-ChildItem "$env:LOCALAPPDATA\AfterSale\dsh\tmp" -Force -ErrorAction SilentlyContinue).Count + '/' + @(Get-ChildItem "$env:LOCALAPPDATA\AfterSale\dsh\work" -Force -ErrorAction SilentlyContinue).Count
     "CU logs (expect none): " + ((Get-ChildItem "$env:LOCALAPPDATA\AfterSale\components\dsh" -Recurse -Filter 'dsh-cua-windows.log' -Force -ErrorAction SilentlyContinue | Select-Object -Expand FullName) -join ',')
     "session history kept: " + @(Get-ChildItem "$h\sessions" -Recurse -Filter '*.jsonl*' -ErrorAction SilentlyContinue).Count + ' file(s)'
+    if (Has 'dshstress') {
+      $log = @(Get-Content "$env:LOCALAPPDATA\AfterSale\logs\controlled.log" -Tail 40)
+      $iS = ($log | Select-String -SimpleMatch 'dsh\tmp\AfterSaleStress' | Select-Object -Last 1).LineNumber
+      $iC = ($log | Select-String -SimpleMatch 'dsh cleanup:' | Select-Object -Last 1).LineNumber
+      "stress cleanup of the DSH WorkRoot before tmp was emptied (expect True): " + ($iS -and $iC -and $iS -lt $iC) + " (lines $iS / $iC)"
+    }
   }
   $r = Call GET '/__as/v1/status'
   "status after close (expect 401): $($r.code)"

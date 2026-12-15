@@ -151,6 +151,8 @@ fn run(paths: Paths, admin: bool) {
         }
     }
     cleanup_stale_connection_dirs(&app);
+    // (3.5.0) DSH: stress cleanup of its WorkRoot, then conn-*, home secrets, TEMP, CU log (spec 3.5.0 §3.6)
+    agent::startup_cleanup(&app);
     tools::startup(&app);
     sysinfo::spawn(app.sys.clone());
     *app.rd_tx.lock().unwrap() = Some(rustdesk::spawn(app.clone()));
@@ -235,8 +237,7 @@ fn run(paths: Paths, admin: bool) {
     });
 }
 
-/// Removes per-connection OpenCode config dirs left behind by a crash; (3.5.0) and DSH's leftovers (`conn-*`,
-/// secrets in its home, its TEMP, the Computer Use log; spec 3.5.0 §3.6).
+/// Removes per-connection OpenCode config dirs left behind by a crash. (3.5.0) DSH's leftovers: `agent::startup_cleanup`.
 fn cleanup_stale_connection_dirs(app: &App) {
     if let Ok(rd) = std::fs::read_dir(&app.paths.oc) {
         for e in rd.flatten() {
@@ -245,7 +246,6 @@ fn cleanup_stale_connection_dirs(app: &App) {
             }
         }
     }
-    agent::cleanup_dsh(app);
 }
 
 /// Stops the agent (deleting the per-connection config and the API key) and RustDesk.

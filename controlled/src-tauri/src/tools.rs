@@ -43,6 +43,8 @@ const STRESS_CLEANUP_TIMEOUT: Duration = Duration::from_secs(90);
 /// At program exit only this long (the exit waits for it).
 const STRESS_CLEANUP_EXIT_TIMEOUT: Duration = Duration::from_secs(20);
 const HW_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// (3.5.0) DSH's WorkRoot cleanup runs inside the agent stop (the session close waits for it).
+const DSH_STRESS_CLEANUP_TIMEOUT: Duration = Duration::from_secs(45);
 /// No data from the controller for this long: the upload is given up.
 const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 /// An upload waits at most this long for a cleanup that is still running.
@@ -737,29 +739,37 @@ fn stress_cleanup_dir(app: &App) -> Option<PathBuf> {
 }
 
 /// `stress-cleanup.ps1 -WorkRoot <agent TEMP>\AfterSaleStress -HwinfoDir <dir>` (the same WorkRoot AGENTS.md
-/// passes to `stress-run.ps1`), hidden, killed after `limit`. (3.5.0) Then the same for DSH's WorkRoot when it
-/// exists (DSH's TEMP is emptied when DSH stops, so usually only after a crash).
+/// passes to `stress-run.ps1`), hidden, killed after `limit`. (3.5.0) DSH's WorkRoot is cleaned by the agent itself
+/// when DSH stops ([`stress_cleanup_dsh`]): it must run before DSH's TEMP is emptied.
 async fn run_stress_cleanup(app: &Arc<App>, limit: Duration) {
-    let started = Instant::now();
-    if !run_stress_cleanup_for(app, stress_work_root(app), limit).await {
-        return;
+    if run_stress_cleanup_for(app, stress_work_root(app), limit, true).await {
+        app.tools.stress_dirty.store(false, Ordering::SeqCst);
     }
-    let dsh_root = dsh_stress_work_root(app);
-    if dsh_root.exists() {
-        let left = limit.saturating_sub(started.elapsed()).max(Duration::from_secs(10));
-        if !run_stress_cleanup_for(app, dsh_root, left).await {
-            return;
-        }
-    }
-    app.tools.stress_dirty.store(false, Ordering::SeqCst);
 }
 
-/// One `stress-cleanup.ps1` run; `false` when it did not finish (stopped, timed out, could not start).
-async fn run_stress_cleanup_for(app: &Arc<App>, work_root: PathBuf, limit: Duration) -> bool {
+/// (3.5.0) `stress-cleanup.ps1 -WorkRoot <dsh\tmp>\AfterSaleStress` when that folder exists, at DSH stop and at
+/// program start (`dshrun::stop_steps`): after the Job is closed (no test tool runs any more), before `tmp\` is
+/// emptied (the script reads the run's record there: pids, bin folder, the TEMP HWiNFO used for its driver). Runs
+/// also while a session is active: nothing else uses that WorkRoot while DSH is stopped. Serialised with HWiNFO
+/// uploads/cleanups (waits ≤ 15 s for that lock).
+pub async fn stress_cleanup_dsh(app: &Arc<App>) {
+    let root = dsh_stress_work_root(app);
+    if !root.exists() {
+        return;
+    }
+    let _op = tokio::time::timeout(Duration::from_secs(15), app.tools.op.clone().lock_owned()).await.ok();
+    if !run_stress_cleanup_for(app, root, DSH_STRESS_CLEANUP_TIMEOUT, false).await {
+        log::warn!("DSH stress cleanup did not finish; DSH's TEMP is emptied anyway");
+    }
+}
+
+/// One `stress-cleanup.ps1` run; `false` when it did not finish (stopped, timed out, could not start). `guard`:
+/// skip it while a session is active and stop it when one opens (OpenCode's WorkRoot may be in use then).
+async fn run_stress_cleanup_for(app: &Arc<App>, work_root: PathBuf, limit: Duration, guard: bool) -> bool {
     let Some(dir) = stress_cleanup_dir(app) else { return false };
     // (review) Never under a new session's feet: it may be running a stress test in the same WorkRoot. Skipped
     // leftovers are cleaned at that session's end or at the next start.
-    if app.session_active() {
+    if guard && app.session_active() {
         log::info!("stress cleanup skipped: a session is active");
         return false;
     }
@@ -795,7 +805,7 @@ async fn run_stress_cleanup_for(app: &Arc<App>, work_root: PathBuf, limit: Durat
         tokio::select! {
             r = &mut wait => break r,
             _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                if app.session_active() {
+                if guard && app.session_active() {
                     // dropping `wait` kills the script (kill_on_drop)
                     log::info!("stress cleanup stopped after {} ms: a new session started", started.elapsed().as_millis());
                     return false;

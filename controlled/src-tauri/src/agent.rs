@@ -652,21 +652,34 @@ impl Agent {
         self.set("stopping", Some("正在停止 Agent".into()), None, None);
         if proc.kind == AgentKind::Dsh {
             // No console tricks: a hard Job close is safe (JSONL fsynced per append, CU helpers are in our Job).
-            if let Some(info) = info {
-                cancel_dsh_sessions(app, &info).await;
-            }
-            drop(proc.job); // node, shells, PTC runtime, CU helpers
-            let mut rx = proc.exit_rx.clone();
-            let _ = tokio::time::timeout(Duration::from_secs(3), async move {
-                while !*rx.borrow() {
-                    if rx.changed().await.is_err() {
-                        break;
+            let mut job = Some(proc.job);
+            for step in dshrun::stop_steps(dshrun::stress_work_root(&app.paths.dsh).exists()) {
+                match step {
+                    dshrun::StopStep::CancelSessions => {
+                        if let Some(info) = &info {
+                            cancel_dsh_sessions(app, info).await;
+                        }
+                    }
+                    dshrun::StopStep::CloseJob => {
+                        drop(job.take()); // node, shells, PTC runtime, test tools, CU helpers
+                        let mut rx = proc.exit_rx.clone();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), async move {
+                            while !*rx.borrow() {
+                                if rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
+                    }
+                    // the script reads the run's record in tmp\AfterSaleStress: before tmp\ is emptied
+                    dshrun::StopStep::StressCleanup => crate::tools::stress_cleanup_dsh(app).await,
+                    dshrun::StopStep::CleanDirs => {
+                        let a = app.clone();
+                        let _ = tokio::task::spawn_blocking(move || cleanup_dsh(&a)).await;
                     }
                 }
-            })
-            .await;
-            let a = app.clone();
-            let _ = tokio::task::spawn_blocking(move || cleanup_dsh(&a)).await;
+            }
             log::info!("agent stopped (DSH)");
             return;
         }
@@ -702,7 +715,7 @@ impl Agent {
             let p = host.and_then(dshrun::pair_host_port).ok_or(PairError::BadHost)?;
             let token = info.dsh.as_ref().map(|d| d.token.clone()).ok_or_else(|| PairError::Failed("no token".into()))?;
             let c = dsh_login(info.port, &token, p).await.map_err(PairError::Failed)?;
-            log::info!("dsh pair: cookie {} for 127.0.0.1:{p}", c.name);
+            log::info!("dsh pair: cookie set for 127.0.0.1:{p}");
             return Ok(c.pair_json());
         }
         self.pair_opencode(app, &info).await.map(|path| json!({ "path": path }))
@@ -878,10 +891,10 @@ impl DshDirs {
 
     /// Before a start: folders exist, leftovers of an earlier run are gone, the new connection folder exists.
     fn prepare(&self, conn: &Path) -> Result<(), String> {
-        remove_conn_dirs(&self.root);
-        clean_home(&self.home);
-        empty_dir(&self.work);
-        empty_dir(&self.agents);
+        dshrun::remove_conn_dirs(&self.root, &remove_dir_retry);
+        dshrun::clean_home(&self.home, &remove_dir_retry);
+        dshrun::empty_dir(&self.work, &remove_dir_retry);
+        dshrun::empty_dir(&self.agents, &remove_dir_retry);
         for d in [&self.home, &self.agents, &self.docs, &self.tmp, &self.work, &self.narb, &self.workspace(), &conn.to_path_buf()] {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
@@ -889,80 +902,31 @@ impl DshDirs {
     }
 }
 
-fn remove_conn_dirs(root: &Path) -> usize {
-    let mut n = 0;
-    if let Ok(rd) = std::fs::read_dir(root) {
-        for e in rd.flatten() {
-            if e.file_name().to_string_lossy().starts_with("conn-") {
-                remove_dir_retry(&e.path());
-                n += 1;
-            }
-        }
-    }
-    n
-}
-
-/// Deletes what may hold secrets or UI-made settings (spec 3.5.0 §3.2); session history stays.
-fn clean_home(home: &Path) {
-    for f in dshrun::HOME_CLEAN_FILES {
-        let _ = std::fs::remove_file(home.join(f));
-    }
-    for d in dshrun::HOME_CLEAN_DIRS {
-        remove_dir_retry(&home.join(d));
-    }
-    if let Ok(rd) = std::fs::read_dir(home.join("storages")) {
-        for e in rd.flatten() {
-            if dshrun::is_cua_permissions_file(&e.file_name().to_string_lossy()) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-}
-
-/// Removes everything inside `dir` (the folder itself stays).
-fn empty_dir(dir: &Path) {
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                remove_dir_retry(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-    }
-}
-
-/// (3.5.0) DSH cleanup (spec §3.6) after the Job is closed, and at program start for leftovers of a crash:
+/// (3.5.0) DSH cleanup (spec §3.6) after the Job is closed and the DSH stress cleanup ran (`dshrun::stop_steps`):
 /// `conn-*`, the secret/UI items of `home\`, `tmp\` and `work\` emptied, `.ptc-repl-*.js` in the workspace, and
 /// Computer Use's `dsh-cua-windows.log` next to the helper exe(s) in our component folders.
 pub fn cleanup_dsh(app: &App) {
-    let dirs = DshDirs::new(&app.paths.dsh);
-    let conns = remove_conn_dirs(&dirs.root);
-    clean_home(&dirs.home);
-    empty_dir(&dirs.tmp);
-    empty_dir(&dirs.work);
-    if let Ok(rd) = std::fs::read_dir(dirs.workspace()) {
-        for e in rd.flatten() {
-            if dshrun::is_ptc_repl_file(&e.file_name().to_string_lossy()) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-    let mut logs = 0;
-    if let Ok(rd) = std::fs::read_dir(app.paths.components.join("dsh")) {
-        for e in rd.flatten() {
-            for arch in ["win-x64", "win-arm64"] {
-                let f = e.path().join(r"app\node_modules\@deepseek-ai\dsh-cua-windows\native\bin").join(arch).join("dsh-cua-windows.log");
-                if f.is_file() && std::fs::remove_file(&f).is_ok() {
-                    logs += 1;
+    let r = dshrun::cleanup_dirs(&app.paths.dsh, &app.paths.components.join("dsh"), &remove_dir_retry);
+    log::info!("dsh cleanup: {} conn dir(s), {} CU log(s) removed; leftovers {}", r.conn_dirs, r.cua_logs, r.left);
+}
+
+/// (3.5.0) Program start: DSH leftovers of a crash or a hard kill — the stress cleanup for DSH's WorkRoot first, then
+/// [`cleanup_dsh`]. Holds the agent lock, so a DSH start (which takes it too) waits for it.
+pub fn startup_cleanup(app: &Arc<App>) {
+    let a = app.clone();
+    app.rt.spawn(async move {
+        let _op = a.agent.op.lock().await;
+        for step in dshrun::stop_steps(dshrun::stress_work_root(&a.paths.dsh).exists()) {
+            match step {
+                dshrun::StopStep::StressCleanup => crate::tools::stress_cleanup_dsh(&a).await,
+                dshrun::StopStep::CleanDirs => {
+                    let b = a.clone();
+                    let _ = tokio::task::spawn_blocking(move || cleanup_dsh(&b)).await;
                 }
+                dshrun::StopStep::CancelSessions | dshrun::StopStep::CloseJob => {}
             }
         }
-    }
-    let left = [".credentials.yaml"].iter().filter(|f| dirs.home.join(f).exists()).count()
-        + std::fs::read_dir(&dirs.tmp).map(|r| r.count()).unwrap_or(0);
-    log::info!("dsh cleanup: {conns} conn dir(s), {logs} CU log(s) removed; leftovers {left}");
+    });
 }
 
 /// Logs in to DSH on `127.0.0.1:<dsh_port>` with the startup token as `127.0.0.1:<host_port>` (raw HTTP/1.1: the
