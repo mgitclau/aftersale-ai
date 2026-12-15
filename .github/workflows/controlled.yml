@@ -11,12 +11,16 @@ on:
       - 'controlled/**'
       - 'components/**'
       - 'scripts/fetch-rustdesk.ps1'
+      - 'controller/src/shared/danger.js'
+      - 'controller/src/shared/danger-source.json'
       - '.github/workflows/controlled.yml'
   pull_request:
     paths:
       - 'controlled/**'
       - 'components/**'
       - 'scripts/fetch-rustdesk.ps1'
+      - 'controller/src/shared/danger.js'
+      - 'controller/src/shared/danger-source.json'
       - '.github/workflows/controlled.yml'
 
 permissions:

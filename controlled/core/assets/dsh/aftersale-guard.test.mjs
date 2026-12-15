@@ -98,21 +98,36 @@ test('combining texts: any deny → deny, else any ask → ask, else allow; repo
 })
 
 test('defaultAction ask: unlisted commands ask, staff allows pass, expressions are not commands', () => {
-  const p = compile({ defaultAction: 'ask', rules: [{ pattern: 'Get-Process *', action: 'allow' }, { pattern: 'Where-Object *', action: 'allow' }, { pattern: 'Select-Object *', action: 'allow' }] }, { env: {} })
+  const p = compile({ defaultAction: 'ask', rules: [{ pattern: 'Get-Process *', action: 'allow' }, { pattern: 'Get-Date *', action: 'allow' }, { pattern: 'Where-Object *', action: 'allow' }, { pattern: 'Select-Object *', action: 'allow' }] }, { env: {} })
   assert.equal(act('Get-Process', p), 'allow')
   assert.equal(act('Get-Process | Select-Object Name', p), 'allow')
   assert.equal(act('Get-Process | Where-Object { $_.CPU -gt 10 }', p), 'allow', '$_.CPU -gt 10 is an expression, not a command')
-  assert.equal(act('(Get-Process).Count', p), 'ask', 'the whole text matches no allow rule')
+  assert.equal(act('(Get-Process).Count', p), 'allow', 'the only command, Get-Process, is allowed')
   const d = decideShell(p, 'Get-Service')
   assert.equal(d.action, 'ask'); assert.equal(d.kind, 'default')
   assert.match(d.displayReason.zh, /^需要确认（默认/)
-  assert.equal(act('Get-Process; Stop-Computer', p), 'ask')
-  assert.equal(act('Get-Process -Name a; Get-Process -Id 4 | Select-Object Name', p), 'allow', 'the whole text matches "Get-Process *" and every sub-command is allowed')
-  assert.equal(act('Get-Process -Name a; Get-Service', p), 'ask', 'Get-Service is not allowed')
-  // The whole text is an evaluated text too (spec §4.2), so with defaultAction ask a compound command asks unless
-  // some rule also matches the whole text: "Get-Process; …" does not match "Get-Process *" (no space after the name).
-  assert.equal(act('Get-Process; Get-Process -Id 4', p), 'ask')
-  assert.equal(act('(Get-Item x).Delete()', compile({ defaultAction: 'ask', rules: [{ pattern: 'Get-Item *', action: 'allow' }] }, { env: {} })), 'ask', 'the safety net: expressions the splitter skips')
+  assert.equal(act('Get-Process; Stop-Computer', p), 'ask', 'Stop-Computer is not allowed')
+  assert.equal(act('Get-Process -Name a; Get-Service', p), 'ask')
+  assert.equal(act('$x.Delete()', p), 'ask', 'no sub-command at all: the command itself falls back to defaultAction')
+})
+
+test('the whole text only counts with an explicit rule match; defaultAction is per sub-command', () => {
+  // "Get-Process; Get-Date" matches neither "Get-Process *" nor "Get-Date *" as a whole (no space after the name):
+  // the whole text contributes nothing, both sub-commands are allowed → allow
+  const p = compile({ defaultAction: 'ask', rules: [{ pattern: 'Get-Process *', action: 'allow' }, { pattern: 'Get-Date *', action: 'allow' }] }, { env: {} })
+  assert.equal(act('Get-Process; Get-Date', p), 'allow')
+  assert.equal(act('Get-Process; Get-Process -Id 4 | Get-Date', p), 'allow')
+  assert.equal(act('cmd /c "dir & ver"', compile({ defaultAction: 'ask', rules: [{ pattern: 'cmd *', action: 'allow' }, { pattern: 'dir *', action: 'allow' }, { pattern: 'ver *', action: 'allow' }] }, { env: {} })), 'allow', 'a nested whole body ("dir & ver") without a rule does not ask either')
+  // a deny / ask pattern that only matches the whole text still counts
+  const q = compile({ defaultAction: 'ask', rules: [{ pattern: 'Get-Process *', action: 'allow' }, { pattern: 'Get-Date *', action: 'allow' }, { pattern: '*Get-Process*Get-Date*', action: 'deny' }] }, { env: {} })
+  const dd = decideShell(q, 'Get-Process; Get-Date')
+  assert.equal(dd.action, 'deny'); assert.equal(dd.pattern, '*Get-Process*Get-Date*')
+  const r = compile({ defaultAction: 'allow', rules: [{ pattern: '* > *hosts*', action: 'ask' }] }, { env: {} })
+  assert.equal(act('Get-Date; Write-Output x > C:\\Windows\\System32\\drivers\\etc\\hosts', r), 'ask')
+  assert.equal(act('cmd /c "echo a & type x > C:\\Windows\\System32\\drivers\\etc\\hosts"', r), 'ask', 'also on a nested whole body')
+  // and an explicit allow on the whole text does not cancel a sub-command's ask
+  const s2 = compile({ defaultAction: 'ask', rules: [{ pattern: 'Get-Process *', action: 'allow' }] }, { env: {} })
+  assert.equal(act('Get-Process -Name a; Stop-Computer', s2), 'ask')
 })
 
 // ─────────────────────────── the full built-in danger list ───────────────────────────

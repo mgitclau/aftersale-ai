@@ -417,32 +417,34 @@ export function decidePath(policy, tool, args, { cwd } = {}) {
 }
 
 // ───────────────────────────── shell splitter ─────────────────────────────
-// Three dialects share one "sink" that collects:
-//   subs    — every sub-command text (with a few normalized variants, see addSub);
-//   sources — every piece of code text (the command, -Command / cmd /c / -EncodedCommand bodies, …): each is also
-//             evaluated as a whole, and checked for protected names/dirs;
+// Three dialects share one "sink" that collects the evaluated texts:
+//   texts   — every whole code text (the command, -Command / cmd /c / -EncodedCommand bodies, …) and every
+//             sub-command (with a few normalized variants, see addSub); isSub[n] marks the sub-commands: only they
+//             fall back to defaultAction, a whole text only counts when a rule explicitly matches it;
+//   sources — the whole code texts again, for the protected names/dirs check;
 //   undecodable / complex flags → ask.
 
 function newSink() {
-  return { subs: [], norms: [], keys: new Set(), sources: [], vars: new Map(), undecodable: false, complex: false }
+  return { texts: [], norms: [], isSub: [], index: new Map(), sources: [], vars: new Map(), undecodable: false, complex: false }
 }
 
-function addText(sink, list, text) {
+// Adds one evaluated text (deduplicated); `sub` marks it as a sub-command (also when it was added as a whole first).
+function addText(sink, text, sub) {
   const t = String(text ?? '').replace(/\s+/g, ' ').trim()
   if (!t) return
   const k = normText(t)
-  if (sink.keys.has(k)) return
-  if (sink.keys.size >= MAX_TEXTS) { sink.complex = true; return }
-  sink.keys.add(k)
-  list.push(t)
-  if (list === sink.subs) sink.norms.push(k)
+  const at = sink.index.get(k)
+  if (at !== undefined) { if (sub) sink.isSub[at] = true; return }
+  if (sink.index.size >= MAX_TEXTS) { sink.complex = true; return }
+  sink.index.set(k, sink.texts.length)
+  sink.texts.push(t); sink.norms.push(k); sink.isSub.push(!!sub)
 }
 
 function addSource(sink, text, dialect, depth) {
   if (text == null || !String(text).trim()) return
   if (depth > MAX_DEPTH) { sink.complex = true; return }
   sink.sources.push({ text: String(text), dialect })
-  addText(sink, sink.subs, text)
+  addText(sink, text, false)
   if (dialect === 'cmd') scanCmd(String(text), 0, null, sink, depth)
   else if (dialect === 'bash') scanBash(String(text), 0, null, sink, depth)
   else scanPwsh(String(text), 0, null, sink, depth, true)
@@ -450,21 +452,21 @@ function addSource(sink, text, dialect, depth) {
 
 // A sub-command plus the normalized spellings that PowerShell / cmd / bash would execute the same way.
 function addSub(sink, text, dialect) {
-  addText(sink, sink.subs, text)
+  addText(sink, text, true)
   if (dialect === 'pwsh') {
     // R`emove-Item → Remove-Item (outside strings a backtick only escapes the next character)
-    if (text.includes('`')) addText(sink, sink.subs, stripBackticks(text))
+    if (text.includes('`')) addText(sink, stripBackticks(text), true)
     // & 'C:\x\tool.exe' args / &"x" / . .\x.ps1 → C:\x\tool.exe args
     const op = callOperator(text)
-    if (op) addText(sink, sink.subs, unquoteFirst(text.slice(op), 'pwsh'))
+    if (op) addText(sink, unquoteFirst(text.slice(op), 'pwsh'), true)
   } else if (dialect === 'cmd') {
     let t = text.replace(/^@+/, '')
     if (t.includes('^')) t = t.replace(/\^(.)/g, '$1') // r^d /s → rd /s
-    addText(sink, sink.subs, t)
+    addText(sink, t, true)
     const doPart = /\bdo\s+(.+)$/is.exec(t) // for … do <command>
-    if (doPart) addText(sink, sink.subs, doPart[1])
+    if (doPart) addText(sink, doPart[1], true)
   } else if (dialect === 'bash') {
-    addText(sink, sink.subs, unquoteFirst(text, 'bash'))
+    addText(sink, unquoteFirst(text, 'bash'), true)
   }
 }
 
@@ -1049,7 +1051,7 @@ function splitCommas(raw) {
  */
 export function splitCommand(command, { dialect = 'pwsh' } = {}) {
   const whole = normText(command)
-  return scan(command, dialect).subs.filter(t => normText(t) !== whole)
+  return scan(command, dialect).texts.filter(t => normText(t) !== whole)
 }
 
 function scan(command, dialect) {
@@ -1061,8 +1063,10 @@ function scan(command, dialect) {
 // ───────────────────────────── decisions ─────────────────────────────
 
 /**
- * Decide a shell command: protected names/dirs → deny; else the danger list over the whole text and every
- * sub-command (any deny → deny, else any ask → ask, else allow).
+ * Decide a shell command: protected names/dirs → deny; else the danger list over the whole text(s) and every
+ * sub-command (any deny → deny, else any ask → ask, else allow). Per text the last matching rule wins; a sub-command
+ * that matches no rule gets defaultAction, a whole text that matches no rule contributes nothing. A command in which
+ * the splitter finds no sub-command at all (a bare expression such as `$x.Delete()`) is its own sub-command.
  * @returns {action, kind, pattern?, reason?, displayReason?}
  */
 export function decideShell(policy, command, { dialect = 'pwsh', workdir, cwd } = {}) {
@@ -1070,10 +1074,11 @@ export function decideShell(policy, command, { dialect = 'pwsh', workdir, cwd } 
   for (const src of s.sources) if (textTouchesProtected(policy.protect, src.text)) return denyProtected()
   if (typeof workdir === 'string' && workdir.trim() && (mentions(policy.protect, workdir) || locate(policy.protect, workdir, cwd).inside)) return denyProtected()
   let ask = null
-  for (let n = 0; n < s.subs.length; n++) {
-    const t = s.subs[n]
+  const anySub = s.isSub.some(Boolean)
+  for (let n = 0; n < s.texts.length; n++) {
+    const t = s.texts[n]
     const r = lastMatch(policy, s.norms[n])
-    const action = r ? r.action : policy.defaultAction
+    const action = r ? r.action : s.isSub[n] || (!anySub && n === 0) ? policy.defaultAction : 'allow'
     if (action === 'deny') return { action: 'deny', kind: 'danger', pattern: r.pattern, text: t, reason: MSG.danger(r.pattern) }
     if (action === 'ask' && (!ask || (!ask.rule && r))) ask = { rule: r, text: t }
   }
