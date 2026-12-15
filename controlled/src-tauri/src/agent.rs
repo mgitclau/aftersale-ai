@@ -1,17 +1,24 @@
-//! Agent (OpenCode `serve --stdio`) lifecycle: components → config → process in a kill-on-close
-//! Job object → readiness → running; stop = interrupt sessions → close stdin → ≤5 s → close Job.
+//! Agent lifecycle: components → config → process in a kill-on-close Job object → readiness → running.
+//! - OpenCode (`serve --stdio`, unchanged from 3.4.0): stop = interrupt sessions → close stdin → ≤5 s → close Job.
+//! - (3.5.0) DeepSeek Harness (`node bin.js web --patch <overlay>`): ready = the `dsh web: …?token=` line on
+//!   stdout; we log in with that token ourselves (cookie for our own calls, and per `/agent/pair` a cookie for the
+//!   controller's tunnel port, spec 3.5.0 §1.5); stop = `session/cancel` (≤3 s) → close Job → DSH cleanup (§3.6).
+//!   The startup token is never logged.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aftersale_core::agentcfg::{self, AgentConfig, ConfigPaths, PROVIDER_ID};
+use aftersale_core::agentcfg::{self, AgentConfig, AgentKind, ConfigPaths, PROVIDER_ID};
+use aftersale_core::dshcfg::{self, DshPaths};
+use aftersale_core::dshrun::{self, LoginCookie};
+use aftersale_core::manifest::Arch;
 use aftersale_core::util;
 use serde::Serialize;
-use serde_json::Value;
-use tokio::io::AsyncBufReadExt;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::watch;
 
@@ -30,14 +37,34 @@ pub struct AgentStatus {
     pub progress: Option<f64>,
     pub version: Option<String>,
     pub error: Option<String>,
+    /// (3.5.0) `opencode` | `dsh`: agent of the stored config, else of the current prefetch, else null.
+    pub kind: Option<&'static str>,
 }
 
-/// Connection data of a running OpenCode server.
+/// Connection data of a running agent server.
 #[derive(Debug, Clone)]
 pub struct RunInfo {
     pub port: u16,
+    /// OpenCode's server password (empty for DSH).
     pub password: String,
+    pub kind: AgentKind,
+    /// (3.5.0) DSH: startup token and our own login cookie.
+    dsh: Option<DshRun>,
     gen: u64,
+}
+
+/// Secrets of a running DSH: never printed (Debug redacts).
+#[derive(Clone)]
+struct DshRun {
+    token: String,
+    /// `dsh-auth-…=v1.…` for `127.0.0.1:<DSH port>` (our own RPC calls).
+    cookie: String,
+}
+
+impl std::fmt::Debug for DshRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DshRun(<redacted>)")
+    }
 }
 
 struct Proc {
@@ -45,6 +72,7 @@ struct Proc {
     job: win::Job,
     exit_rx: watch::Receiver<bool>,
     conn_dir: PathBuf,
+    kind: AgentKind,
 }
 
 pub struct Agent {
@@ -54,19 +82,24 @@ pub struct Agent {
     op: tokio::sync::Mutex<()>,
     running: Mutex<Option<RunInfo>>,
     proc: tokio::sync::Mutex<Option<Proc>>,
-    pending_version: Mutex<Option<String>>,
+    /// Version chosen by `/agent/update`, for that agent.
+    pending_version: Mutex<Option<(AgentKind, String)>>,
     restarts: AtomicU32,
+    /// (3.5.0) Agent the components were prefetched for after `session/open` (until a config arrives).
+    prefetch_kind: Mutex<Option<AgentKind>>,
 }
 
 pub enum PairError {
     NotRunning(&'static str),
     Failed(String),
+    /// (3.5.0) DSH: the `Host` of `/agent/pair` is not `127.0.0.1:<port>`.
+    BadHost,
 }
 
 impl Agent {
     pub fn new() -> Agent {
         Agent {
-            status: Mutex::new(AgentStatus { state: "waiting_config", detail: None, progress: None, version: None, error: None }),
+            status: Mutex::new(AgentStatus { state: "waiting_config", detail: None, progress: None, version: None, error: None, kind: None }),
             config: Mutex::new(None),
             gen: AtomicU64::new(0),
             op: tokio::sync::Mutex::new(()),
@@ -74,11 +107,30 @@ impl Agent {
             proc: tokio::sync::Mutex::new(None),
             pending_version: Mutex::new(None),
             restarts: AtomicU32::new(0),
+            prefetch_kind: Mutex::new(None),
         }
     }
 
     pub fn status(&self) -> AgentStatus {
-        self.status.lock().unwrap().clone()
+        let mut s = self.status.lock().unwrap().clone();
+        s.kind = self.kind().map(AgentKind::as_str);
+        s
+    }
+
+    /// (3.5.0) Agent of the stored config, else of the current prefetch.
+    pub fn kind(&self) -> Option<AgentKind> {
+        let cfg = self.config.lock().unwrap().as_ref().map(|c| c.kind());
+        cfg.or(*self.prefetch_kind.lock().unwrap())
+    }
+
+    /// (3.5.0) Agent of the stored config, if any.
+    pub fn config_kind(&self) -> Option<AgentKind> {
+        self.config.lock().unwrap().as_ref().map(|c| c.kind())
+    }
+
+    /// (3.5.0) `session/open` prefetches the components of this agent.
+    pub fn set_prefetch_kind(&self, kind: Option<AgentKind>) {
+        *self.prefetch_kind.lock().unwrap() = kind;
     }
 
     fn set(&self, state: &'static str, detail: Option<String>, progress: Option<f64>, error: Option<String>) {
@@ -119,13 +171,14 @@ impl Agent {
     /// Forgets the model API config (and with it the API key).
     pub fn clear_config(&self) {
         *self.config.lock().unwrap() = None;
+        *self.prefetch_kind.lock().unwrap() = None;
     }
 
     pub fn running_info(&self) -> Option<RunInfo> {
         self.running.lock().unwrap().clone()
     }
 
-    /// Port of the running OpenCode server for the reverse proxy.
+    /// Port of the running agent server (OpenCode or DSH) for the reverse proxy.
     pub fn proxy_port(&self) -> Option<u16> {
         self.running.lock().unwrap().as_ref().map(|r| r.port)
     }
@@ -136,8 +189,18 @@ impl Agent {
         self.restart(app);
     }
 
-    pub fn set_pending_version(&self, v: String) {
-        *self.pending_version.lock().unwrap() = Some(v);
+    pub fn set_pending_version(&self, kind: AgentKind, v: String) {
+        *self.pending_version.lock().unwrap() = Some((kind, v));
+    }
+
+    /// The `/agent/update` version if it is for this agent (otherwise it stays for that agent's next start).
+    fn take_pending(&self, kind: AgentKind) -> Option<String> {
+        let mut g = self.pending_version.lock().unwrap();
+        if g.as_ref().is_some_and(|(k, _)| *k == kind) {
+            g.take().map(|(_, v)| v)
+        } else {
+            None
+        }
     }
 
     /// (Re)starts the agent in the background with the stored config.
@@ -190,6 +253,15 @@ impl Agent {
     }
 
     async fn do_start(&self, app: &Arc<App>, g: u64, cfg: &AgentConfig) -> Result<(), String> {
+        // the version of the agent that runs (Status falls back to the installed one of the config's agent)
+        self.status.lock().unwrap().version = None;
+        match cfg.kind() {
+            AgentKind::Opencode => self.start_opencode(app, g, cfg).await,
+            AgentKind::Dsh => self.start_dsh(app, g, cfg).await,
+        }
+    }
+
+    async fn start_opencode(&self, app: &Arc<App>, g: u64, cfg: &AgentConfig) -> Result<(), String> {
         let cancelled = move || app.agent.gen.load(Ordering::SeqCst) != g;
         let progress = move |state: &'static str, detail: String, frac: Option<f64>| {
             if app.agent.gen.load(Ordering::SeqCst) == g {
@@ -199,7 +271,7 @@ impl Agent {
 
         // 1. components
         let version = {
-            let pending = self.pending_version.lock().unwrap().take();
+            let pending = self.take_pending(AgentKind::Opencode);
             pending
                 .or_else(|| components::installed_opencode(app))
                 .or_else(|| {
@@ -313,7 +385,7 @@ impl Agent {
                 app2.agent.on_exit(&app2, g, code);
             });
         }
-        *self.proc.lock().await = Some(Proc { stdin, job, exit_rx: exit_rx.clone(), conn_dir });
+        *self.proc.lock().await = Some(Proc { stdin, job, exit_rx: exit_rx.clone(), conn_dir, kind: AgentKind::Opencode });
 
         // 4. `{"url":"http://127.0.0.1:P"}` on stdout
         let mut lines = tokio::io::BufReader::new(stdout).lines();
@@ -355,9 +427,195 @@ impl Agent {
         if cancelled() {
             return Err("已取消".into());
         }
-        *self.running.lock().unwrap() = Some(RunInfo { port, password, gen: g });
+        *self.running.lock().unwrap() = Some(RunInfo { port, password, kind: AgentKind::Opencode, dsh: None, gen: g });
         self.set("running", note, None, None);
         log::info!("agent running");
+        Ok(())
+    }
+
+    /// (3.5.0) DeepSeek Harness: bundle → `dsh\conn-<rand>\{aftersale.patch.yml, aftersale-guard.mjs}` → `node bin.js
+    /// web` in our Job → readiness line → our own login → `models/catalog` default must be our route.
+    async fn start_dsh(&self, app: &Arc<App>, g: u64, cfg: &AgentConfig) -> Result<(), String> {
+        let cancelled = move || app.agent.gen.load(Ordering::SeqCst) != g;
+        let progress = move |state: &'static str, detail: String, frac: Option<f64>| {
+            if app.agent.gen.load(Ordering::SeqCst) == g {
+                app.agent.set(state, Some(detail), frac, None);
+            }
+        };
+
+        // 1. bundle
+        let version = self
+            .take_pending(AgentKind::Dsh)
+            .or_else(|| components::installed_dsh(app).map(|x| x.0))
+            .or_else(|| {
+                let t = cfg.target_version.trim();
+                app.manifest.dsh_asset(t, app.arch).map(|_| t.to_string())
+            })
+            .or_else(|| app.manifest.dsh_default().map(str::to_string))
+            .ok_or(components::DSH_NOT_RELEASED)?;
+        let comp = components::ensure_dsh(app, &version, &progress, &cancelled).await?;
+        self.status.lock().unwrap().version = Some(version.clone());
+        if cancelled() {
+            return Err("已取消".into());
+        }
+
+        // 2. folders, home cleanup, per-connection overlay + guard plugin (deleted on stop)
+        progress("starting", "啟動 DSH…".into(), None);
+        let dirs = DshDirs::new(&app.paths.dsh);
+        let conn_dir = dirs.root.join(format!("conn-{}", util::random_hex(4)));
+        {
+            let (d, c) = (dirs.clone(), conn_dir.clone());
+            tokio::task::spawn_blocking(move || d.prepare(&c)).await.map_err(|e| e.to_string())??;
+        }
+        let rules_env = crate::tools::rules_env_dsh(app, cfg);
+        let paths = DshPaths {
+            powershell: win::system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe").to_string_lossy().to_string(),
+            docs_dir: dirs.docs.to_string_lossy().to_string(),
+            workspace: dirs.workspace().to_string_lossy().to_string(),
+            guard_plugin: conn_dir.join(dshcfg::GUARD_FILE).to_string_lossy().to_string(),
+            hwinfo_dir: rules_env.hwinfo_dir.clone(),
+            // npm ships only the x64 helper; ARM64-native Node must be told where it is (it runs emulated)
+            cua_helper: (app.arch == Arch::Arm64).then(|| comp.join(dshcfg::CUA_HELPER_REL).to_string_lossy().to_string()),
+        };
+        if let Some(f) = cfg.model.thinking_format() {
+            if dshcfg::thinking_format(cfg).is_none() {
+                log::warn!("thinkingFormat {f:?} is not known to DSH {version}; left out");
+            }
+        }
+        let overlay = conn_dir.join(dshcfg::OVERLAY_FILE);
+        std::fs::write(conn_dir.join(dshcfg::GUARD_FILE), dshcfg::GUARD_PLUGIN).map_err(|e| e.to_string())?;
+        std::fs::write(&overlay, dshcfg::overlay_yaml(cfg, &paths, &agentcfg::dsh_persona(cfg, &rules_env))).map_err(|e| e.to_string())?;
+
+        // 3. process
+        let port = free_port()?;
+        let port_s = port.to_string();
+        let mut cmd = Command::new(comp.join(dshcfg::NODE_REL));
+        cmd.arg(comp.join(dshcfg::DSH_BIN_REL))
+            .args(["web", "--patch"])
+            .arg(&overlay)
+            .args(["--no-open", "--host", "127.0.0.1", "--port", port_s.as_str()])
+            .current_dir(&dirs.work)
+            .env_clear();
+        for (k, v) in std::env::vars_os() {
+            if dshrun::keep_env(&k.to_string_lossy()) {
+                cmd.env(k, v);
+            }
+        }
+        cmd.env("DSH_HOME", &dirs.home)
+            .env("DSH_AGENTS_HOME", &dirs.agents)
+            .env("TEMP", &dirs.tmp)
+            .env("TMP", &dirs.tmp)
+            .env("NARB_NATIVE_CACHE_DIR", &dirs.narb)
+            .env("DSH_TELEMETRY_DISABLED", "1")
+            .env("DSH_TELEMETRY_MODE", "DISABLED")
+            .env(dshcfg::API_KEY_ENV, cfg.model.api_key.trim());
+        let log_path = app.paths.logs.join("dsh.log");
+        if std::fs::metadata(&log_path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+            let _ = std::fs::rename(&log_path, app.paths.logs.join("dsh.old.log"));
+        }
+        let mut log_file = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e| e.to_string())?;
+        {
+            use std::io::Write as _;
+            let _ = writeln!(log_file, "---- {} DSH {version} port {port} (stderr follows)", util::iso_utc(crate::store::now_ms()));
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(log_file))
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .kill_on_drop(false);
+        let job = win::Job::new().map_err(|e| format!("無法建立 Job：{e}"))?;
+        let started = Instant::now();
+        let mut child = cmd.spawn().map_err(|e| format!("無法啟動 DSH：{e}"))?;
+        let pid = child.id().unwrap_or(0);
+        match child.raw_handle() {
+            Some(h) => {
+                if let Err(e) = job.assign(h) {
+                    let _ = child.start_kill();
+                    return Err(format!("無法把 DSH 放進 Job：{e}"));
+                }
+            }
+            None => return Err("DSH 立即結束".into()),
+        }
+        win::resume_process(pid);
+        log::info!("DSH {version} pid {pid} port {port}");
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let (exit_tx, exit_rx) = watch::channel(false);
+        {
+            let app2 = app.clone();
+            app.rt.spawn(async move {
+                let st = child.wait().await;
+                let _ = exit_tx.send(true);
+                let code = st.ok().and_then(|s| s.code());
+                app2.agent.on_exit(&app2, g, code);
+            });
+        }
+        *self.proc.lock().await = Some(Proc { stdin: None, job, exit_rx: exit_rx.clone(), conn_dir, kind: AgentKind::Dsh });
+
+        // 4. `dsh web: http://127.0.0.1:A/?token=<t>` (x64 under emulation needs ~15 s, the first start longer)
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let (ready_port, token) = loop {
+            if cancelled() {
+                return Err("已取消".into());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, lines.next_line()).await {
+                Ok(Ok(Some(l))) => match dshrun::parse_ready_line(&l) {
+                    Some(x) => break x,
+                    None => log::info!("dsh: {}", dshrun::redact(&l)),
+                },
+                Ok(_) => return Err("DSH 啟動失敗（詳見 dsh.log）".into()),
+                Err(_) => return Err("DSH 啟動逾時".into()),
+            }
+        };
+        log::info!("dsh ready on port {ready_port} in {} ms", started.elapsed().as_millis());
+        if ready_port != port {
+            log::warn!("DSH listens on {ready_port}, asked for {port}");
+        }
+        let port = ready_port;
+        app.rt.spawn(async move {
+            while let Ok(Some(l)) = lines.next_line().await {
+                log::info!("dsh: {}", dshrun::redact(&l));
+            }
+        });
+
+        // 5. our own login (cookie for 127.0.0.1:A) + the default model must be our route
+        let mut last = String::new();
+        let mut ok = None;
+        for _ in 0..20 {
+            if cancelled() {
+                return Err("已取消".into());
+            }
+            if *exit_rx.borrow() {
+                return Err("DSH 啟動後立即結束（詳見 dsh.log）".into());
+            }
+            match dsh_login(port, &token, port).await {
+                Ok(c) => match dsh_rpc(app, port, &c.header(), "models/catalog", json!({})).await {
+                    Ok(v) => {
+                        let provider = dshrun::catalog_default_provider(&v).unwrap_or("").to_string();
+                        if provider == dshcfg::PROVIDER_ID {
+                            ok = Some(c);
+                            break;
+                        }
+                        last = format!("default provider {provider:?}");
+                    }
+                    Err(e) => last = e,
+                },
+                Err(e) => last = e,
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(cookie) = ok else {
+            log::warn!("DSH readiness check failed: {last}");
+            return Err("Agent 啟動逾時（模型設定沒有生效）".into());
+        };
+        if cancelled() {
+            return Err("已取消".into());
+        }
+        *self.running.lock().unwrap() =
+            Some(RunInfo { port, password: String::new(), kind: AgentKind::Dsh, dsh: Some(DshRun { token, cookie: cookie.header() }), gen: g });
+        self.set("running", None, None, None);
+        log::info!("agent running (DSH {version}, ready after {} ms)", started.elapsed().as_millis());
         Ok(())
     }
 
@@ -371,7 +629,7 @@ impl Agent {
                 false
             }
         };
-        log::info!("OpenCode exited code={code:?} (unexpected={})", was_running && self.is_current(g));
+        log::info!("agent exited code={code:?} (unexpected={})", was_running && self.is_current(g));
         if !was_running || !self.is_current(g) {
             return;
         }
@@ -389,6 +647,26 @@ impl Agent {
         let info = self.running.lock().unwrap().take();
         let Some(mut proc) = self.proc.lock().await.take() else { return };
         self.set("stopping", Some("正在停止 Agent".into()), None, None);
+        if proc.kind == AgentKind::Dsh {
+            // No console tricks: a hard Job close is safe (JSONL fsynced per append, CU helpers are in our Job).
+            if let Some(info) = info {
+                cancel_dsh_sessions(app, &info).await;
+            }
+            drop(proc.job); // node, shells, PTC runtime, CU helpers
+            let mut rx = proc.exit_rx.clone();
+            let _ = tokio::time::timeout(Duration::from_secs(3), async move {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            let a = app.clone();
+            let _ = tokio::task::spawn_blocking(move || cleanup_dsh(&a)).await;
+            log::info!("agent stopped (DSH)");
+            return;
+        }
         if let Some(info) = info {
             interrupt_sessions(app, &info).await;
         }
@@ -408,12 +686,26 @@ impl Agent {
         log::info!("agent stopped");
     }
 
-    /// `POST /api/pair` on OpenCode → one-time login path for the controller's web view.
-    pub async fn pair(&self, app: &Arc<App>) -> Result<String, PairError> {
+    /// Login for the controller's web view (contract §3 `POST /agent/pair`). OpenCode: `POST /api/pair` →
+    /// `{"path":"/auth/connect/<code>"}`. (3.5.0) DSH: we log in with the startup token for the authority the
+    /// controller sees (`host` = the `Host` of this request, `127.0.0.1:<P>`) and hand over only the cookie:
+    /// `{"path":"/","cookie":{"name","value","maxAge"}}` — the token never leaves this PC.
+    pub async fn pair(&self, app: &Arc<App>, host: Option<&str>) -> Result<Value, PairError> {
         let info = match self.running_info() {
             Some(i) => i,
             None => return Err(PairError::NotRunning(self.status().state)),
         };
+        if info.kind == AgentKind::Dsh {
+            let p = host.and_then(dshrun::pair_host_port).ok_or(PairError::BadHost)?;
+            let token = info.dsh.as_ref().map(|d| d.token.clone()).ok_or_else(|| PairError::Failed("no token".into()))?;
+            let c = dsh_login(info.port, &token, p).await.map_err(PairError::Failed)?;
+            log::info!("dsh pair: cookie {} for 127.0.0.1:{p}", c.name);
+            return Ok(c.pair_json());
+        }
+        self.pair_opencode(app, &info).await.map(|path| json!({ "path": path }))
+    }
+
+    async fn pair_opencode(&self, app: &Arc<App>, info: &RunInfo) -> Result<String, PairError> {
         let url = format!("http://127.0.0.1:{}/api/pair", info.port);
         let resp = app
             .local_http
@@ -446,7 +738,12 @@ pub fn ui_line(s: &AgentStatus) -> Option<String> {
             Some(p) => format!("正在準備 AI 助手（{}%）", (p * 100.0).round() as i64),
             None => "正在準備 AI 助手…".into(),
         }),
-        "installing" | "starting" => Some("正在準備 AI 助手…".into()),
+        // (3.5.0) DSH unpacks ~42k files (tens of seconds): show its progress too
+        "installing" => Some(match s.progress {
+            Some(p) => format!("正在準備 AI 助手（{}%）", (p * 100.0).round() as i64),
+            None => "正在準備 AI 助手…".into(),
+        }),
+        "starting" => Some("正在準備 AI 助手…".into()),
         "running" => Some("AI 助手已啟動".into()),
         "error" => Some("AI 助手暫時無法使用".into()),
         _ => None,
@@ -535,5 +832,197 @@ async fn clear_saved_approvals(app: &App, base: &str, password: &str) {
                 .await;
             log::info!("removed saved approval {id}: {:?}", r.map(|x| x.status()));
         }
+    }
+}
+
+// ------------------------------------------------------------------ (3.5.0) DeepSeek Harness helpers
+
+/// `%LOCALAPPDATA%\AfterSale\dsh\…` (spec 3.5.0 §3.2).
+#[derive(Debug, Clone)]
+struct DshDirs {
+    root: PathBuf,
+    /// `DSH_HOME`: kept between connections (session history); the items in `dshrun::HOME_CLEAN_*` are deleted at
+    /// every start and stop.
+    home: PathBuf,
+    /// `DSH_AGENTS_HOME` (always empty).
+    agents: PathBuf,
+    /// `workspace-controller.documentsDirectory` (the session workspace lies below it, kept).
+    docs: PathBuf,
+    /// `TEMP` / `TMP` (emptied at stop; the stress WorkRoot is `tmp\AfterSaleStress`).
+    tmp: PathBuf,
+    /// Process cwd (empty).
+    work: PathBuf,
+    /// `NARB_NATIVE_CACHE_DIR`.
+    narb: PathBuf,
+}
+
+impl DshDirs {
+    fn new(root: &Path) -> DshDirs {
+        DshDirs {
+            root: root.to_path_buf(),
+            home: root.join("home"),
+            agents: root.join("agents"),
+            docs: root.join("docs"),
+            tmp: root.join("tmp"),
+            work: root.join("work"),
+            narb: root.join("narb"),
+        }
+    }
+
+    fn workspace(&self) -> PathBuf {
+        self.docs.join(dshcfg::WORKSPACE_REL)
+    }
+
+    /// Before a start: folders exist, leftovers of an earlier run are gone, the new connection folder exists.
+    fn prepare(&self, conn: &Path) -> Result<(), String> {
+        remove_conn_dirs(&self.root);
+        clean_home(&self.home);
+        empty_dir(&self.work);
+        empty_dir(&self.agents);
+        for d in [&self.home, &self.agents, &self.docs, &self.tmp, &self.work, &self.narb, &self.workspace(), &conn.to_path_buf()] {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        Ok(())
+    }
+}
+
+fn remove_conn_dirs(root: &Path) -> usize {
+    let mut n = 0;
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with("conn-") {
+                remove_dir_retry(&e.path());
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Deletes what may hold secrets or UI-made settings (spec 3.5.0 §3.2); session history stays.
+fn clean_home(home: &Path) {
+    for f in dshrun::HOME_CLEAN_FILES {
+        let _ = std::fs::remove_file(home.join(f));
+    }
+    for d in dshrun::HOME_CLEAN_DIRS {
+        remove_dir_retry(&home.join(d));
+    }
+    if let Ok(rd) = std::fs::read_dir(home.join("storages")) {
+        for e in rd.flatten() {
+            if dshrun::is_cua_permissions_file(&e.file_name().to_string_lossy()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// Removes everything inside `dir` (the folder itself stays).
+fn empty_dir(dir: &Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                remove_dir_retry(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// (3.5.0) DSH cleanup (spec §3.6) after the Job is closed, and at program start for leftovers of a crash:
+/// `conn-*`, the secret/UI items of `home\`, `tmp\` and `work\` emptied, `.ptc-repl-*.js` in the workspace, and
+/// Computer Use's `dsh-cua-windows.log` next to the helper exe(s) in our component folders.
+pub fn cleanup_dsh(app: &App) {
+    let dirs = DshDirs::new(&app.paths.dsh);
+    let conns = remove_conn_dirs(&dirs.root);
+    clean_home(&dirs.home);
+    empty_dir(&dirs.tmp);
+    empty_dir(&dirs.work);
+    if let Ok(rd) = std::fs::read_dir(dirs.workspace()) {
+        for e in rd.flatten() {
+            if dshrun::is_ptc_repl_file(&e.file_name().to_string_lossy()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let mut logs = 0;
+    if let Ok(rd) = std::fs::read_dir(app.paths.components.join("dsh")) {
+        for e in rd.flatten() {
+            for arch in ["win-x64", "win-arm64"] {
+                let f = e.path().join(r"app\node_modules\@deepseek-ai\dsh-cua-windows\native\bin").join(arch).join("dsh-cua-windows.log");
+                if f.is_file() && std::fs::remove_file(&f).is_ok() {
+                    logs += 1;
+                }
+            }
+        }
+    }
+    let left = [".credentials.yaml"].iter().filter(|f| dirs.home.join(f).exists()).count()
+        + std::fs::read_dir(&dirs.tmp).map(|r| r.count()).unwrap_or(0);
+    log::info!("dsh cleanup: {conns} conn dir(s), {logs} CU log(s) removed; leftovers {left}");
+}
+
+/// Logs in to DSH on `127.0.0.1:<dsh_port>` with the startup token as `127.0.0.1:<host_port>` (raw HTTP/1.1: the
+/// `Host` header must be exactly that and the 303 must not be followed).
+async fn dsh_login(dsh_port: u16, token: &str, host_port: u16) -> Result<LoginCookie, String> {
+    let fut = async {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", dsh_port)).await.map_err(|e| format!("DSH 無法連線：{e}"))?;
+        s.write_all(dshrun::login_request(token, host_port).as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut buf = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = s.read(&mut chunk).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
+                break;
+            }
+        }
+        dshrun::parse_login_response(&buf)
+    };
+    tokio::time::timeout(Duration::from_secs(5), fut).await.map_err(|_| "DSH 登入逾時".to_string())?
+}
+
+/// One unary RPC call to DSH as ourselves (`POST /api/<method>`, cookie for `127.0.0.1:<port>`); `result.value`.
+async fn dsh_rpc(app: &App, port: u16, cookie: &str, method: &str, args: Value) -> Result<Value, String> {
+    let resp = app
+        .local_http
+        .post(format!("http://127.0.0.1:{port}/api/{method}"))
+        .header("cookie", cookie)
+        .header("content-type", "application/json")
+        .body(dshrun::rpc_body(method, args))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body = resp.bytes().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("DSH {method}: HTTP {status}"));
+    }
+    let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    dshrun::rpc_value(&v).cloned()
+}
+
+/// `session/cancel` for every running DSH session, at most 3 s in total (spec 3.5.0 §3.4).
+async fn cancel_dsh_sessions(app: &App, info: &RunInfo) {
+    let Some(d) = &info.dsh else { return };
+    let port = info.port;
+    let cookie = d.cookie.clone();
+    let work = async {
+        let list = dsh_rpc(app, port, &cookie, "session/list", json!({ "_request": {} })).await?;
+        let ids = dshrun::running_session_ids(&list);
+        for id in &ids {
+            let r = dsh_rpc(app, port, &cookie, "session/cancel", json!({ "request": { "sessionId": id } })).await;
+            log::info!("dsh cancel {id}: {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.err()) });
+        }
+        Ok::<usize, String>(ids.len())
+    };
+    match tokio::time::timeout(Duration::from_secs(3), work).await {
+        Ok(Ok(n)) => log::info!("dsh: {n} running session(s) cancelled"),
+        Ok(Err(e)) => log::warn!("dsh session cancel: {e}"),
+        Err(_) => log::warn!("dsh session cancel: timed out after 3 s"),
     }
 }

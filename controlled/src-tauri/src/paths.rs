@@ -14,6 +14,8 @@ pub struct Paths {
     pub downloads: PathBuf,
     /// OpenCode runtime dirs (`data`, `cache`, `state`, `xdgcfg`, `tmp`, `work`, `conn-*`).
     pub oc: PathBuf,
+    /// (3.5.0) DeepSeek Harness runtime dirs (`home`, `agents`, `docs`, `tmp`, `work`, `narb`, `conn-*`; spec 3.5.0 §3.2).
+    pub dsh: PathBuf,
     pub webview: PathBuf,
     pub state_file: PathBuf,
     /// `%APPDATA%\AfterSaleRD\config` — our RustDesk's own config. A RustDesk the customer may have
@@ -50,6 +52,7 @@ impl Paths {
             components: root.join("components"),
             downloads: root.join("downloads"),
             oc: root.join("oc"),
+            dsh: root.join("dsh"),
             webview: root.join("webview"),
             state_file: root.join("state.dat"),
             rd_config: roaming.join("AfterSaleRD").join("config"),

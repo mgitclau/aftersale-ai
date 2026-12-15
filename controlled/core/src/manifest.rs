@@ -111,6 +111,58 @@ fn lenient_stress<'de, D: Deserializer<'de>>(d: D) -> Result<Option<StressTools>
     Ok(serde_json::from_value(v).ok())
 }
 
+/// (3.5.0) One pinned DeepSeek Harness bundle (`dsh.versions.<version>`): our own zip of Node + `npm ci` of
+/// `@deepseek-ai/dsh` (release `dsh-v<version>-<bundle>` of this repo).
+#[derive(Debug, Clone, Deserialize)]
+pub struct DshVersion {
+    /// Bundle build of that DSH version, e.g. `as1`.
+    #[serde(default)]
+    pub bundle: String,
+    /// Node version inside the bundle, e.g. `24.24.0`.
+    #[serde(default)]
+    pub node: String,
+    pub x64: Asset,
+    pub arm64: Asset,
+}
+
+impl DshVersion {
+    pub fn get(&self, arch: Arch) -> &Asset {
+        match arch {
+            Arch::X64 => &self.x64,
+            Arch::Arm64 => &self.arm64,
+        }
+    }
+}
+
+/// (3.5.0) `dsh` entry: `{ "default": "0.3.0-rc.2", "versions": { "0.3.0-rc.2": DshVersion } }`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Dsh {
+    pub default: String,
+    pub versions: BTreeMap<String, DshVersion>,
+}
+
+/// A malformed or missing `dsh` entry must never break the manifest (it only makes DSH unavailable; OpenCode
+/// keeps working). Versions that do not parse are dropped one by one; a default that is not listed → no entry.
+fn lenient_dsh<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Dsh>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let default = match v.get("default").and_then(|x| x.as_str()) {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => return Ok(None),
+    };
+    let mut versions = BTreeMap::new();
+    if let Some(obj) = v.get("versions").and_then(|x| x.as_object()) {
+        for (k, val) in obj {
+            if let Ok(dv) = serde_json::from_value::<DshVersion>(val.clone()) {
+                versions.insert(k.clone(), dv);
+            }
+        }
+    }
+    if !versions.contains_key(&default) {
+        return Ok(None);
+    }
+    Ok(Some(Dsh { default, versions }))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenCode {
     pub default: String,
@@ -140,6 +192,10 @@ pub struct Manifest {
     /// says the release is not available yet.
     #[serde(rename = "stressTools", default, deserialize_with = "lenient_stress")]
     pub stress_tools: Option<StressTools>,
+    /// (3.5.0) DeepSeek Harness bundles; `None` when absent or not parseable (DSH unavailable, OpenCode unaffected).
+    /// Placeholder values (sha256 `TBD`) parse; [`Asset::is_pinned`] then says the release is not available yet.
+    #[serde(default, deserialize_with = "lenient_dsh")]
+    pub dsh: Option<Dsh>,
 }
 
 impl Manifest {
@@ -150,6 +206,24 @@ impl Manifest {
     /// Asset for an OpenCode version on this arch, if the version is in the manifest.
     pub fn opencode_asset(&self, version: &str, arch: Arch) -> Option<&Asset> {
         self.opencode.versions.get(version).map(|v| v.get(arch))
+    }
+
+    /// (3.5.0) Asset of a DSH version on this arch, if the version is in the manifest (pinned or not).
+    pub fn dsh_asset(&self, version: &str, arch: Arch) -> Option<&Asset> {
+        self.dsh.as_ref()?.versions.get(version).map(|v| v.get(arch))
+    }
+
+    /// (3.5.0) Default DSH version, if the manifest has a usable `dsh` entry.
+    pub fn dsh_default(&self) -> Option<&str> {
+        self.dsh.as_ref().map(|d| d.default.as_str())
+    }
+
+    /// (3.5.0) Is `version` an installable version of that agent (listed in the manifest)?
+    pub fn agent_version_known(&self, kind: crate::agentcfg::AgentKind, version: &str, arch: Arch) -> bool {
+        match kind {
+            crate::agentcfg::AgentKind::Opencode => self.opencode_asset(version, arch).is_some(),
+            crate::agentcfg::AgentKind::Dsh => self.dsh_asset(version, arch).is_some(),
+        }
     }
 }
 
@@ -196,5 +270,60 @@ mod tests {
         assert!(serde_json::from_value::<Manifest>(v).unwrap().stress_tools.is_none());
         assert_eq!(Arch::from_name("ARM64"), Arch::Arm64);
         assert_eq!(Arch::from_name("x64"), Arch::X64);
+    }
+
+    #[test]
+    fn builtin_dsh_entry() {
+        let m = Manifest::builtin();
+        let d = m.dsh.as_ref().expect("dsh entry");
+        assert_eq!(m.dsh_default(), Some(d.default.as_str()));
+        let v = &d.versions[&d.default];
+        assert!(!v.bundle.is_empty() && !v.node.is_empty());
+        let base = format!("https://github.com/mgitclau/aftersale-ai/releases/download/dsh-v{}-{}/", d.default, v.bundle);
+        assert_eq!(v.get(Arch::X64).url, format!("{base}aftersale-dsh-{}-{}-x64.zip", d.default, v.bundle));
+        assert_eq!(v.get(Arch::Arm64).url, format!("{base}aftersale-dsh-{}-{}-arm64.zip", d.default, v.bundle));
+        assert!(m.dsh_asset(&d.default, Arch::Arm64).is_some());
+        assert!(m.dsh_asset("0.0.0", Arch::X64).is_none());
+        use crate::agentcfg::AgentKind;
+        assert!(m.agent_version_known(AgentKind::Dsh, &d.default, Arch::X64));
+        assert!(!m.agent_version_known(AgentKind::Opencode, &d.default, Arch::X64), "versions are per agent");
+        assert!(m.agent_version_known(AgentKind::Opencode, &m.opencode.default, Arch::X64));
+        assert!(!m.agent_version_known(AgentKind::Dsh, &m.opencode.default, Arch::X64));
+    }
+
+    #[test]
+    fn dsh_entry_is_optional_and_lenient() {
+        let base: serde_json::Value = serde_json::from_str(MANIFEST_JSON).unwrap();
+        let asset = serde_json::json!({ "url": "https://x/a.zip", "sha256": "TBD", "size": 0 });
+        let pinned = serde_json::json!({ "url": "https://x/a.zip", "sha256": "ab".repeat(32), "size": 5 });
+        let with = |dsh: serde_json::Value| {
+            let mut v = base.clone();
+            v["dsh"] = dsh;
+            serde_json::from_value::<Manifest>(v).expect("a broken dsh entry never breaks the manifest")
+        };
+        // placeholder parses, but is not pinned (→ "DSH 尚未發佈")
+        let m = with(serde_json::json!({ "default": "1.0", "versions": { "1.0": { "bundle": "as1", "node": "24", "x64": asset, "arm64": asset } } }));
+        assert!(!m.dsh_asset("1.0", Arch::X64).unwrap().is_pinned());
+        let m = with(serde_json::json!({ "default": "1.0", "versions": { "1.0": { "x64": pinned, "arm64": pinned } } }));
+        assert!(m.dsh_asset("1.0", Arch::Arm64).unwrap().is_pinned(), "bundle/node are optional");
+        // broken shapes → no DSH, OpenCode still there
+        for bad in [
+            serde_json::json!("x"),
+            serde_json::json!({}),
+            serde_json::json!({ "default": "1.0" }),
+            serde_json::json!({ "default": "1.0", "versions": { "1.0": { "x64": asset } } }),
+            serde_json::json!({ "default": "2.0", "versions": { "1.0": { "x64": asset, "arm64": asset } } }),
+            serde_json::json!({ "default": 3, "versions": [] }),
+        ] {
+            let m = with(bad.clone());
+            assert!(m.dsh.is_none(), "{bad}");
+            assert!(m.opencode_asset(&m.opencode.default, Arch::X64).is_some());
+        }
+        // one bad version is dropped, the good default stays
+        let m = with(serde_json::json!({ "default": "1.0", "versions": { "1.0": { "x64": pinned, "arm64": pinned }, "0.9": { "x64": 1 } } }));
+        assert_eq!(m.dsh.as_ref().unwrap().versions.len(), 1);
+        let mut v = base.clone();
+        v.as_object_mut().unwrap().remove("dsh");
+        assert!(serde_json::from_value::<Manifest>(v).unwrap().dsh.is_none());
     }
 }

@@ -235,7 +235,8 @@ fn run(paths: Paths, admin: bool) {
     });
 }
 
-/// Removes per-connection OpenCode config dirs left behind by a crash.
+/// Removes per-connection OpenCode config dirs left behind by a crash; (3.5.0) and DSH's leftovers (`conn-*`,
+/// secrets in its home, its TEMP, the Computer Use log; spec 3.5.0 §3.6).
 fn cleanup_stale_connection_dirs(app: &App) {
     if let Ok(rd) = std::fs::read_dir(&app.paths.oc) {
         for e in rd.flatten() {
@@ -244,6 +245,7 @@ fn cleanup_stale_connection_dirs(app: &App) {
             }
         }
     }
+    agent::cleanup_dsh(app);
 }
 
 /// Stops the agent (deleting the per-connection config and the API key) and RustDesk.

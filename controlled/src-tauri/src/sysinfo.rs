@@ -70,6 +70,8 @@ pub struct SystemSnapshot {
     pub memory: MemInfo,
     pub disks: Vec<DiskInfo>,
     pub uptime_sec: u64,
+    /// (3.5.0) Windows Graphics Capture service, needed by DSH's Computer Use: `ok` | `disabled` | `unknown`.
+    pub capture_service: &'static str,
 }
 
 pub fn spawn(target: Arc<Mutex<Option<SystemSnapshot>>>) {
@@ -166,6 +168,7 @@ struct Sampler {
     pdh: Option<Pdh>,
     adapters: Vec<Adapter>,
     adapters_age: u32,
+    capture_service: &'static str,
 }
 
 #[derive(Clone)]
@@ -186,6 +189,7 @@ impl Sampler {
             pdh: Pdh::new(&[GPU_ENGINE, THERMAL_HP, THERMAL]),
             adapters: gpu_adapters(),
             adapters_age: 0,
+            capture_service: capture_service(),
         }
     }
 
@@ -196,6 +200,7 @@ impl Sampler {
         self.adapters_age += 1;
         if self.adapters_age >= 12 {
             self.adapters = gpu_adapters();
+            self.capture_service = capture_service();
             self.adapters_age = 0;
         }
         SystemSnapshot {
@@ -207,6 +212,7 @@ impl Sampler {
             memory: memory(),
             disks: disks(),
             uptime_sec: unsafe { GetTickCount64() } / 1000,
+            capture_service: self.capture_service,
         }
     }
 
@@ -287,6 +293,20 @@ impl Sampler {
             })
             .collect()
     }
+}
+
+/// (3.5.0) `Start` of `HKLM\SYSTEM\CurrentControlSet\Services\CaptureService` and of every per-user
+/// `CaptureService_*` instance (spec 3.5.0 §1.4). Refreshed every minute with the GPU list.
+fn capture_service() -> &'static str {
+    const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
+    let template = win::reg_dword(&format!(r"{SERVICES}\CaptureService"), "Start");
+    let instances: Option<Vec<Option<u32>>> = win::reg_subkeys(SERVICES).map(|keys| {
+        keys.iter()
+            .filter(|k| k.len() > 15 && k.get(..15).is_some_and(|p| p.eq_ignore_ascii_case("CaptureService_")))
+            .map(|k| win::reg_dword(&format!(r"{SERVICES}\{k}"), "Start"))
+            .collect()
+    });
+    aftersale_core::dshrun::capture_service_state(template, instances.as_deref())
 }
 
 fn zero_ft() -> FILETIME {

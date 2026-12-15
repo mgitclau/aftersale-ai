@@ -1,4 +1,5 @@
-//! `AgentConfig` (contract §3) → OpenCode 2.4.3 V2 configuration + `AGENTS.md`.
+//! `AgentConfig` (contract §3) → OpenCode 2.4.3 V2 configuration + `AGENTS.md`; (3.5.0) the DSH variant of the
+//! system rules (`dsh_persona`, DSH's own config lives in `dshcfg`).
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -39,6 +40,43 @@ pub struct ModelConfig {
     /// `compatibility.reasoningField` (OpenCode then sends it back on every earlier assistant message).
     #[serde(default)]
     pub reasoning_field: Option<String>,
+    /// (3.5.0) DSH only: pi-ai `compat.thinkingFormat` (e.g. `deepseek`, `zai`). OpenCode ignores it.
+    #[serde(default)]
+    pub thinking_format: Option<String>,
+}
+
+/// (3.5.0) Which agent the controlled side runs. Each is a fixed pair: OpenCode + Windows-MCP, or DeepSeek Harness
+/// with its own Computer Use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentKind {
+    Opencode,
+    Dsh,
+}
+
+impl AgentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentKind::Opencode => "opencode",
+            AgentKind::Dsh => "dsh",
+        }
+    }
+    /// Name shown to people (status texts).
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentKind::Opencode => "OpenCode",
+            AgentKind::Dsh => "DSH",
+        }
+    }
+    /// `"opencode"` / `"dsh"` (case-insensitive, trimmed); anything else = `None` (the caller falls back to
+    /// OpenCode, the 3.4.0 behaviour).
+    pub fn parse(s: &str) -> Option<AgentKind> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "opencode" => Some(AgentKind::Opencode),
+            "dsh" => Some(AgentKind::Dsh),
+            _ => None,
+        }
+    }
 }
 
 /// Token counts: any JSON number ≥ 1 (rounded); null, 0 or negative = not given.
@@ -56,6 +94,11 @@ impl ModelConfig {
     /// The reasoning field to configure, if one was given (blank = none).
     pub fn reasoning_field(&self) -> Option<&str> {
         self.reasoning_field.as_deref().map(str::trim).filter(|f| !f.is_empty())
+    }
+
+    /// (3.5.0) The thinking format to configure for DSH, if one was given (blank = none).
+    pub fn thinking_format(&self) -> Option<&str> {
+        self.thinking_format.as_deref().map(str::trim).filter(|f| !f.is_empty())
     }
 }
 
@@ -114,6 +157,9 @@ pub struct AgentConfig {
     /// (3.4.0)
     #[serde(default)]
     pub tools: Option<ToolsConfig>,
+    /// (3.5.0) Agent to run; absent = OpenCode (3.4.0 controllers). `targetVersion` is a version of this agent.
+    #[serde(default)]
+    pub agent: Option<AgentKind>,
 }
 
 fn default_action() -> DefaultAction {
@@ -154,6 +200,12 @@ impl AgentConfig {
                 return Err("模型相容設定（reasoningField）不正確".into());
             }
         }
+        if let Some(f) = self.model.thinking_format() {
+            let ok = f.len() <= 64 && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if !ok {
+                return Err("模型相容設定（thinkingFormat）不正確".into());
+            }
+        }
         if let Some(d) = self.hwinfo_dir() {
             if d.chars().count() > 260 || d.contains(char::is_control) {
                 return Err("HWiNFO 位置不正確".into());
@@ -172,6 +224,11 @@ impl AgentConfig {
             }
         }
         Ok(())
+    }
+
+    /// (3.5.0) The agent this config is for (absent = OpenCode).
+    pub fn kind(&self) -> AgentKind {
+        self.agent.unwrap_or(AgentKind::Opencode)
     }
 
     /// HWiNFO folder as the staff set it (unexpanded), if any.
@@ -409,7 +466,24 @@ fn join(dir: &str, name: &str) -> String {
 /// `AGENTS.md`: our system rules first, then the staff-editable rules from the controller.
 /// (3.4.0) Short sections: 基本, Shell 命令, 畫面, 工作方法, HWiNFO, 壓力測試.
 pub fn agents_md(cfg: &AgentConfig, env: &RulesEnv) -> String {
-    let p = UTF8_PREFIX;
+    rules_text(cfg, env, AgentKind::Opencode)
+}
+
+/// Header of the staff rules below our system rules (counted in the 120-line budget).
+pub const STAFF_RULES_HEADER: &str = "# 客服規則（由控制端下發）";
+
+/// (3.5.0) DSH: the same rules for the preset's `persona.prefix` (system prompt; `$DSH_HOME\AGENTS.md` is not
+/// written). Differences to OpenCode (spec 3.5.0 §3.5): no UTF-8 prefix rules (DSH adds the prefix itself), DSH's
+/// texts for refused commands, Computer Use (`cua_run_code`) instead of Windows-MCP, and the WorkRoot under DSH's
+/// `TEMP` (`env.temp_dir`; DSH gives each shell a private TEMP subfolder, so it must be explicit).
+pub fn dsh_persona(cfg: &AgentConfig, env: &RulesEnv) -> String {
+    rules_text(cfg, env, AgentKind::Dsh)
+}
+
+fn rules_text(cfg: &AgentConfig, env: &RulesEnv, kind: AgentKind) -> String {
+    let dsh = kind == AgentKind::Dsh;
+    // In front of every example command ("" for DSH, which adds the UTF-8 prefix itself).
+    let p = if dsh { String::new() } else { format!("{UTF8_PREFIX} ") };
     let mut s = String::new();
     let mut line = |t: &str| {
         s.push_str(t);
@@ -421,20 +495,37 @@ pub fn agents_md(cfg: &AgentConfig, env: &RulesEnv) -> String {
     line("- 你在客戶的 Windows 電腦上工作，由售後客服遠端指揮。一律用繁體中文回答客服。");
     line("- 不要自行重新開機、關機、登出或中斷網路；需要時先向客服說明並等候確認。");
     line("- 不要嘗試讀取、顯示或外傳環境變數中的金鑰與密碼。");
-    line("- 命令被拒絕（Permission denied 或 Blocked by configuration policy）時，不要換別的寫法繞過，向客服說明原因並等待指示。");
+    if dsh {
+        line("- 命令被拒絕（出現 `Blocked by AfterSale policy` 或 `the user rejected tool`）時，不要換別的寫法繞過，向客服說明原因並等待指示。");
+    } else {
+        line("- 命令被拒絕（Permission denied 或 Blocked by configuration policy）時，不要換別的寫法繞過，向客服說明原因並等待指示。");
+    }
     line("");
     line("## Shell 命令");
     line("- Shell 是 Windows PowerShell 5.1（不是 bash、不是 cmd），請用 PowerShell 語法。");
-    line(&format!(
-        "- 每一條 shell 命令都必須以 `{p}` 開頭（中文 Windows 的 PowerShell 預設不是 UTF-8 輸出，不加會亂碼）。例如：`{p} Get-ChildItem C:\\`"
-    ));
-    line("- 如果命令輸出出現 `?`、`�` 或亂碼，表示你忘了加上面的前綴：加上前綴重新執行。絕對不要猜測或捏造輸出、錯誤訊息或檢查結果。");
+    if dsh {
+        line("- 絕對不要猜測或捏造輸出、錯誤訊息或檢查結果。");
+    } else {
+        line(&format!(
+            "- 每一條 shell 命令都必須以 `{UTF8_PREFIX}` 開頭（中文 Windows 的 PowerShell 預設不是 UTF-8 輸出，不加會亂碼）。例如：`{p}Get-ChildItem C:\\`"
+        ));
+        line("- 如果命令輸出出現 `?`、`�` 或亂碼，表示你忘了加上面的前綴：加上前綴重新執行。絕對不要猜測或捏造輸出、錯誤訊息或檢查結果。");
+    }
     if env.admin {
         line("- 被控端程式以系統管理員權限執行，你的命令也有管理員權限：修改系統前務必先說明影響。");
     } else {
         line("- 你沒有管理員權限：需要管理員權限的操作（例如修改系統服務、HKLM 登錄、系統檔、建立還原點）會失敗。請改用不需管理員權限的方法，做不到時直接告訴客服。");
     }
-    if env.with_mcp || !cfg.model.vision {
+    if dsh {
+        line("");
+        line("## 畫面");
+        line("- 先用命令；命令做不到時，才用 `cua_run_code`（Computer Use）操作畫面。");
+        line("- 第一次操作某個應用程式時，客服必須在 Agent 介面按「允許」。被拒絕就不要再試那個應用程式：改用命令，或請客服在遠端畫面上自己操作。");
+        line("- 遇到 UAC 提示、鎖定畫面（`SESSION_LOCKED`）或任何 Computer Use 錯誤時，不要重試，請客服在遠端畫面上自己操作。");
+        if !cfg.model.vision {
+            line("- 你使用的模型只能讀文字、看不到圖片：用輔助功能樹（accessibility tree）讀取介面文字再操作，不要截圖，也不要要求截圖。");
+        }
+    } else if env.with_mcp || !cfg.model.vision {
         line("");
         line("## 畫面");
         if env.with_mcp {
@@ -465,7 +556,7 @@ pub fn agents_md(cfg: &AgentConfig, env: &RulesEnv) -> String {
     if env.admin {
         line("- 只能用 `Start-Process` 啟動（用 `& exe` 或直接執行會失敗），而且一定要加 `-max_time=<秒>`：啟動後無法提前停止，到時間會自己結束。例如記錄 60 秒：");
         line(&format!(
-            "  `{p} Start-Process {} -ArgumentList {}`",
+            "  `{p}Start-Process {} -ArgumentList {}`",
             ps_quote(&hw_exe),
             ps_quote(&format!("-l\"{csv}\" -poll_rate=2000 -log_format=1 -max_time=60"))
         ));
@@ -488,7 +579,7 @@ pub fn agents_md(cfg: &AgentConfig, env: &RulesEnv) -> String {
     line("  2. 告訴客服測試項目、時間和影響（電腦會變慢、風扇變大聲；SSD 測試會寫入大量資料，並暫時佔用最多 4 GB 空間），等客服確認後才開始。");
     line("- 啟動：只執行一次下面的命令，用背景執行（background），timeout 設成（秒數 + 300）× 1000 毫秒，例如 600 秒 → 900000：");
     line(&format!(
-        "  `{p} powershell.exe -NoProfile -ExecutionPolicy Bypass -File {} -Seconds 600 -Tests cpu,ram,ssd -HwinfoDir {} -WorkRoot {}`",
+        "  `{p}powershell.exe -NoProfile -ExecutionPolicy Bypass -File {} -Seconds 600 -Tests cpu,ram,ssd -HwinfoDir {} -WorkRoot {}`",
         ps_quote(&script),
         ps_quote(env.hwinfo_dir.trim_end_matches('\\')),
         ps_quote(&wr)
@@ -498,7 +589,7 @@ pub fn agents_md(cfg: &AgentConfig, env: &RulesEnv) -> String {
         "- 等待：啟動後告訴客服預計多久完成，然後結束這一輪回覆。不要輪詢，完成時系統會自動通知你。客服問進度時，才讀一次 `{}`。",
         join(&wr, "progress.json")
     ));
-    line(&format!("- 提前停止：`{p} New-Item -ItemType File -Force {}`（2 秒內停止）。", ps_quote(&join(&wr, "STOP"))));
+    line(&format!("- 提前停止：`{p}New-Item -ItemType File -Force {}`（2 秒內停止）。", ps_quote(&join(&wr, "STOP"))));
     line(&format!(
         "- 結果：腳本最後輸出一個 JSON（也存在 `{}`）。依序寫出每一項的結果（PASS 通過、FAIL 失敗、INCOMPLETE 未完成、SKIPPED 未測，附錯誤數）、最高溫度、有沒有降頻、WHEA 硬體錯誤有沒有增加、SMART 前後變化，最後給結論。任何一項 FAIL 會讓全部測試提前結束，提前結束時說明原因（abortReason）；`sensors` 為 false 時說明這次沒有溫度資料。",
         join(&wr, "result.json")
@@ -507,7 +598,7 @@ pub fn agents_md(cfg: &AgentConfig, env: &RulesEnv) -> String {
 
     let rules = cfg.rules.trim();
     if !rules.is_empty() {
-        s.push_str("\n# 客服規則（由控制端下發）\n\n");
+        s.push_str(&format!("\n{STAFF_RULES_HEADER}\n\n"));
         s.push_str(rules);
         s.push('\n');
     }
@@ -876,6 +967,112 @@ mod tests {
         assert_eq!(zero.model.reasoning_field(), None);
         assert_eq!(zero.hwinfo_dir(), None);
         assert!(opencode_config(&zero, &paths(false))["providers"]["support"]["models"]["main"].get("limit").is_none());
+    }
+
+    fn dsh_env(admin: bool) -> RulesEnv {
+        RulesEnv {
+            admin,
+            with_mcp: false,
+            hwinfo_dir: r"C:\Users\O'Neil\AppData\Local\AfterSale\tools\HWiNFO".into(),
+            hwinfo_exe: "HWiNFO64.exe".into(),
+            stress_dir: r"C:\Users\O'Neil\AppData\Local\AfterSale\components\stress\2-x64".into(),
+            temp_dir: r"C:\Users\O'Neil\AppData\Local\AfterSale\dsh\tmp".into(),
+        }
+    }
+
+    #[test]
+    fn agent_kind_and_thinking_format() {
+        // absent = OpenCode (3.4.0 controllers)
+        assert_eq!(sample(false).kind(), AgentKind::Opencode);
+        let c: AgentConfig = serde_json::from_value(json!({
+            "agent": "dsh",
+            "model": { "format": "openai", "baseUrl": "https://api.deepseek.com", "apiKey": "k", "model": "m", "thinkingFormat": "deepseek" },
+            "targetVersion": "0.3.0-rc.2"
+        }))
+        .unwrap();
+        assert_eq!(c.kind(), AgentKind::Dsh);
+        assert_eq!(c.model.thinking_format(), Some("deepseek"));
+        assert!(c.validate().is_ok());
+        assert!(serde_json::from_value::<AgentConfig>(json!({
+            "agent": "claude", "model": { "format": "openai", "baseUrl": "https://x.example", "apiKey": "k", "model": "m" }
+        }))
+        .is_err(), "unknown agent → invalid_json");
+        let mut c2 = c.clone();
+        for ok in ["zai", "chat-template", "a_b-9", " deepseek ", ""] {
+            c2.model.thinking_format = Some(ok.into());
+            assert!(c2.validate().is_ok(), "{ok}");
+        }
+        c2.model.thinking_format = None;
+        assert!(c2.validate().is_ok());
+        for bad in ["deep seek", "x;y", "中文", "a.b", &"x".repeat(65)] {
+            c2.model.thinking_format = Some(bad.to_string());
+            assert!(c2.validate().is_err(), "{bad}");
+        }
+        assert_eq!(AgentKind::parse(" DSH "), Some(AgentKind::Dsh));
+        assert_eq!(AgentKind::parse("opencode"), Some(AgentKind::Opencode));
+        assert_eq!(AgentKind::parse("x"), None);
+        assert_eq!(serde_json::to_value(AgentKind::Dsh).unwrap(), json!("dsh"));
+        // OpenCode ignores thinkingFormat
+        let mut oc = sample(false);
+        oc.model.thinking_format = Some("deepseek".into());
+        assert!(!opencode_config(&oc, &paths(true)).to_string().contains("thinking"));
+    }
+
+    #[test]
+    fn dsh_rules_differ_from_opencode_as_specified() {
+        let c = sample(false);
+        let md = dsh_persona(&c, &dsh_env(true));
+        let sys = system_part(&md);
+        for h in ["## 基本", "## Shell 命令", "## 畫面", "## 工作方法", "## HWiNFO", "## 壓力測試"] {
+            assert!(sys.contains(h), "missing {h}");
+        }
+        // no UTF-8 prefix anywhere, no "garbled output → re-run" rule; the "never guess" sentence stays
+        assert!(!md.contains(UTF8_PREFIX));
+        assert!(!md.contains("亂碼"));
+        assert!(md.contains("絕對不要猜測或捏造輸出、錯誤訊息或檢查結果。"));
+        // DSH's texts for refused commands
+        assert!(md.contains("`Blocked by AfterSale policy`") && md.contains("`the user rejected tool`"));
+        assert!(!md.contains("Blocked by configuration policy"));
+        // Computer Use instead of Windows-MCP
+        assert!(md.contains("`cua_run_code`") && md.contains("「允許」") && md.contains("`SESSION_LOCKED`") && md.contains("UAC"));
+        assert!(!md.contains("windows-mcp") && !md.contains("Snapshot"));
+        assert!(md.contains("看不到圖片") && md.contains("輔助功能樹") && md.contains("不要要求截圖"));
+        assert!(!dsh_persona(&sample(true), &dsh_env(true)).contains("看不到圖片"), "vision model: no text-only note");
+        // examples without prefix, WorkRoot under DSH's TEMP
+        let cmd = "`powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\\Users\\O''Neil\\AppData\\Local\\AfterSale\\components\\stress\\2-x64\\stress-run.ps1' -Seconds 600 -Tests cpu,ram,ssd -HwinfoDir 'C:\\Users\\O''Neil\\AppData\\Local\\AfterSale\\tools\\HWiNFO' -WorkRoot 'C:\\Users\\O''Neil\\AppData\\Local\\AfterSale\\dsh\\tmp\\AfterSaleStress'`";
+        assert!(md.contains(cmd), "exact command line:\n{md}");
+        assert!(md.contains("`Start-Process 'C:\\Users\\O''Neil\\AppData\\Local\\AfterSale\\tools\\HWiNFO\\HWiNFO64.exe' -ArgumentList '-l\"C:\\Users\\O''Neil\\AppData\\Local\\AfterSale\\dsh\\tmp\\hwinfo-1.csv\""));
+        assert!(md.contains("提前停止：`New-Item -ItemType File -Force 'C:\\Users\\O''Neil\\AppData\\Local\\AfterSale\\dsh\\tmp\\AfterSaleStress\\STOP'`"));
+        // every other section as in 3.4.0
+        let oc = agents_md(&c, &env(true, true));
+        for t in ["先唯讀", "「已證實」「較可能」或「待驗證」", "「傳送 HWiNFO」", "不要修改 HWiNFO64.INI", "背景執行（background）", "「未實測」", "不要讀出或顯示金鑰檔 HWiNFO64_KEY.txt 的內容", "系統管理員權限執行"] {
+            assert!(oc.contains(t) && md.contains(t), "{t}");
+        }
+        assert!(dsh_persona(&c, &dsh_env(false)).contains("你沒有管理員權限"));
+        assert!(md.ends_with("先用命令，再用畫面。\n"));
+    }
+
+    #[test]
+    fn dsh_rules_length() {
+        for (vision, admin) in [(false, false), (true, true), (false, true), (true, false)] {
+            let md = dsh_persona(&sample(vision), &dsh_env(admin));
+            let n = system_part(&md).lines().count() + 1; // + the staff rules header
+            assert!(n <= 120, "{n} lines");
+        }
+        let mut c = sample(false);
+        c.rules = " ".into();
+        assert!(!dsh_persona(&c, &dsh_env(true)).contains(STAFF_RULES_HEADER));
+    }
+
+    #[test]
+    fn opencode_rules_unchanged_by_the_refactor() {
+        // 3.4.0 text, character for character (the DSH variant must not leak into OpenCode's AGENTS.md)
+        let md = agents_md(&sample(false), &env(false, true));
+        assert!(md.contains(&format!("- 每一條 shell 命令都必須以 `{UTF8_PREFIX}` 開頭（中文 Windows 的 PowerShell 預設不是 UTF-8 輸出，不加會亂碼）。例如：`{UTF8_PREFIX} Get-ChildItem C:\\`\n")));
+        assert!(md.contains("- 如果命令輸出出現 `?`、`�` 或亂碼，表示你忘了加上面的前綴：加上前綴重新執行。絕對不要猜測或捏造輸出、錯誤訊息或檢查結果。\n"));
+        assert!(md.contains("- 命令被拒絕（Permission denied 或 Blocked by configuration policy）時，不要換別的寫法繞過，向客服說明原因並等待指示。\n"));
+        assert!(!md.contains("cua_run_code") && !md.contains("AfterSale policy"));
+        assert!(md.contains("\n# 客服規則（由控制端下發）\n\n先用命令，再用畫面。\n"));
     }
 
     #[test]

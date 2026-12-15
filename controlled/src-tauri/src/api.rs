@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aftersale_core::agentcfg::AgentConfig;
+use aftersale_core::agentcfg::{AgentConfig, AgentKind};
 use aftersale_core::session::{self as sess, OpenDecision};
 use aftersale_core::util;
 use http_body_util::{BodyExt, Limited};
@@ -83,16 +83,21 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<Body> {
     match route {
         "/status" => json_resp(StatusCode::OK, &status(&app)),
         "/agent/config" => agent_config(&app, req).await,
-        "/agent/pair" => match app.agent.pair(&app).await {
-            Ok(path) => json_resp(StatusCode::OK, &json!({ "path": path })),
+        "/agent/pair" => {
+            // (3.5.0) DSH binds its login cookie to the authority the controller sees: the Host of this request.
+            let host = req.headers().get(hyper::header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string);
+            match app.agent.pair(&app, host.as_deref()).await {
+            Ok(body) => json_resp(StatusCode::OK, &body),
             Err(PairError::NotRunning(state)) => {
                 json_resp(StatusCode::CONFLICT, &json!({ "error": "agent_not_running", "state": state }))
             }
+            Err(PairError::BadHost) => err(StatusCode::BAD_REQUEST, "bad_host", Some("Host 必須是 127.0.0.1:<port>")),
             Err(PairError::Failed(m)) => {
                 log::warn!("pair failed: {m}");
                 err(StatusCode::BAD_GATEWAY, "pair_failed", Some(&m))
             }
-        },
+            }
+        }
         "/agent/stop" => {
             // On its own task: a dropped connection must not leave the agent half stopped (see close_session_detached).
             let a = app.clone();
@@ -135,6 +140,8 @@ fn info(app: &App) -> Response<Body> {
             "admin": app.admin,
             "machineName": app.machine_name,
             "sessionActive": session_active,
+            // (3.5.0) agents this program can run (absent in older versions = OpenCode only)
+            "agents": ["opencode", "dsh"],
         }),
     )
 }
@@ -146,6 +153,9 @@ struct OpenReq {
     controller_version: String,
     /// 3.2.2 controllers: random id of the installation (contract §3).
     controller_id: String,
+    /// (3.5.0) agent whose components to prefetch, and its version (absent/unknown → OpenCode + manifest default).
+    agent: String,
+    agent_version: String,
 }
 
 async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> {
@@ -198,7 +208,9 @@ async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
     log::info!("session opened by {staff:?} (controller {:?})", body.controller_version);
     crate::restore::start(app);
     crate::tools::on_session_open(app);
-    prefetch_components(app);
+    let kind = AgentKind::parse(&body.agent).unwrap_or(AgentKind::Opencode);
+    app.agent.set_prefetch_kind(Some(kind));
+    prefetch_components(app, kind, body.agent_version.trim());
     json_resp(
         StatusCode::OK,
         &json!({ "token": token, "heartbeatMs": HEARTBEAT_MS, "timeoutMs": SESSION_TIMEOUT_MS, "resumed": resumed }),
@@ -206,8 +218,38 @@ async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
 }
 
 /// Starts downloading missing components as soon as a session opens (before the model config arrives); (3.4.0) then
-/// the stress-test bundle, which never blocks the agent.
-fn prefetch_components(app: &Arc<App>) {
+/// the stress-test bundle, which never blocks the agent. (3.5.0) Only the components of the agent the controller
+/// asked for: DSH → the DSH bundle; OpenCode → OpenCode + Windows-MCP as before.
+fn prefetch_components(app: &Arc<App>, kind: AgentKind, version: &str) {
+    if kind == AgentKind::Dsh {
+        let app2 = app.clone();
+        // installed one first, like the agent start; else the requested version if the manifest has it
+        let wanted = components::installed_dsh(app)
+            .map(|x| x.0)
+            .or_else(|| app.manifest.dsh_asset(version, app.arch).map(|_| version.to_string()))
+            .or_else(|| app.manifest.dsh_default().map(str::to_string));
+        app.rt.spawn(async move {
+            if let Some(v) = wanted.filter(|_| components::installed_dsh(&app2).is_none()) {
+                let a = app2.clone();
+                let progress = move |state: &'static str, detail: String, frac: Option<f64>| {
+                    if !a.agent.has_config() && a.session_active() {
+                        a.agent.set_external(state, Some(detail), frac);
+                    }
+                };
+                let b = app2.clone();
+                let cancelled = move || !b.session_active();
+                if let Err(e) = components::ensure_dsh(&app2, &v, &progress, &cancelled).await {
+                    log::warn!("prefetch dsh: {e}");
+                }
+                app2.agent.reset_idle();
+            }
+            if app2.session_active() {
+                crate::tools::ensure_stress(&app2).await;
+            }
+        });
+        return;
+    }
+    let requested = (!version.is_empty() && app.manifest.opencode_asset(version, app.arch).is_some()).then(|| version.to_string());
     if components::installed_opencode(app).is_some() && components::installed_wmcp(app).is_some() {
         let app2 = app.clone();
         app.rt.spawn(async move { crate::tools::ensure_stress(&app2).await });
@@ -223,7 +265,7 @@ fn prefetch_components(app: &Arc<App>) {
         };
         let b = app2.clone();
         let cancelled = move || !b.session_active();
-        let version = components::installed_opencode(&app2).unwrap_or_else(|| app2.manifest.opencode.default.clone());
+        let version = components::installed_opencode(&app2).or(requested).unwrap_or_else(|| app2.manifest.opencode.default.clone());
         if let Err(e) = components::ensure_opencode(&app2, &version, &progress, &cancelled).await {
             log::warn!("prefetch opencode: {e}");
         }
@@ -245,14 +287,24 @@ async fn agent_config(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
     if let Err(m) = cfg.validate() {
         return err(StatusCode::BAD_REQUEST, "invalid_config", Some(&m));
     }
+    // (3.5.0) targetVersion is a version of the config's agent (empty = default). A manifest without a DSH entry is
+    // not an error here: the start then reports "DSH 尚未發佈".
+    let t = cfg.target_version.trim();
+    let kind = cfg.kind();
+    let check = !t.is_empty() && (kind == AgentKind::Opencode || app.manifest.dsh.is_some());
+    if check && !app.manifest.agent_version_known(kind, t, app.arch) {
+        return err(StatusCode::BAD_REQUEST, "unknown_version", Some("這個版本不在允許的清單中"));
+    }
     log::info!(
-        "agent config: format={:?} model={} vision={} context={:?} maxOutput={:?} reasoningField={:?} hwinfoDir={:?} danger={} default={:?}",
+        "agent config: agent={} target={t:?} format={:?} model={} vision={} context={:?} maxOutput={:?} reasoningField={:?} thinkingFormat={:?} hwinfoDir={:?} danger={} default={:?}",
+        kind.as_str(),
         cfg.model.format,
         cfg.model.model,
         cfg.model.vision,
         cfg.model.context,
         cfg.model.max_output,
         cfg.model.reasoning_field(),
+        cfg.model.thinking_format(),
         cfg.hwinfo_dir(),
         cfg.danger.len(),
         cfg.default_action
@@ -264,6 +316,9 @@ async fn agent_config(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
 #[derive(Deserialize)]
 struct UpdateReq {
     version: String,
+    /// (3.5.0) defaults to the stored config's agent, else OpenCode.
+    #[serde(default)]
+    agent: Option<AgentKind>,
 }
 
 async fn agent_update(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> {
@@ -272,13 +327,32 @@ async fn agent_update(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
         Err(r) => return r,
     };
     let v = body.version.trim().to_string();
-    if app.manifest.opencode_asset(&v, app.arch).is_none() {
+    let kind = body.agent.or_else(|| app.agent.config_kind()).unwrap_or(AgentKind::Opencode);
+    if !app.manifest.agent_version_known(kind, &v, app.arch) {
         return err(StatusCode::BAD_REQUEST, "unknown_version", Some("這個版本不在允許的清單中"));
     }
-    log::info!("agent update to {v}");
-    app.agent.set_pending_version(v.clone());
+    log::info!("agent update to {} {v}", kind.as_str());
+    app.agent.set_pending_version(kind, v.clone());
     if app.agent.has_config() {
-        app.agent.restart(app);
+        // only a running agent of that kind changes; otherwise the version waits for that agent's next start
+        if app.agent.config_kind() == Some(kind) {
+            app.agent.restart(app);
+        }
+    } else if kind == AgentKind::Dsh {
+        let app2 = app.clone();
+        app.rt.spawn(async move {
+            let a = app2.clone();
+            let progress = move |state: &'static str, detail: String, frac: Option<f64>| {
+                if !a.agent.has_config() {
+                    a.agent.set_external(state, Some(detail), frac);
+                }
+            };
+            let cancelled = || false;
+            if let Err(e) = components::ensure_dsh(&app2, &v, &progress, &cancelled).await {
+                log::warn!("update download: {e}");
+            }
+            app2.agent.reset_idle();
+        });
     } else {
         // Download now; the next start uses it.
         let app2 = app.clone();
@@ -303,8 +377,10 @@ pub fn status(app: &App) -> Value {
     let session = app.session.lock().unwrap().clone();
     let mut agent = app.agent.status();
     let oc = components::installed_opencode(app);
+    let dsh = components::installed_dsh(app).map(|x| x.0);
     if agent.version.is_none() {
-        agent.version = oc.clone();
+        // the installed version of the agent this tab is about (3.5.0: DSH when the config/prefetch says so)
+        agent.version = if agent.kind == Some("dsh") { dsh.clone() } else { oc.clone() };
     }
     let wm = components::installed_wmcp(app).map(|x| x.0);
     let restore = app.restore.lock().unwrap().clone();
@@ -315,7 +391,7 @@ pub fn status(app: &App) -> Value {
             "os": { "caption": "Windows", "version": "", "build": "", "arch": crate::win::native_arch() },
             "machineName": app.machine_name, "user": app.user_name,
             "cpu": { "name": "", "loadPct": 0, "tempC": null }, "gpus": [],
-            "memory": { "totalMB": 0, "usedMB": 0 }, "disks": [], "uptimeSec": 0
+            "memory": { "totalMB": 0, "usedMB": 0 }, "disks": [], "uptimeSec": 0, "captureService": "unknown"
         }),
     };
     let rd_id = app.rd.lock().unwrap().id.clone().unwrap_or_default();
@@ -326,7 +402,7 @@ pub fn status(app: &App) -> Value {
             "since": session.as_ref().map(|s| util::iso_utc(s.since_ms)),
         },
         "agent": agent,
-        "components": { "opencode": oc, "windowsMcp": wm },
+        "components": { "opencode": oc, "windowsMcp": wm, "dsh": dsh },
         "restorePoint": restore,
         "admin": app.admin,
         "system": system,

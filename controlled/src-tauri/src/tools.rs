@@ -175,10 +175,20 @@ fn stress_work_root(app: &App) -> PathBuf {
     agent_temp(app).join(ct::STRESS_WORK_DIR)
 }
 
-/// Folders whose `HWiNFO*.sys` driver files are ours: the user's `%TEMP%` and the agent's.
+/// (3.5.0) DSH's `TEMP` (agent.rs sets it; DSH gives every shell a private subfolder of it).
+fn dsh_temp(app: &App) -> PathBuf {
+    app.paths.dsh.join("tmp")
+}
+
+/// (3.5.0) `stress-run.ps1 -WorkRoot` in DSH mode (explicit in the rules, spec 3.5.0 §3.5).
+fn dsh_stress_work_root(app: &App) -> PathBuf {
+    dsh_temp(app).join(ct::STRESS_WORK_DIR)
+}
+
+/// Folders whose `HWiNFO*.sys` driver files are ours: the user's `%TEMP%` and the agents' (OpenCode, DSH).
 fn temp_dirs(app: &App) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
-    for d in [std::env::var("TEMP").ok().map(PathBuf::from), Some(agent_temp(app))].into_iter().flatten() {
+    for d in [std::env::var("TEMP").ok().map(PathBuf::from), Some(agent_temp(app)), Some(dsh_temp(app))].into_iter().flatten() {
         let s = d.display().to_string();
         if !s.is_empty() && !v.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
             v.push(s);
@@ -238,6 +248,11 @@ fn effective_dir(raw: Option<&str>) -> String {
         .or_else(|_| expand(ct::DEFAULT_HWINFO_DIR))
         .map(|d| d.replace('/', "\\").trim_end_matches('\\').to_string())
         .unwrap_or_else(|_| raw.to_string())
+}
+
+/// (3.5.0) What DSH's system rules (persona) need: like OpenCode's, with DSH's `TEMP` and no Windows-MCP.
+pub fn rules_env_dsh(app: &App, cfg: &AgentConfig) -> RulesEnv {
+    RulesEnv { temp_dir: dsh_temp(app).display().to_string(), ..rules_env(app, cfg, false) }
 }
 
 /// What AGENTS.md and the OpenCode config need. The config's HWiNFO folder is authoritative: uploads while that
@@ -722,14 +737,31 @@ fn stress_cleanup_dir(app: &App) -> Option<PathBuf> {
 }
 
 /// `stress-cleanup.ps1 -WorkRoot <agent TEMP>\AfterSaleStress -HwinfoDir <dir>` (the same WorkRoot AGENTS.md
-/// passes to `stress-run.ps1`), hidden, killed after `limit`.
+/// passes to `stress-run.ps1`), hidden, killed after `limit`. (3.5.0) Then the same for DSH's WorkRoot when it
+/// exists (DSH's TEMP is emptied when DSH stops, so usually only after a crash).
 async fn run_stress_cleanup(app: &Arc<App>, limit: Duration) {
-    let Some(dir) = stress_cleanup_dir(app) else { return };
+    let started = Instant::now();
+    if !run_stress_cleanup_for(app, stress_work_root(app), limit).await {
+        return;
+    }
+    let dsh_root = dsh_stress_work_root(app);
+    if dsh_root.exists() {
+        let left = limit.saturating_sub(started.elapsed()).max(Duration::from_secs(10));
+        if !run_stress_cleanup_for(app, dsh_root, left).await {
+            return;
+        }
+    }
+    app.tools.stress_dirty.store(false, Ordering::SeqCst);
+}
+
+/// One `stress-cleanup.ps1` run; `false` when it did not finish (stopped, timed out, could not start).
+async fn run_stress_cleanup_for(app: &Arc<App>, work_root: PathBuf, limit: Duration) -> bool {
+    let Some(dir) = stress_cleanup_dir(app) else { return false };
     // (review) Never under a new session's feet: it may be running a stress test in the same WorkRoot. Skipped
     // leftovers are cleaned at that session's end or at the next start.
     if app.session_active() {
         log::info!("stress cleanup skipped: a session is active");
-        return;
+        return false;
     }
     let script = dir.join(ct::STRESS_CLEANUP);
     let hw = {
@@ -741,7 +773,7 @@ async fn run_stress_cleanup(app: &Arc<App>, limit: Duration) {
     cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-WorkRoot")
-        .arg(stress_work_root(app))
+        .arg(&work_root)
         .arg("-HwinfoDir")
         .arg(&hw)
         .current_dir(&dir)
@@ -754,7 +786,7 @@ async fn run_stress_cleanup(app: &Arc<App>, limit: Duration) {
         Ok(c) => c,
         Err(e) => {
             log::warn!("stress-cleanup.ps1: {e}");
-            return;
+            return false;
         }
     };
     let wait = tokio::time::timeout(limit, child.wait_with_output());
@@ -766,7 +798,7 @@ async fn run_stress_cleanup(app: &Arc<App>, limit: Duration) {
                 if app.session_active() {
                     // dropping `wait` kills the script (kill_on_drop)
                     log::info!("stress cleanup stopped after {} ms: a new session started", started.elapsed().as_millis());
-                    return;
+                    return false;
                 }
             }
         }
@@ -775,15 +807,15 @@ async fn run_stress_cleanup(app: &Arc<App>, limit: Duration) {
         Ok(Ok(out)) => {
             let text: String = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
             let text: String = text.chars().take(400).collect();
-            log::info!("stress cleanup: exit {:?} in {} ms: {text}", out.status.code(), started.elapsed().as_millis());
+            log::info!("stress cleanup ({}): exit {:?} in {} ms: {text}", work_root.display(), out.status.code(), started.elapsed().as_millis());
         }
         Ok(Err(e)) => log::warn!("stress-cleanup.ps1: {e}"),
         Err(_) => {
             log::warn!("stress-cleanup.ps1 did not finish within {} s; stopped, runs again at the next start", limit.as_secs());
-            return;
+            return false;
         }
     }
-    app.tools.stress_dirty.store(false, Ordering::SeqCst);
+    true
 }
 
 /// Every session end (staff 斷開, heartbeat timeout, customer 斷開; the agent is already stopped, so its Job has

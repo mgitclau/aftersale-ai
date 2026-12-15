@@ -23,7 +23,10 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_DWORD,
+    RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+};
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
 };
@@ -459,6 +462,32 @@ pub fn reg_dword(subkey: &str, value: &str) -> Option<u32> {
     let mut buf = [0u8; 4];
     reg_get(subkey, value, RRF_RT_REG_DWORD, &mut buf)?;
     Some(u32::from_le_bytes(buf))
+}
+
+/// (3.5.0) Names of the sub-keys of `HKLM\<subkey>` (64-bit view); `None` when the key cannot be opened.
+pub fn reg_subkeys(subkey: &str) -> Option<Vec<String>> {
+    let sk = wide(subkey);
+    let mut h: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sk.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut h) } != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut ok = true;
+    for i in 0..100_000u32 {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        let r = unsafe { RegEnumKeyExW(h, i, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) };
+        if r == 259 {
+            break; // ERROR_NO_MORE_ITEMS
+        }
+        if r != 0 {
+            ok = false;
+            break;
+        }
+        out.push(String::from_utf16_lossy(&name[..len as usize]));
+    }
+    unsafe { RegCloseKey(h) };
+    ok.then_some(out)
 }
 
 /// `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` — the key RustDesk derives its config encryption key from.

@@ -1,12 +1,15 @@
 //! Downloading, verifying (SHA256 from the compiled-in manifest) and installing OpenCode, the
-//! Windows-MCP bundle and (3.4.0) the stress-test bundle into `%LOCALAPPDATA%\AfterSale\components` as the current user.
+//! Windows-MCP bundle, (3.4.0) the stress-test bundle and (3.5.0) the DeepSeek Harness bundle into
+//! `%LOCALAPPDATA%\AfterSale\components` as the current user.
 
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use aftersale_core::dshcfg::{DSH_BIN_REL, NODE_REL};
 use aftersale_core::manifest::Asset;
 use aftersale_core::tools::{STRESS_CLEANUP, STRESS_RUN};
 use sha2::{Digest, Sha256};
@@ -186,6 +189,228 @@ pub async fn ensure_stress(app: &Arc<App>, progress: Progress<'_>, cancelled: &(
         }
     }
     Ok(dir)
+}
+
+// ------------------------------------------------------------------ (3.5.0) DeepSeek Harness bundle
+
+/// Message when the manifest has no usable DSH release (missing entry or placeholder SHA256).
+pub const DSH_NOT_RELEASED: &str = "DSH 尚未發佈（缺少校驗值）";
+/// Staging folder for the DSH unpack: short, because the bundle's deepest path is 178 characters and the final
+/// folder already sits at ~70 (MAX_PATH; Rust's std switches to `\\?\` paths by itself beyond it).
+const DSH_STAGING: &str = "_new";
+
+fn dsh_root(app: &App) -> PathBuf {
+    app.paths.components.join("dsh")
+}
+
+/// `components\dsh\<version>-<arch>` (arch of this program, like OpenCode).
+pub fn dsh_dir(app: &App, version: &str) -> PathBuf {
+    dsh_root(app).join(format!("{version}-{}", app.arch.as_str()))
+}
+
+fn dsh_complete(dir: &Path) -> bool {
+    dir.join(NODE_REL).is_file() && dir.join(DSH_BIN_REL).is_file()
+}
+
+/// Installed DSH version (one at a time; the manifest default is checked first) and its folder.
+pub fn installed_dsh(app: &App) -> Option<(String, PathBuf)> {
+    let d = app.manifest.dsh.as_ref()?;
+    let mut versions: Vec<&String> = d.versions.keys().collect();
+    versions.sort_by_key(|v| **v != d.default);
+    versions.into_iter().find_map(|v| {
+        let asset = d.versions[v].get(app.arch);
+        let dir = dsh_dir(app, v);
+        (marker_ok(&dir, asset) && dsh_complete(&dir)).then(|| (v.clone(), dir))
+    })
+}
+
+/// Ensures a DSH version is installed; returns its folder (`node\node.exe`, `app\node_modules\…`).
+/// Status texts: `下載 DSH 0.3.0-rc.2（45%）`, `解壓 DSH（30%）` (spec 3.5.0 §3.1).
+pub async fn ensure_dsh(app: &Arc<App>, version: &str, progress: Progress<'_>, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<PathBuf, String> {
+    let _g = app.components.lock.lock().await;
+    let d = app.manifest.dsh.as_ref().ok_or(DSH_NOT_RELEASED)?;
+    let asset = d.versions.get(version).map(|v| v.get(app.arch).clone()).ok_or_else(|| format!("DSH {version} 不在允許的版本清單中"))?;
+    if !asset.is_pinned() {
+        return Err(DSH_NOT_RELEASED.into());
+    }
+    let dir = dsh_dir(app, version);
+    if marker_ok(&dir, &asset) && dsh_complete(&dir) {
+        return Ok(dir);
+    }
+    std::fs::create_dir_all(&app.paths.downloads).map_err(|e| e.to_string())?;
+    let file = app.paths.downloads.join(asset.file_name());
+    let label = format!(" DSH {version}"); // → "下載 DSH 0.3.0-rc.2（45%）"
+    let mut last_err = String::new();
+    let mut ok = false;
+    for attempt in 1..=3 {
+        if cancelled() {
+            return Err("已取消".into());
+        }
+        match download(app, &asset, &file, &label, progress, cancelled).await {
+            Ok(()) => {
+                ok = true;
+                break;
+            }
+            Err(e) => {
+                log::warn!("download {} attempt {attempt}: {e}", asset.url);
+                last_err = e;
+                let _ = std::fs::remove_file(&file);
+                if last_err.contains("校驗失敗") || last_err == "已取消" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    }
+    if !ok {
+        return Err(format!("下載 DSH {version} 失敗：{last_err}"));
+    }
+    let res = unpack_dsh(app, &file, &dir, &asset.sha256, progress, cancelled).await;
+    let _ = std::fs::remove_file(&file);
+    res?;
+    Ok(dir)
+}
+
+/// Unpacks the verified zip into the short staging folder (with progress), writes the marker, renames it into
+/// place and removes every other DSH version.
+async fn unpack_dsh(app: &Arc<App>, zip: &Path, dir: &Path, sha: &str, progress: Progress<'_>, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+    progress("installing", "解壓 DSH（0%）".into(), Some(0.0));
+    let root = dsh_root(app);
+    let staging = root.join(DSH_STAGING);
+    let done = Arc::new(AtomicUsize::new(0));
+    let total = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (zip2, staging2, done2, total2, stop2) = (zip.to_path_buf(), staging.clone(), done.clone(), total.clone(), stop.clone());
+    let started = Instant::now();
+    let task = tokio::task::spawn_blocking(move || {
+        remove_dir_retry(&staging2);
+        extract_zip_parallel(&zip2, &staging2, &done2, &total2, &stop2)
+    });
+    tokio::pin!(task);
+    let mut last_pct = u64::MAX;
+    let res = loop {
+        tokio::select! {
+            r = &mut task => break r.map_err(|e| e.to_string()).and_then(|r| r),
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                if cancelled() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                let (d, t) = (done.load(Ordering::SeqCst), total.load(Ordering::SeqCst));
+                if t > 0 {
+                    let pct = (d as u64 * 100 / t as u64).min(99);
+                    if pct != last_pct {
+                        last_pct = pct;
+                        progress("installing", format!("解壓 DSH（{pct}%）"), Some(d as f64 / t as f64));
+                    }
+                }
+            }
+        }
+    };
+    let files = match res {
+        Ok(n) => n,
+        Err(e) => {
+            let s = staging.clone();
+            let _ = tokio::task::spawn_blocking(move || remove_dir_retry(&s)).await;
+            return Err(if stop.load(Ordering::SeqCst) { "已取消".into() } else { format!("解壓 DSH 失敗：{e}") });
+        }
+    };
+    log::info!("dsh unpack: {files} files in {} ms", started.elapsed().as_millis());
+    progress("installing", "解壓 DSH（100%）".into(), Some(1.0));
+    let (staging2, dir2, root2, sha2) = (staging.clone(), dir.to_path_buf(), root.clone(), sha.to_lowercase());
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if !dsh_complete(&staging2) {
+            remove_dir_retry(&staging2);
+            return Err("DSH 壓縮檔內容不正確（找不到 node.exe 或 DSH）".into());
+        }
+        std::fs::write(staging2.join(".installed"), &sha2).map_err(|e| e.to_string())?;
+        remove_dir_retry(&dir2);
+        std::fs::rename(&staging2, &dir2).map_err(|e| format!("安裝 DSH 失敗：{e}"))?;
+        // other versions / architectures and leftovers (one DSH at a time)
+        if let Ok(rd) = std::fs::read_dir(&root2) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() && !crate::paths::same_path(&p, &dir2) {
+                    log::info!("removing old DSH folder {}", p.display());
+                    remove_dir_retry(&p);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Extracts a zip with several threads (the DSH bundle has ~42k small files; creating files is the slow part).
+/// `done` / `total` count files for the progress; `stop` aborts. Returns the number of files written.
+fn extract_zip_parallel(zip_path: &Path, dest: &Path, done: &AtomicUsize, total: &AtomicUsize, stop: &AtomicBool) -> Result<usize, String> {
+    let open = || -> Result<zip::ZipArchive<std::io::BufReader<std::fs::File>>, String> {
+        let f = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
+        zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|e| format!("壓縮檔損壞：{e}"))
+    };
+    let mut ar = open()?;
+    let mut files: Vec<(usize, PathBuf)> = Vec::new();
+    let mut dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for i in 0..ar.len() {
+        let e = ar.by_index_raw(i).map_err(|e| format!("壓縮檔損壞：{e}"))?;
+        let Some(rel) = e.enclosed_name() else { continue };
+        if e.is_dir() {
+            dirs.insert(rel);
+        } else {
+            if let Some(p) = rel.parent() {
+                dirs.insert(p.to_path_buf());
+            }
+            files.push((i, rel));
+        }
+    }
+    drop(ar);
+    total.store(files.len(), Ordering::SeqCst);
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    for d in &dirs {
+        std::fs::create_dir_all(dest.join(d)).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 6);
+    let err: Mutex<Option<String>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let (files, err) = (&files, &err);
+            scope.spawn(move || {
+                let fail = |m: String| {
+                    stop.store(true, Ordering::SeqCst);
+                    err.lock().unwrap().get_or_insert(m);
+                };
+                let mut ar = match open() {
+                    Ok(a) => a,
+                    Err(e) => return fail(e),
+                };
+                for (i, rel) in files.iter().skip(t).step_by(threads) {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let out = dest.join(rel);
+                    let r = (|| -> Result<(), String> {
+                        let mut entry = ar.by_index(*i).map_err(|e| format!("壓縮檔損壞：{e}"))?;
+                        let f = std::fs::File::create(&out).map_err(|e| format!("{}: {e}", rel.display()))?;
+                        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+                        std::io::copy(&mut entry, &mut w).map_err(|e| format!("{}: {e}", rel.display()))?;
+                        w.flush().map_err(|e| format!("{}: {e}", rel.display()))?;
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        return fail(e);
+                    }
+                    done.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    if let Some(e) = err.into_inner().unwrap() {
+        return Err(e);
+    }
+    if stop.load(Ordering::SeqCst) {
+        return Err("已取消".into());
+    }
+    Ok(files.len())
 }
 
 async fn install(
