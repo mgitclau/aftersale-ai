@@ -18,6 +18,13 @@ const STEPS = ['建立 Agent 通道（RustDesk 隧道）', '開始遠端協助',
 function stepsFor(kind, installed) { return STEPS.concat(A.agentStep(kind, installed)); }
 const PORT_BASE = 47400;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Promise.race with a timer that is cleared once p settles (a 30 s timer must not outlive the answer).
+function within(p, ms, onTimeout) {
+  let t;
+  return Promise.race([p, new Promise(r => { t = setTimeout(() => r(onTimeout), ms); })]).finally(() => clearTimeout(t));
+}
+// Log / UI text never carries DSH's startup token (fallback pair path "/?token=…": a failed load names its URL).
+const noToken = s => String(s == null ? '' : s).replace(/token=[^&\s'"]*/gi, 'token=…');
 let partitionSeq = 0;
 
 // ---------- tunnel error classes (BUG-1 / BUG-3) ----------
@@ -42,6 +49,10 @@ const MSG = {
 };
 const CONNECT_TIMEOUT_MS = 20000; // BUG-3: a working tunnel answers /info within ~2-3 s
 const PROBE_TIMEOUT_MS = 6000;
+// DSH resume (spec 3.5.0 §5.2): bound per session-list attempt, 2 attempts. VM 3.5.0 B-1: the list stalled 5–13 s
+// while DSH's page loaded and the old 9 s bound dropped the resume silently.
+const DSH_RESUME_MS = 30000;
+const DSH_RESUME_TRIES = 2;
 const HEAL_AFTER_MS = 5000; // N-1: a port-forward window exists but our port is still closed after 5 s → stale tab
 
 // OpenCode switches to its phone layout below 768 CSS px. The agent column is narrower than that, so the OpenCode view gets
@@ -624,11 +635,18 @@ class Connection extends EventEmitter {
         view = this.createView();
         if (plan.cookie) await electronSession.fromPartition(this.partition).cookies.set(DSH.cookieDetails(this.origin(), plan.cookie));
         this.viewState = 'loading'; this.changed();
-        this.navCode = null;
-        await this.view.webContents.loadURL(this.origin() + plan.path);
-        // DSH answers a missing / wrong cookie with 401 (403: Host/Origin fence) — a page that can never work
-        if (this.navCode === 401 || this.navCode === 403) throw new Error(`Agent 介面配對失敗：客戶電腦上的 DSH 不接受這次登入（${this.navCode}），請按 ↻ 重試`);
-        await this.resumeDsh(); // PRD 2.3: continue in the last conversation after a reconnect
+        // PRD 2.3: continue in the last conversation after a reconnect
+        if (plan.cookie) {
+          const id = await this.pickDshSession(view, plan.resumeSince); // on our light stub page: DSH loads once
+          if (this.view !== view) return;
+          await this.loadDsh(view, plan.path);
+          if (id) this.log('dsh resume: reopened ' + id);
+        } else {
+          await this.loadDsh(view, plan.path); // the cookie only exists after this load (DSH's 303)
+          await this.resumeDsh(view, plan.resumeSince);
+        }
+        // the stub page / the first DSH load must not be reachable with Back (or DSH's own history.back())
+        if (this.view === view) { try { view.webContents.navigationHistory.clear(); } catch (_) {} }
       } else {
         view = this.createView();
         try { await electronSession.fromPartition(this.partition).cookies.set({ url: this.origin(), name: 'oc_locale', value: 'zht', expirationDate: Math.floor(Date.now() / 1000) + 86400 }); } catch (_) {}
@@ -641,9 +659,10 @@ class Connection extends EventEmitter {
       this.ctx.relayout();
       this.startProbe();
     } catch (e) {
-      this.log('view: ' + e.message);
+      this.log('view: ' + noToken(e.message));
+      if (view && this.view !== view) return; // destroyed / replaced meanwhile: leave the current view alone
       this.destroyView();
-      this.viewState = 'failed'; this.viewError = e.message;
+      this.viewState = 'failed'; this.viewError = noToken(e.message);
       this.changed();
     }
   }
@@ -673,25 +692,71 @@ class Connection extends EventEmitter {
     }
   }
 
-  // DSH keeps no URL route; the session it opens is localStorage['dsh.sessions.current'] (research dsh.md Q1). A fresh
-  // partition has an empty localStorage, so DSH opens a new (or its reused blank) session: pick the newest session
-  // with content and reload once. Any failure leaves DSH's own new session.
-  async resumeDsh() {
-    const wc = this.view && this.view.webContents;
-    if (!wc) return false;
+  // DSH keeps no URL route; the session it opens is localStorage['dsh.sessions.current'] (research dsh.md Q1), empty in
+  // a fresh partition — DSH would open a new blank session. Its page is heavy (VM 3.5.0 O-2: 15–20 s per load), so the
+  // session is chosen before DSH's front end ever runs: load our own light page of the same origin (DSH.STUB_PATH —
+  // same localStorage; a same-origin fetch carries DSH's cookie set just before), list there, write the key; the
+  // caller then loads DSH's page once. Hidden behind the loading overlay (viewState 'loading': no probe / cancel).
+  // → session id written to localStorage | null (nothing to reopen, or it failed: DSH opens its own new session).
+  async pickDshSession(view, since) {
     try {
-      const res = await Promise.race([wc.executeJavaScript(DSH.resumeScript(this.ctx.dshSettleMs != null ? this.ctx.dshSettleMs : 3000), true), sleep(9000).then(() => null)]);
-      const id = DSH.pickResume(res);
-      if (!id || !this.view || this.view.webContents !== wc) { if (res && !res.ok) this.log('dsh resume: session list failed'); return false; }
-      const set = await wc.executeJavaScript(DSH.setCurrentScript(id), true);
-      if (!set) return false;
-      await wc.loadURL(this.origin() + '/');
-      this.log('dsh: reopened session ' + id);
+      await view.webContents.loadURL(this.origin() + DSH.STUB_PATH);
+    } catch (e) {
+      if (this.view === view) this.log('dsh resume: failed (stub page: ' + noToken(e.message).slice(0, 160) + ')');
+      return null;
+    }
+    return this.chooseDshSession(view, since, 0);
+  }
+
+  // Fallback pair shape {path:"/?token=…"}: the cookie only exists once DSH's page has loaded, so the old order stays —
+  // wait (≤ dshSettleMs) for DSH's front end to settle on its own session, list, write the key and reload once.
+  async resumeDsh(view, since) {
+    const id = await this.chooseDshSession(view, since, this.ctx.dshSettleMs != null ? this.ctx.dshSettleMs : 3000);
+    if (!id || this.view !== view) return false;
+    try {
+      await view.webContents.loadURL(this.origin() + '/');
+      this.log('dsh resume: reopened ' + id);
       return true;
     } catch (e) {
-      this.log('dsh resume: ' + e.message);
+      this.log('dsh resume: failed (reload: ' + noToken(e.message).slice(0, 160) + ')');
       return false;
     }
+  }
+
+  // session/list in the page (≤ DSH_RESUME_MS per attempt, one retry), pick (pickResume + resumeSince), write the key.
+  // Logs "dsh resume: none" / "dsh resume: failed (<reason>)"; the caller logs "reopened" once DSH shows it.
+  async chooseDshSession(view, since, settleMs) {
+    const wc = view.webContents;
+    const ms = this.ctx.dshResumeMs || DSH_RESUME_MS;
+    let res = null, why = null;
+    for (let i = 0; i < DSH_RESUME_TRIES; i++) {
+      if (i) {
+        this.log(`dsh resume: try ${i} failed (${why}), retrying`);
+        await sleep(this.ctx.dshRetryMs != null ? this.ctx.dshRetryMs : 1000);
+      }
+      if (this.view !== view) return null;
+      try { res = await within(wc.executeJavaScript(DSH.resumeScript(settleMs), true), ms, null); } catch (e) { res = { ok: false, error: e.message }; }
+      if (res && res.ok) break;
+      why = res ? noToken(res.error || 'no session list').slice(0, 160) : `no answer in ${ms % 1000 ? ms + ' ms' : ms / 1000 + ' s'}`;
+      res = null;
+      if (/^HTTP 40[13]$/.test(why)) break; // DSH refuses the cookie: a retry cannot help (the page load says so)
+    }
+    if (this.view !== view) return null;
+    if (!res) { this.log(`dsh resume: failed (${why})`); return null; }
+    const id = DSH.pickResume(res, since);
+    if (!id) { this.log('dsh resume: none' + (since ? ' (resumeSince ' + since + ')' : '')); return null; }
+    let set = false;
+    try { set = await within(wc.executeJavaScript(DSH.setCurrentScript(id), true), 5000, false); } catch (_) {}
+    if (this.view !== view) return null;
+    if (!set) { this.log('dsh resume: failed (localStorage)'); return null; }
+    return id;
+  }
+
+  // DSH answers a missing / wrong cookie with 401 (403: Host/Origin fence) — a page that can never work.
+  async loadDsh(view, path) {
+    this.navCode = null;
+    await view.webContents.loadURL(this.origin() + path);
+    if (this.view === view && (this.navCode === 401 || this.navCode === 403)) throw new Error(`Agent 介面配對失敗：客戶電腦上的 DSH 不接受這次登入（${this.navCode}），請按 ↻ 重試`);
   }
 
   origin() { return `http://127.0.0.1:${this.port}`; }
@@ -811,10 +876,13 @@ class Connection extends EventEmitter {
     }
   }
 
-  // Runs a script in the agent page; resolves null on timeout.
+  // Runs a script in the agent page; resolves null on timeout — and never on our stub page (DSH resume, §5.2).
   inPage(js, ms) {
     const wc = this.view && this.view.webContents;
     if (!wc) return Promise.resolve(null);
+    let stub = false;
+    try { stub = new URL(wc.getURL()).pathname.startsWith('/__as/'); } catch (_) {}
+    if (stub) return Promise.resolve(null);
     return Promise.race([wc.executeJavaScript(js, true), sleep(ms).then(() => null)]);
   }
 

@@ -14,10 +14,13 @@
 //   --v340      behave like a 3.4.0 controlled program: no Info.agents (OpenCode only), no DSH
 //   --pair-token  DSH pair answers the fallback {"path":"/?token=…"} instead of {"path":"/","cookie":{…}}
 //   --pair-bad-cookie  DSH pair answers a cookie the fake DSH does not accept (the view must fail, not stay on a 401)
+//   --resume-since <ms|config>  DSH pair answer carries "resumeSince": that ms epoch, or "config" = the time of the last
+//               PUT /agent/config (as if the rules changed with every config: a reconnect then reopens no older session)
 //   --capture-disabled  Status.system.captureService = "disabled";  --win10  Windows 10 build (19045)
 //   --no-admin  admin=false (HWiNFO strip → 需管理員權限)
 //   MOCK_HW_RATE=<bytes/s> throttles the HWiNFO upload (default 3 MB/s); MOCK_HW_FAIL=<error code> answers that error
 //   (MOCK_HW_FAIL_FROM=2: only from the second upload on, e.g. in_use after a first good one).
+//   MOCK_DSH_LIST_STALL=<ms>[,<n>]: the first n (default 1) DSH session/list calls answer only after ms (VM 3.5.0 B-1).
 // Then start the controller with AS_DEV_DIRECT=1 (automatic on macOS / Linux).
 
 const http = require('http');
@@ -36,6 +39,9 @@ const OLD = process.argv.includes('--old');
 const V340 = OLD || process.argv.includes('--v340');
 const PAIR_TOKEN = process.argv.includes('--pair-token');
 const PAIR_BAD = process.argv.includes('--pair-bad-cookie'); // DSH pair answers a cookie DSH never issued (→ 401)
+const RESUME_SINCE = arg('resume-since', null); // spec 3.5.0 §5.2: optional pair field "resumeSince"
+let configAt = 0; // time of the last PUT /agent/config (--resume-since config)
+const listStall = (() => { const [ms, n] = String(process.env.MOCK_DSH_LIST_STALL || '').split(','); return { ms: Number(ms) || 0, n: Number(ms) ? Number(n) || 1 : 0 }; })();
 const CAPTURE_OFF = process.argv.includes('--capture-disabled');
 const WIN10 = process.argv.includes('--win10');
 const ADMIN = !process.argv.includes('--no-admin');
@@ -263,7 +269,7 @@ async function api(req, res, p) {
     const k = !V340 && b.agent === 'dsh' ? 'dsh' : 'opencode';
     if (b.targetVersion && !(MANIFEST[k] && MANIFEST[k].versions && MANIFEST[k].versions[b.targetVersion])) return sendJson(res, 400, { error: 'unknown_version' });
     if (b.model.thinkingFormat != null && !/^[A-Za-z0-9_-]+$/.test(String(b.model.thinkingFormat))) return sendJson(res, 400, { error: 'invalid_config' });
-    config = b; kind = k;
+    config = b; kind = k; configAt = Date.now();
     last.config = { agent: b.agent, targetVersion: b.targetVersion, model: { ...b.model, apiKey: b.model.apiKey ? '(set)' : '' }, defaultAction: b.defaultAction, danger: b.danger.length };
     log(`config: agent=${kind} ${b.model.format} ${b.model.baseUrl} ${b.model.model} vision=${b.model.vision} context=${b.model.context} maxOutput=${b.model.maxOutput} reasoningField=${b.model.reasoningField} thinkingFormat=${b.model.thinkingFormat} hwinfoDir=${b.tools && b.tools.hwinfoDir} danger=${b.danger.length} default=${b.defaultAction} target=${b.targetVersion} key=${b.model.apiKey ? '(set)' : '(none)'}`);
     startAgent();
@@ -276,8 +282,9 @@ async function api(req, res, p) {
       // contract 3.5.0 §1.5: B exchanges the startup token itself with Host = this request's Host (127.0.0.1:P)
       const host = String(req.headers.host || '');
       if (!/^127\.0\.0\.1:\d+$/.test(host)) return sendJson(res, 400, { error: 'bad_request' });
-      if (PAIR_TOKEN) return sendJson(res, 200, { path: '/?token=' + DSH_TOKEN });
-      return sendJson(res, 200, { path: '/', cookie: { name: dshCookieName(host), value: PAIR_BAD ? 'v1.not-issued.sig' : dshIssue(), maxAge: 2592000 } });
+      const since = RESUME_SINCE == null ? {} : { resumeSince: RESUME_SINCE === 'config' ? configAt : Number(RESUME_SINCE) };
+      if (PAIR_TOKEN) return sendJson(res, 200, { path: '/?token=' + DSH_TOKEN, ...since });
+      return sendJson(res, 200, { path: '/', cookie: { name: dshCookieName(host), value: PAIR_BAD ? 'v1.not-issued.sig' : dshIssue(), maxAge: 2592000 }, ...since });
     }
     if (oc) {
       const r = await ocFetch('POST', '/api/pair');
@@ -473,6 +480,7 @@ async function fakeDsh(req, res, p) {
   if (!fn) return sendJson(res, 404, { type: 'server-response', rpcId: b.rpcId, result: { ok: false, error: { code: 'gateway/method-not-found' } } });
   const want = { 'session/list': ['_request'], 'session/state': ['request'], 'session/cancel': ['request'], 'session/create': ['request'], 'session/prompt': ['request'] }[method];
   if (want && JSON.stringify(Object.keys(b.payload.args).sort()) !== JSON.stringify(want)) return sendJson(res, 200, { type: 'server-response', rpcId: b.rpcId, result: { ok: false, error: { code: 'gateway/arguments-invalid' } } });
+  if (method === 'session/list' && listStall.n > 0) { listStall.n--; log('dsh: session/list stalls', listStall.ms, 'ms'); await new Promise(r => setTimeout(r, listStall.ms)); }
   try { return sendJson(res, 200, { type: 'server-response', rpcId: b.rpcId, result: { ok: true, value: fn(b.payload.args) } }); } catch (e) { return sendJson(res, 200, { type: 'server-response', rpcId: b.rpcId, result: { ok: false, error: { code: e.message } } }); }
 }
 
@@ -512,7 +520,7 @@ server.on('upgrade', (req, sock, head) => {
 });
 
 setInterval(() => { if (session && Date.now() - session.last > 20000) closeSession('heartbeat timeout'); }, 1000);
-server.listen(PORT, '127.0.0.1', () => log(`mock controlled program on http://127.0.0.1:${PORT} (RustDesk ID ${RID}, agent ${OC_BIN ? 'REAL ' + OC_BIN : 'fake'}${OLD ? ', 3.3.x behaviour (no tools, no DSH)' : V340 ? ', 3.4.0 behaviour (no DSH)' : ', OpenCode + DSH'}${PAIR_TOKEN ? ', DSH pair = token path' : ''}${ADMIN ? '' : ', not admin'}, ${ARCH}${WIN10 ? ', Windows 10' : ''}${CAPTURE_OFF ? ', CaptureService disabled' : ''})`));
+server.listen(PORT, '127.0.0.1', () => log(`mock controlled program on http://127.0.0.1:${PORT} (RustDesk ID ${RID}, agent ${OC_BIN ? 'REAL ' + OC_BIN : 'fake'}${OLD ? ', 3.3.x behaviour (no tools, no DSH)' : V340 ? ', 3.4.0 behaviour (no DSH)' : ', OpenCode + DSH'}${PAIR_TOKEN ? ', DSH pair = token path' : ''}${RESUME_SINCE != null ? ', resumeSince ' + RESUME_SINCE : ''}${ADMIN ? '' : ', not admin'}, ${ARCH}${WIN10 ? ', Windows 10' : ''}${CAPTURE_OFF ? ', CaptureService disabled' : ''})`));
 process.on('SIGINT', () => { stopRealOc(); process.exit(0); });
 process.on('SIGTERM', () => { stopRealOc(); process.exit(0); });
 void startedAt;

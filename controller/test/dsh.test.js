@@ -44,8 +44,8 @@ function fakePage(sessions, opts) {
 test('pair answer: cookie shape (spec §1.5) or the token-path fallback; malformed answers are refused', () => {
   const name = 'dsh-auth-kaPB7isyg8r6MukKrpGQczR4YmXYWskGPjWuTsZtjfo';
   const p = D.pairPlan({ path: '/', cookie: { name, value: 'v1.eyJhIjoxfQ.c2ln', maxAge: 2592000 } });
-  assert.deepStrictEqual(p, { path: '/', cookie: { name, value: 'v1.eyJhIjoxfQ.c2ln', maxAge: 2592000 } });
-  assert.deepStrictEqual(D.pairPlan({ path: '/?token=abc_DEF-1' }), { path: '/?token=abc_DEF-1', cookie: null });
+  assert.deepStrictEqual(p, { path: '/', cookie: { name, value: 'v1.eyJhIjoxfQ.c2ln', maxAge: 2592000 }, resumeSince: null });
+  assert.deepStrictEqual(D.pairPlan({ path: '/?token=abc_DEF-1' }), { path: '/?token=abc_DEF-1', cookie: null, resumeSince: null });
   assert.strictEqual(D.pairPlan({ path: '/', cookie: { name, value: 'v1.x' } }).cookie.maxAge, 2592000, 'missing maxAge → DSH default');
   assert.throws(() => D.pairPlan({ path: '/', cookie: { name: 'a b', value: 'x' } }), /Cookie/);
   assert.throws(() => D.pairPlan({ path: '/', cookie: { name, value: 'a;b' } }), /Cookie/);
@@ -55,6 +55,33 @@ test('pair answer: cookie shape (spec §1.5) or the token-path fallback; malform
   assert.throws(() => D.pairPlan(null), /路徑/);
   const c = D.cookieDetails('http://127.0.0.1:47401', p.cookie, 1000000 * 1000);
   assert.deepStrictEqual(c, { url: 'http://127.0.0.1:47401', name, value: 'v1.eyJhIjoxfQ.c2ln', path: '/', httpOnly: true, sameSite: 'strict', expirationDate: 1000000 + 2592000 });
+});
+
+test('pair answer: optional resumeSince (ms epoch) with either shape; anything but a positive number = no restriction', () => {
+  const cookie = { name: 'dsh-auth-x', value: 'v1.a.b', maxAge: 60 };
+  assert.strictEqual(D.pairPlan({ path: '/', cookie, resumeSince: 1765800000123 }).resumeSince, 1765800000123);
+  assert.strictEqual(D.pairPlan({ path: '/?token=t', resumeSince: 1765800000123.7 }).resumeSince, 1765800000123);
+  for (const bad of [undefined, null, 0, -5, '1765800000123', true, NaN, Infinity, {}]) {
+    assert.strictEqual(D.pairPlan({ path: '/', cookie, resumeSince: bad }).resumeSince, null, String(bad));
+  }
+  assert.strictEqual(D.STUB_PATH, '/__as/v1/info', 'our own unauthenticated API page, never proxied to DSH');
+});
+
+test('resume: resumeSince — only a session with updatedAt >= resumeSince is reopened', () => {
+  const items = [
+    { sessionId: 's-blank', updatedAt: 900, blank: true },
+    { sessionId: 's-old', updatedAt: 100, blank: false },
+    { sessionId: 's-new', updatedAt: 500, blank: false }
+  ];
+  assert.strictEqual(D.pickResume({ ok: true, items, current: null }, null), 's-new', 'null = no restriction');
+  assert.strictEqual(D.pickResume({ ok: true, items, current: null }, undefined), 's-new');
+  assert.strictEqual(D.pickResume({ ok: true, items, current: null }, 100), 's-new');
+  assert.strictEqual(D.pickResume({ ok: true, items, current: null }, 500), 's-new', 'equal counts');
+  assert.strictEqual(D.pickResume({ ok: true, items, current: null }, 501), null, 'all sessions with content are older; blank never');
+  // the newest allowed one wins; one below resumeSince never does
+  const mixed = [{ sessionId: 'a', updatedAt: 300, blank: false }, { sessionId: 'b', updatedAt: 250, blank: false }];
+  assert.strictEqual(D.pickResume({ ok: true, items: mixed, current: null }, 260), 'a');
+  assert.strictEqual(D.pickResume({ ok: true, items: [{ sessionId: 'x', blank: false }], current: null }, 1), null, 'no updatedAt → not proven recent');
 });
 
 test('resume: newest session with content (blank false) by updatedAt, unless DSH already shows it', () => {
@@ -144,8 +171,22 @@ test('in-page scripts: an unauthorised page (401) → probe not ok, cancel -1, r
   assert.deepStrictEqual(await page.run(D.PROBE), { ok: false });
   assert.strictEqual(await page.run(D.CANCEL), -1);
   const r = await page.run(D.resumeScript(0));
-  assert.deepStrictEqual(r, { ok: false, items: [], current: null });
+  assert.deepStrictEqual(r, { ok: false, items: [], current: null, error: 'HTTP 401' });
   assert.strictEqual(D.pickResume(r), null);
+});
+
+test('resume script on the stub page: no wait (nothing writes the key there), one list call, reason on failure', async () => {
+  const page = fakePage([{ sessionId: 's1', updatedAt: 1, running: false, blank: false }]);
+  const t0 = Date.now();
+  const r = await page.run(D.resumeScript(0));
+  assert.ok(Date.now() - t0 < 300);
+  assert.deepStrictEqual(r, { ok: true, items: [{ sessionId: 's1', updatedAt: 1, running: false, blank: false }], current: null, error: null });
+  assert.deepStrictEqual(page.calls.map(c => c.method), ['session/list']);
+  // an RPC-level error names DSH's error code; a network failure says so
+  const vmBad = await vm.runInContext(D.resumeScript(0), vm.createContext({ fetch: async () => ({ ok: true, status: 200, json: async () => ({ result: { ok: false, error: { code: 'gateway/unavailable' } } }) }), localStorage: { getItem: () => null }, setTimeout, Date, Math, JSON, Promise }));
+  assert.strictEqual(vmBad.error, 'RPC gateway/unavailable');
+  const vmNet = await vm.runInContext(D.resumeScript(0), vm.createContext({ fetch: async () => { throw new TypeError('Failed to fetch'); }, localStorage: { getItem: () => null }, setTimeout, Date, Math, JSON, Promise }));
+  assert.strictEqual(vmNet.error, 'fetch failed');
 });
 
 test('resume waits for DSH\'s front end to settle on its own session (bounded)', async () => {

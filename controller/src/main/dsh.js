@@ -10,15 +10,19 @@
 const CURRENT_KEY = 'dsh.sessions.current'; // localStorage: {"sessionId":"…"} = the session the UI opens
 const COOKIE_MAX_AGE = 2592000; // DSH's own Max-Age (30 days)
 
-// rpc(method, args) → value | null (any failure); list() → summary items | null.
-const RPC = `const rpc = async (method, args) => {
+// rpc(method, args) → value | null (any failure; rpcErr = why: "HTTP 401", "RPC <code>", "fetch failed");
+// list() → summary items | null.
+const RPC = `let rpcErr = null;
+  const rpc = async (method, args) => {
     try {
       const r = await fetch('/api/' + method, { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ type: 'client-request', rpcId: 'as-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), method, payload: { args } }) });
-      if (!r.ok) return null;
+      if (!r.ok) { rpcErr = 'HTTP ' + r.status; return null; }
       const j = await r.json();
-      return j && j.result && j.result.ok ? j.result.value : null;
-    } catch (e) { return null; }
+      if (j && j.result && j.result.ok) return j.result.value;
+      rpcErr = 'RPC ' + String((j && j.result && j.result.error && j.result.error.code) || 'error').slice(0, 60);
+      return null;
+    } catch (e) { rpcErr = 'fetch failed'; return null; }
   };
   const list = async () => {
     const v = await rpc('session/list', { _request: {} });
@@ -26,8 +30,14 @@ const RPC = `const rpc = async (method, args) => {
     return v.items.filter(s => s && typeof s.sessionId === 'string').map(s => ({ sessionId: s.sessionId, updatedAt: Number(s.updatedAt) || 0, running: s.running === true, blank: s.blank === true }));
   };`;
 
-// After the first load: wait (≤ waitMs) until DSH's front end has settled on its own session (on an empty
-// localStorage it runs workspace/initializeDefault + session/create and stores the new id), then report the sessions.
+// Same-origin page of our own API (contract §3: unauthenticated, cheap JSON, never proxied to DSH, never 401/403/503)
+// on which the session to reopen is chosen before DSH's heavy front end loads (spec 3.5.0 §5.2 resume). Its origin
+// is DSH's origin, so it shares localStorage, and a same-origin fetch from it carries DSH's cookie and Origin.
+const STUB_PATH = '/__as/v1/info';
+
+// Report the sessions → { ok, items, current, error }. waitMs = 0 on the stub page (no DSH front end there). After a
+// load of DSH's page (fallback pair path): first wait (≤ waitMs) until DSH's front end has settled on its own session
+// (on an empty localStorage it runs workspace/initializeDefault + session/create and stores the new id).
 function resumeScript(waitMs) {
   return `(async () => {
   ${RPC}
@@ -35,7 +45,7 @@ function resumeScript(waitMs) {
   const end = Date.now() + ${Math.max(0, Number(waitMs) || 0)};
   while (!cur() && Date.now() < end) await new Promise(r => setTimeout(r, 150));
   const items = await list();
-  return { ok: !!items, items: items || [], current: cur() };
+  return { ok: !!items, items: items || [], current: cur(), error: items ? null : rpcErr || 'no session list' };
 })()`;
 }
 
@@ -86,13 +96,19 @@ const CANCEL = `(async () => {
 })()`;
 
 // Newest session with content (blank: false) by updatedAt — the one to reopen after a reconnect (PRD 2.3).
+// since (pair answer resumeSince, ms epoch; null = no restriction): only a session with updatedAt >= since — the
+// controlled side sends it when the rules changed after older sessions were made (DSH keeps a session's rules).
+// DSH's updatedAt = max(createdAt, lastPromptAt), ms epoch (dsh-api-session-controller list.js @ 0.3.0-rc.2).
 // null = nothing to do (no such session, or DSH already shows it).
-function pickResume(res) {
+function pickResume(res, since) {
   if (!res || !res.ok || !Array.isArray(res.items)) return null;
+  const min = typeof since === 'number' && Number.isFinite(since) && since > 0 ? since : 0;
   let best = null;
   for (const s of res.items) {
     if (!s || typeof s.sessionId !== 'string' || s.blank !== false) continue;
-    if (!best || (Number(s.updatedAt) || 0) > (Number(best.updatedAt) || 0)) best = s;
+    const at = Number(s.updatedAt) || 0;
+    if (min && at < min) continue;
+    if (!best || at > (Number(best.updatedAt) || 0)) best = s;
   }
   if (!best || best.sessionId === res.current) return null;
   return best.sessionId;
@@ -113,16 +129,18 @@ function parseProbe(res) {
 
 // POST /agent/pair answer (spec §1.5): {"path":"/","cookie":{"name","value","maxAge"}} — the controlled side
 // exchanged DSH's startup token itself — or the fallback {"path":"/?token=<t>"} (DSH answers 303 + Set-Cookie).
-// → { path, cookie: {name, value, maxAge} | null }; throws on a malformed answer.
+// Optional "resumeSince" (ms epoch, see pickResume); anything but a positive number = no restriction.
+// → { path, cookie: {name, value, maxAge} | null, resumeSince: number | null }; throws on a malformed answer.
 const COOKIE_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,200}$/;
 const COOKIE_VALUE = /^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]{1,4096}$/; // RFC 6265 cookie-octet
 function pairPlan(j) {
   if (!j || typeof j.path !== 'string' || !j.path.startsWith('/') || j.path.startsWith('//')) throw new Error('配對回應沒有路徑');
-  if (j.cookie == null) return { path: j.path, cookie: null };
+  const resumeSince = typeof j.resumeSince === 'number' && Number.isFinite(j.resumeSince) && j.resumeSince > 0 ? Math.floor(j.resumeSince) : null;
+  if (j.cookie == null) return { path: j.path, cookie: null, resumeSince };
   const c = j.cookie;
   if (typeof c !== 'object' || !COOKIE_NAME.test(String(c.name || '')) || !COOKIE_VALUE.test(String(c.value || ''))) throw new Error('配對回應的 Cookie 格式不對');
   const age = Number(c.maxAge);
-  return { path: j.path, cookie: { name: c.name, value: c.value, maxAge: Number.isFinite(age) && age > 0 ? Math.round(age) : COOKIE_MAX_AGE } };
+  return { path: j.path, cookie: { name: c.name, value: c.value, maxAge: Number.isFinite(age) && age > 0 ? Math.round(age) : COOKIE_MAX_AGE }, resumeSince };
 }
 
 // Electron session.cookies.set() details for the tab's (non-persistent) partition.
@@ -133,4 +151,4 @@ function cookieDetails(origin, cookie, now) {
   };
 }
 
-module.exports = { CURRENT_KEY, RPC, LIST_EVERY_MS, resumeScript, setCurrentScript, PROBE, CANCEL, pickResume, parseProbe, pairPlan, cookieDetails };
+module.exports = { CURRENT_KEY, STUB_PATH, RPC, LIST_EVERY_MS, resumeScript, setCurrentScript, PROBE, CANCEL, pickResume, parseProbe, pairPlan, cookieDetails };

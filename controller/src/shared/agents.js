@@ -71,10 +71,12 @@
     return ak === kind && typeof a.version === 'string' && a.version ? a.version : null;
   }
 
-  // Last connect step (spec §5.2). installed: version string | null | undefined (unknown yet → assume missing).
+  // Last connect step (spec §5.2). installed: version string | null | undefined. The connect dialog shows it before
+  // the first Status arrives (VM 3.5.0 O-1), so "not known to be installed" gets one wording that is true either way;
+  // unpacking DSH took 50–86 s in the VM.
   function agentStep(kind, installed) {
     if (installed) return '啟動 Agent';
-    return kind === 'dsh' ? '客戶電腦下載 DSH（約 180 MB）、解壓（約 40 秒）並啟動 Agent' : '客戶電腦下載 OpenCode（約 130 MB）並啟動 Agent';
+    return kind === 'dsh' ? '客戶電腦啟動 Agent（第一次要先下載 DSH 約 180 MB、解壓約 1 分鐘）' : '客戶電腦啟動 Agent（第一次要先下載 OpenCode 約 130 MB）';
   }
 
   // Computer Use warnings from real data (spec §5.3, Demo v8 cuProblem) — DSH tabs only.

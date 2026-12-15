@@ -39,7 +39,9 @@ npm test
 Mock flags (3.4.0): `--old` (a 3.3.x controlled program: no `Status.tools`, no HWiNFO route), `--no-admin`, `--arch arm64`;
 `MOCK_HW_RATE=<bytes/s>` slows the HWiNFO upload, `MOCK_HW_FAIL=<error code>` answers that error.
 Mock flags (3.5.0): `--v340` (no `Info.agents` → OpenCode only), `--pair-token` (DSH pair answers `{"path":"/?token=…"}`),
-`--pair-bad-cookie`, `--capture-disabled`, `--win10`; `MOCK_INSTALLED_DSH=0.3.0-rc.2` skips the fake DSH download.
+`--pair-bad-cookie`, `--capture-disabled`, `--win10`, `--resume-since <ms|config>` (DSH pair answer carries `resumeSince`;
+`config` = time of the last `PUT /agent/config`); `MOCK_INSTALLED_DSH=0.3.0-rc.2` skips the fake DSH download,
+`MOCK_DSH_LIST_STALL=<ms>[,<n>]` makes the first n DSH `session/list` calls answer late.
 
 ## How the RustDesk remote window is attached (VM-verified, Windows 11 ARM64)
 
@@ -108,10 +110,13 @@ connected. Screens smaller than ~1240×760 get a page zoom so the Demo v5 layout
   `session.cookies.set` (HttpOnly, SameSite=Strict) in the tab's non-persistent partition, then `origin + "/"` is loaded; the fallback
   `{path:"/?token=…"}` is loaded as is (DSH answers 303 + Set-Cookie). A main document answered 401/403 fails the view (↻ retries).
   No `oc_locale`, no `sw.js` block, no OpenCode zoom (DSH is responsive down to 390 px; only the page zoom applies).
-- **Resume (PRD 2.3):** DSH has no URL routes; after the first load the controller lists the sessions in the page (`session/list`),
-  takes the newest one with content (`blank: false`) and, if DSH does not show it already, writes
-  `localStorage['dsh.sessions.current'] = {"sessionId": …}` and reloads once (it first waits ≤ 3 s for DSH's front end to settle on
-  its own new / reused blank session).
+- **Resume (PRD 2.3):** DSH has no URL routes; it opens `localStorage['dsh.sessions.current'] = {"sessionId": …}`. With the pair
+  cookie the controller first loads `/__as/v1/info` (our own API, same origin → same localStorage; a same-origin fetch carries DSH's
+  cookie) behind the loading overlay, lists the sessions there (`session/list`), takes the newest one with content (`blank: false`;
+  with the optional pair field `resumeSince` only one with `updatedAt >= resumeSince`), writes the key, then loads DSH's page once and
+  clears the back/forward history. Each list attempt waits ≤ 30 s, one retry; `main.log`: `dsh resume: reopened <id>` / `none` /
+  `failed (<reason>)` — on failure DSH just opens its own new session. Fallback `{path:"/?token=…"}` (the cookie exists only after
+  that load): load, wait ≤ 3 s for DSH's front end to settle, list, write the key, reload once (same bound and log).
 - **Agent 執行中 / 待你確認 / 停止 Agent:** in-page `POST /api/session/list` (running sessions) and `session/state`
   (`pendingInput` with `approval` or `question` — Computer Use consent cards are questions) every 2.5 s; 停止 = `session/cancel` for every
   running session. RPC envelope: `{"type":"client-request","rpcId","method","payload":{"args":{…}}}` → `result.ok/value`.

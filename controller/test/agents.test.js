@@ -43,11 +43,13 @@ test('installedVersion: components.<kind>, else agent.version of the same kind (
   assert.strictEqual(A.installedVersion(null, 'dsh'), null);
 });
 
-test('last connect step: download text only while the agent is missing', () => {
-  assert.strictEqual(A.agentStep('dsh', null), '客戶電腦下載 DSH（約 180 MB）、解壓（約 40 秒）並啟動 Agent');
-  assert.strictEqual(A.agentStep('dsh', undefined), '客戶電腦下載 DSH（約 180 MB）、解壓（約 40 秒）並啟動 Agent');
+test('last connect step: one wording true either way until the agent is known to be installed (VM 3.5.0 O-1)', () => {
+  // the connect dialog shows it before the first Status (undefined), so missing (null) and unknown read the same
+  assert.strictEqual(A.agentStep('dsh', null), '客戶電腦啟動 Agent（第一次要先下載 DSH 約 180 MB、解壓約 1 分鐘）');
+  assert.strictEqual(A.agentStep('dsh', undefined), '客戶電腦啟動 Agent（第一次要先下載 DSH 約 180 MB、解壓約 1 分鐘）');
   assert.strictEqual(A.agentStep('dsh', '0.3.0-rc.2'), '啟動 Agent');
-  assert.strictEqual(A.agentStep('opencode', null), '客戶電腦下載 OpenCode（約 130 MB）並啟動 Agent');
+  assert.strictEqual(A.agentStep('opencode', null), '客戶電腦啟動 Agent（第一次要先下載 OpenCode 約 130 MB）');
+  assert.strictEqual(A.agentStep('opencode', undefined), '客戶電腦啟動 Agent（第一次要先下載 OpenCode 約 130 MB）');
   assert.strictEqual(A.agentStep('opencode', '2.4.3'), '啟動 Agent');
 });
 

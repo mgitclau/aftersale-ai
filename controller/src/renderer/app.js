@@ -784,7 +784,7 @@ function agentBoxHTML() {
   const stress = `<div><small>壓力測試工具</small><b>7-Zip · MemoryChecker · fio · smartctl · memtest_vulkan</b><br><span class="hint">開源，缺少時自動下載${S.stressTools && S.stressTools.version ? '（第 ' + esc(S.stressTools.version) + ' 版）' : ''}；顯示卡項目未實測</span></div>`;
   const source = dsh ? `<div><small>組件來源</small><b>官方 npm 套件，公司打包</b><br><span class="hint">含 Node.js；缺少時自動下載，核對 SHA256</span></div>` : `<div><small>組件來源</small><b>官方發佈檔</b><br><span class="hint">缺少時自動下載，核對 SHA256</span></div>`;
   return `<div class="field"><label>Agent 軟體<span class="hint" style="float:right">之後新連上的客戶用這一套；客戶電腦沒有就自動下載</span></label>
-  <div class="agent-opts">${opt('dsh', 'DSH（DeepSeek Harness）· 預設', '畫面操作用 DSH 內建的 Computer Use<br>第一次下載約 180 MB、解壓約 40 秒<br>介面只有簡體中文')}${opt('opencode', 'OpenCode', '畫面操作用 Windows-MCP<br>第一次下載約 130 MB<br>介面有繁體中文')}</div></div>
+  <div class="agent-opts">${opt('dsh', 'DSH（DeepSeek Harness）· 預設', '畫面操作用 DSH 內建的 Computer Use<br>第一次下載約 180 MB、解壓約 1 分鐘<br>介面只有簡體中文')}${opt('opencode', 'OpenCode', '畫面操作用 Windows-MCP<br>第一次下載約 130 MB<br>介面有繁體中文')}</div></div>
   <div class="ver ver2"><div><small>Agent 目標版本</small><select data-change="setTargetVer">${vers.map(v => `<option value="${esc(v)}" ${v === tv ? 'selected' : ''}>${esc(A.name)} ${esc(v)}</option>`).join('')}</select><br><span class="hint">只列公司測試過的${dsh ? '；DSH 還是預覽版，每次升級都要重新測試' : ''}</span></div><div><small>畫面操作組件</small><b>${dsh ? esc(A.screen) : 'Windows-MCP ' + esc(S.manifest.windowsMcp || '')}</b><br><span class="hint">${dsh ? '官方只支援 Windows 11 x64。每個應用第一次被操作時，你在 Agent 介面按「允许」' : '只開放畫面工具'}</span></div>${stress}${source}</div>`;
 }
 ACT.pickAgent = async k => {
