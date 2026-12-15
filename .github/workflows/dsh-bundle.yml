@@ -1,0 +1,71 @@
+name: dsh-bundle
+
+# Builds the offline DeepSeek Harness (DSH) bundle (official Node.js zip + npm ci of components/dsh, LibreOffice and
+# sherpa-onnx removed) natively on x64 and ARM64 Windows and smoke-tests each zip (--version, then `dsh web` until the
+# ready line). Push a tag dsh-v<dsh version>-<bundle>, e.g. dsh-v0.3.0-rc.2-as1, to publish the zips as a GitHub Release
+# that the controlled program downloads (SHA256 and size pinned in components/manifest.json "dsh").
+on:
+  workflow_dispatch:
+  push:
+    tags: ['dsh-v*']
+  pull_request:
+    paths: ['components/dsh/**', 'scripts/build-dsh.ps1', '.github/workflows/dsh-bundle.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-2025 }
+          - { arch: arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build, package and smoke-test
+        shell: pwsh
+        run: |
+          $v = if ($env:GITHUB_REF -like 'refs/tags/dsh-v*') { $env:GITHUB_REF_NAME.Substring(5) } else { '' }
+          ./scripts/build-dsh.ps1 -Arch ${{ matrix.arch }} -BundleVersion $v -OutDir dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dsh-${{ matrix.arch }}
+          path: dist/*
+          compression-level: 0
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/dsh-v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dsh-*
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums and write release notes
+        run: |
+          cd dist
+          sha256sum -c *.sha256
+          v="${GITHUB_REF_NAME#dsh-v}"
+          {
+            echo "AfterSale offline bundle of DeepSeek Harness ${v%-*} (npm \`@deepseek-ai/dsh\`, MIT, https://github.com/deepseek-ai/deepseek-harness) with the official Node.js 24.24.0 runtime (\`node.exe\` only)."
+            echo "Installed with \`npm ci --omit=dev --ignore-scripts\` from the committed \`components/dsh/package-lock.json\` on native x64 and ARM64 Windows; LibreOffice (Office preview) and sherpa-onnx removed."
+            echo "Upstream files are unmodified. Sources and licenses: \`SOURCES.md\` and \`licenses/\` inside each zip."
+            echo "Downloaded by the AfterSale controlled program; SHA256 and size are pinned in components/manifest.json (\`dsh\`)."
+            echo
+            echo '| Asset | Bytes | SHA256 |'
+            echo '|---|---|---|'
+            for f in *.zip; do echo "| \`$f\` | $(stat -c %s "$f") | \`$(cut -d' ' -f1 "$f.sha256")\` |"; done
+          } > ../notes.md
+          cat ../notes.md
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          body_path: notes.md
+          make_latest: false
+          prerelease: ${{ contains(github.ref_name, '-test') }}

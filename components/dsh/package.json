@@ -1,0 +1,8 @@
+{
+  "name": "aftersale-dsh",
+  "private": true,
+  "description": "AfterSale offline bundle of DeepSeek Harness: scripts/build-dsh.ps1 installs this with npm ci --omit=dev --ignore-scripts on win32-x64 and win32-arm64.",
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.3.0-rc.2"
+  }
+}
