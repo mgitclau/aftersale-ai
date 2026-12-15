@@ -1,5 +1,5 @@
 {
-  "_comment": "Pinned third-party components. Only versions listed here can be installed. SHA256 is checked before use. Compiled into the controlled program; the controller reads opencode versions for its 'Agent 目標版本' list. 'rustdesk' = official RustDesk, bundled by the controller only. 'aftersalerd' = our renamed RustDesk 1.5.3 build (github.com/mgitclau/rustdesk), embedded in the controlled program only (own config dir/IPC/process name, so a customer's own RustDesk is never touched); since 1.5.3-as2 a headless engine without UI.",
+  "_comment": "Pinned third-party components. Only versions listed here can be installed. SHA256 is checked before use. Compiled into the controlled program; the controller reads the opencode and dsh versions for its 'Agent 目標版本' lists. 'rustdesk' = official RustDesk, bundled by the controller only. 'aftersalerd' = our renamed RustDesk 1.5.3 build (github.com/mgitclau/rustdesk), embedded in the controlled program only (own config dir/IPC/process name, so a customer's own RustDesk is never touched); since 1.5.3-as2 a headless engine without UI.",
   "rustdesk": {
     "version": "1.5.3",
     "x64": {
@@ -44,7 +44,7 @@
     }
   },
   "dsh": {
-    "_comment": "3.5.0 DeepSeek Harness bundle (Node 24.24.0 + npm ci of @deepseek-ai/dsh, LibreOffice removed), built by .github/workflows/dsh-bundle.yml, release dsh-v<version>-<bundle>. Controlled program only. TBD = not released yet.",
+    "_comment": "3.5.0 DeepSeek Harness bundle (Node 24.24.0 + npm ci of @deepseek-ai/dsh, LibreOffice removed), built by .github/workflows/dsh-bundle.yml, release dsh-v<version>-<bundle>. Downloaded by the controlled program; the controller only reads the version list. TBD = not released yet.",
     "default": "0.3.0-rc.2",
     "versions": {
       "0.3.0-rc.2": {
