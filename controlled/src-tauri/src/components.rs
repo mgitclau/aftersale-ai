@@ -325,15 +325,27 @@ async fn unpack_dsh(app: &Arc<App>, zip: &Path, dir: &Path, sha: &str, progress:
         std::fs::write(staging2.join(".installed"), &sha2).map_err(|e| e.to_string())?;
         remove_dir_retry(&dir2);
         std::fs::rename(&staging2, &dir2).map_err(|e| format!("安裝 DSH 失敗：{e}"))?;
-        // other versions / architectures and leftovers (one DSH at a time)
+        // Other versions / architectures and leftovers (one DSH at a time): renamed out of the way at once, deleted
+        // in the background (42k files take ~20 s; the agent must not wait for that). Leftovers of an interrupted
+        // deletion go with the next install.
+        let mut old = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&root2) {
             for e in rd.flatten() {
                 let p = e.path();
                 if p.is_dir() && !crate::paths::same_path(&p, &dir2) {
-                    log::info!("removing old DSH folder {}", p.display());
-                    remove_dir_retry(&p);
+                    let gone = root2.join(format!("_old{}", aftersale_core::util::random_hex(3)));
+                    old.push(if std::fs::rename(&p, &gone).is_ok() { gone } else { p });
                 }
             }
+        }
+        if !old.is_empty() {
+            std::thread::spawn(move || {
+                for p in old {
+                    let t = Instant::now();
+                    remove_dir_retry(&p);
+                    log::info!("removed old DSH folder {} in {} ms", p.display(), t.elapsed().as_millis());
+                }
+            });
         }
         Ok(())
     })
@@ -364,10 +376,15 @@ fn extract_zip_parallel(zip_path: &Path, dest: &Path, done: &AtomicUsize, total:
         }
     }
     drop(ar);
-    total.store(files.len(), Ordering::SeqCst);
+    // progress counts folders too: creating ~5k folders takes a while before the first file
+    total.store(dirs.len() + files.len(), Ordering::SeqCst);
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     for d in &dirs {
+        if stop.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
         std::fs::create_dir_all(dest.join(d)).map_err(|e| format!("{}: {e}", d.display()))?;
+        done.fetch_add(1, Ordering::SeqCst);
     }
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 6);
     let err: Mutex<Option<String>> = Mutex::new(None);
