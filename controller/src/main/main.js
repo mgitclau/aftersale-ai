@@ -8,7 +8,8 @@ const { app, BrowserWindow, ipcMain, Menu, clipboard, dialog, safeStorage, scree
 // ASCII user data folder (the product name is Chinese) — must be set before 'ready'.
 app.setPath('userData', process.env.AS_USER_DATA || path.join(app.getPath('appData'), 'AfterSaleController'));
 app.setAppUserModelId('com.aftersale.controller');
-// Traditional Chinese everywhere (also makes the embedded OpenCode UI pick 繁體中文 instead of the OS language).
+// Traditional Chinese everywhere (also makes the embedded OpenCode UI pick 繁體中文 instead of the OS language;
+// DSH has no Traditional pack and shows Simplified Chinese — decided for 3.5.0).
 app.commandLine.appendSwitch('lang', 'zh-TW');
 
 const { Store } = require('./store');
@@ -21,6 +22,7 @@ const { fetchModelList } = require('./models');
 const HW = require('./hwinfo');
 const { buildAgentConfig } = require('./agentconfig');
 const P = require('../shared/providers');
+const A = require('../shared/agents');
 const danger = require('../shared/danger');
 const ids = require('../shared/ids');
 const { CATS, MAX_TPL } = require('../shared/templates');
@@ -56,21 +58,27 @@ function loadManifest() {
   for (const f of candidates) {
     try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (_) {}
   }
-  return { opencode: { default: '2.4.3', versions: { '2.4.3': {} } }, rustdesk: { version: '1.5.3' }, windowsMcp: { version: '0.9.1' }, rustdeskServer: { host: '', relay: '', key: '' } };
+  return { opencode: { default: '2.4.3', versions: { '2.4.3': {} } }, dsh: { default: '0.3.0-rc.2', versions: { '0.3.0-rc.2': {} } }, rustdesk: { version: '1.5.3' }, windowsMcp: { version: '0.9.1' }, rustdeskServer: { host: '', relay: '', key: '' } };
 }
 
-function versions() {
-  return Object.keys((manifest.opencode && manifest.opencode.versions) || {}).sort(cmpVer);
+// Versions of one agent kind in the built-in manifest (opencode | dsh, spec 3.5.0 §2.2). The DSH entry is listed even
+// while its bundle is a placeholder (sha256 TBD): the controlled side reports that, the controller only picks versions.
+function manifestEntry(kind) { const m = manifest[kind === 'dsh' ? 'dsh' : 'opencode']; return m && typeof m === 'object' && m.versions && typeof m.versions === 'object' ? m : null; }
+function versions(kind) {
+  const m = manifestEntry(kind);
+  return m ? Object.keys(m.versions).filter(v => !v.startsWith('_')).sort(A.cmpVer) : [];
 }
-function cmpVer(a, b) {
-  const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
-  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
-  return 0;
+// Target version of one agent kind: the staff's choice if the manifest has it, else the manifest default (§5.1).
+function targetVersion(kind) {
+  const k = kind === 'dsh' ? 'dsh' : 'opencode';
+  const list = versions(k);
+  const v = store.settings.targetVersions && store.settings.targetVersions[k];
+  if (v && list.includes(v)) return v;
+  const m = manifestEntry(k);
+  return (m && list.includes(m.default) ? m.default : list.slice(-1)[0]) || null;
 }
-function targetVersion() {
-  const v = store.settings.targetVersion;
-  return v && versions().includes(v) ? v : (manifest.opencode && manifest.opencode.default) || versions().slice(-1)[0];
-}
+function targetVersions() { return { opencode: targetVersion('opencode'), dsh: targetVersion('dsh') }; }
+function manifestDefault(kind) { const m = manifestEntry(kind); return (m && versions(kind).includes(m.default) && m.default) || versions(kind).slice(-1)[0] || null; }
 
 function serverConfig() {
   const r = store.settings.rustdesk;
@@ -80,8 +88,10 @@ function serverConfig() {
 
 function staffName() { return (store.settings.staffName || '').trim() || '客服'; }
 
-function agentConfig() {
-  return buildAgentConfig({ settings: store.settings, apiKey: store.getApiKey(), targetVersion: targetVersion() });
+// AgentConfig for one tab: its own agent kind (fixed at connect) and that kind's target version (§5.2).
+function agentConfig(kind) {
+  const k = kind === 'dsh' ? 'dsh' : 'opencode';
+  return buildAgentConfig({ settings: store.settings, apiKey: store.getApiKey(), agent: k, targetVersion: targetVersion(k) });
 }
 
 // ---------- customers ----------
@@ -133,6 +143,7 @@ function ctxFor() {
     controllerId: () => store.controllerId(),
     leftovers: () => leftovers,
     staffName, agentConfig, serverConfig, targetVersion,
+    agentKind: () => store.settings.agentKind,
     hwinfoFiles: () => store.hwinfoFiles(),
     embedMode: () => process.env.AS_EMBED_MODE || (store.settings.embedMode === 'separate' ? 'separate' : 'owned'),
     parentHwnd, toPhysical, relayout,
@@ -145,7 +156,8 @@ function ctxFor() {
     onPending: conn => {
       if (!lastLayout || lastLayout.activeRid !== conn.rid || lastLayout.page !== 'work') {
         const cu = getCustomer(conn.rid);
-        toast(`${(cu && cu.name) || conn.name || ids.fmtId(conn.rid)} 的 Agent 在等你確認一個命令`);
+        // DSH also waits for questions (Computer Use consent cards are questions), not only for commands
+        toast(`${(cu && cu.name) || conn.name || ids.fmtId(conn.rid)} 的 Agent 在等你確認${conn.kind === 'dsh' ? '' : '一個命令'}`);
       }
     }
   };
@@ -163,7 +175,9 @@ function updateCustomerFromStatus(conn) {
     at: Date.now(), os: sys.os || null, machineName: sys.machineName || null,
     cpu: sys.cpu ? { name: sys.cpu.name } : null, gpus: (sys.gpus || []).map(g => ({ name: g.name })),
     memory: sys.memory ? { totalMB: sys.memory.totalMB } : null, disks: sys.disks || [],
-    restorePoint: st.restorePoint || null, opencode: (st.components && st.components.opencode) || (st.agent && st.agent.version) || null,
+    restorePoint: st.restorePoint || null, opencode: A.installedVersion(st, 'opencode'),
+    // 3.5.0: the tab's agent and its installed version (電腦狀態 → AI 組件 while offline)
+    agent: conn.kind ? { kind: conn.kind, version: A.installedVersion(st, conn.kind) } : null,
     // 3.4.0: what is left on the customer PC after 斷開 (電腦狀態 → HWiNFO strip while offline)
     hwinfo: st.tools && st.tools.hwinfo ? pickHw(st.tools.hwinfo) : null
   };
@@ -276,8 +290,11 @@ function publicState() {
     version: app.getVersion(), platform: process.platform, arch: process.arch,
     devDirect: !!direct, rustdeskOk: !!(rustdesk && rustdesk.available()),
     settings: store.publicSettings(),
-    manifest: { versions: versions(), defaultVersion: manifest.opencode && manifest.opencode.default, server: manifest.rustdeskServer, rustdesk: manifest.rustdesk && manifest.rustdesk.version, windowsMcp: manifest.windowsMcp && manifest.windowsMcp.version },
-    targetVersion: targetVersion(),
+    manifest: {
+      agents: { opencode: { versions: versions('opencode'), default: manifestDefault('opencode') }, dsh: { versions: versions('dsh'), default: manifestDefault('dsh') } },
+      server: manifest.rustdeskServer, rustdesk: manifest.rustdesk && manifest.rustdesk.version, windowsMcp: manifest.windowsMcp && manifest.windowsMcp.version
+    },
+    targetVersions: targetVersions(),
     customers: allCustomers(),
     templates: store.templates, usage: store.usage, cats: CATS, maxTemplates: MAX_TPL,
     danger: { entries: danger.ENTRIES, unknown: danger.UNKNOWN_ASK },
@@ -307,7 +324,12 @@ function registerIpc() {
       if (typeof p.danger.unknownAsk === 'boolean') s.danger.unknownAsk = p.danger.unknownAsk;
     }
     if (p.defaultAction === 'allow' || p.defaultAction === 'ask') s.defaultAction = p.defaultAction;
-    if (typeof p.targetVersion === 'string' && versions().includes(p.targetVersion)) s.targetVersion = p.targetVersion;
+    // 3.5.0 (spec §5.1): default agent for new connections; target version per agent (must be in the manifest).
+    // Connected tabs keep their agent until they reconnect.
+    if (A.isKind(p.agentKind)) s.agentKind = p.agentKind;
+    if (p.targetVersions && typeof p.targetVersions === 'object') {
+      for (const k of A.KINDS) if (typeof p.targetVersions[k] === 'string' && versions(k).includes(p.targetVersions[k])) s.targetVersions[k] = p.targetVersions[k];
+    }
     if (p.rustdesk) {
       if (p.rustdesk.mode === 'builtin' || p.rustdesk.mode === 'custom') s.rustdesk.mode = p.rustdesk.mode;
       if (p.rustdesk.custom) for (const k of ['host', 'relay', 'key']) if (typeof p.rustdesk.custom[k] === 'string') s.rustdesk.custom[k] = p.rustdesk.custom[k].trim().slice(0, 200);
@@ -317,8 +339,8 @@ function registerIpc() {
     if (['owned', 'separate'].includes(p.embedMode)) s.embedMode = p.embedMode;
     store.saveSettings();
     const pub = store.publicSettings();
-    send('settings', { settings: pub, targetVersion: targetVersion() });
-    return { ok: true, settings: pub, targetVersion: targetVersion() };
+    send('settings', { settings: pub, targetVersions: targetVersions() });
+    return { ok: true, settings: pub, targetVersions: targetVersions() };
   });
 
   // 系統設定 → Agent 與模型 (spec 3.4.0 §2.1). d = { provider, region, model, custom, keys: { <provider>: typed key } }
@@ -349,7 +371,7 @@ function registerIpc() {
       for (const cn of conns.values()) if (cn.state === 'connected') { await cn.pushConfig(); if (!cn.configError) pushed++; }
     }
     const pub = store.publicSettings();
-    send('settings', { settings: pub, targetVersion: targetVersion() });
+    send('settings', { settings: pub, targetVersions: targetVersions() });
     return { ok: true, pushed, encrypted, configured: store.modelConfigured(), settings: pub };
   });
 
@@ -381,7 +403,7 @@ function registerIpc() {
       store.saveSettings();
     }
     const pub = store.publicSettings();
-    if (res.ok && !res.builtin) send('settings', { settings: pub, targetVersion: targetVersion() });
+    if (res.ok && !res.builtin) send('settings', { settings: pub, targetVersions: targetVersions() });
     return { ...res, settings: pub };
   });
 
@@ -399,7 +421,7 @@ function registerIpc() {
     store.setHwinfoFile(kind, imp.meta);
     log(kind === 'zip' ? `hwinfo zip: ${imp.meta.name} ${imp.meta.size} bytes, ${imp.meta.exes.join('+')}` : `hwinfo key file set (${imp.meta.size} bytes)`);
     const pub = store.publicSettings();
-    send('settings', { settings: pub, targetVersion: targetVersion() });
+    send('settings', { settings: pub, targetVersions: targetVersions() });
     return { ok: true, meta: { name: imp.meta.name }, settings: pub };
   });
 
@@ -407,7 +429,7 @@ function registerIpc() {
     if (kind !== 'zip' && kind !== 'key') return { ok: false };
     store.clearHwinfoFile(kind);
     const pub = store.publicSettings();
-    send('settings', { settings: pub, targetVersion: targetVersion() });
+    send('settings', { settings: pub, targetVersions: targetVersions() });
     return { ok: true, settings: pub };
   });
 
@@ -422,7 +444,7 @@ function registerIpc() {
     if (typeof x.cleanup === 'boolean') h.cleanup = x.cleanup;
     store.saveSettings();
     const pub = store.publicSettings();
-    send('settings', { settings: pub, targetVersion: targetVersion() });
+    send('settings', { settings: pub, targetVersions: targetVersions() });
     return { ok: true, settings: pub };
   });
 
@@ -565,7 +587,7 @@ if (!app.requestSingleInstanceLock()) {
       direct = rid => map[rid] || def;
       log('dev direct mode (no RustDesk): default port ' + def);
     }
-    log(`start v${app.getVersion()} ${process.platform}/${process.arch} rustdesk=${exe || 'missing'}`);
+    log(`start v${app.getVersion()} ${process.platform}/${process.arch} rustdesk=${exe || 'missing'} agent=${store.settings.agentKind} opencode=${targetVersion('opencode')} dsh=${targetVersion('dsh')}`);
     // N-1: a controller that crashed or was killed leaves its RustDesk windows behind, still connected to the customer
     // (the remote window floats on the desktop, the hidden tunnel keeps its port). Nothing in this new process owns
     // them yet, so every "AS-" RustDesk window is a leftover: close it. The customer side then shows 等待連線 and the

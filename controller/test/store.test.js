@@ -80,6 +80,37 @@ test('3.3.1 settings are migrated once (backup kept, key moves to the provider)'
   assert.ok(s2.modelConfigured());
 });
 
+test('3.5.0: agentKind defaults to DSH (also for 3.4.0 settings); the old targetVersion becomes targetVersions.opencode', () => {
+  const fresh = new Store(tmp(), crypto);
+  assert.strictEqual(fresh.settings.agentKind, 'dsh');
+  assert.deepStrictEqual(fresh.settings.targetVersions, { opencode: null, dsh: null });
+  assert.strictEqual('targetVersion' in fresh.settings, false);
+  // a 3.4.0 settings.json: no agentKind, one OpenCode targetVersion
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ staffName: '小陳', model: { provider: 'deepseek', region: 'global', model: 'deepseek-flash', keysEnc: {} }, targetVersion: '2.4.3', defaultAction: 'ask' }));
+  const s = new Store(dir, crypto);
+  assert.strictEqual(s.settings.agentKind, 'dsh');
+  assert.deepStrictEqual(s.settings.targetVersions, { opencode: '2.4.3', dsh: null });
+  assert.strictEqual('targetVersion' in s.settings, false);
+  assert.strictEqual(s.settings.defaultAction, 'ask');
+  s.saveSettings();
+  const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
+  assert.strictEqual(onDisk.agentKind, 'dsh');
+  assert.strictEqual(onDisk.targetVersion, undefined);
+  // a 3.5.0 file is read as stored; junk is repaired
+  const dir2 = tmp();
+  fs.writeFileSync(path.join(dir2, 'settings.json'), JSON.stringify({ agentKind: 'opencode', targetVersions: { opencode: '2.4.4', dsh: '0.3.0-rc.2' }, targetVersion: '2.4.3' }));
+  const s2 = new Store(dir2, crypto);
+  assert.strictEqual(s2.settings.agentKind, 'opencode');
+  assert.deepStrictEqual(s2.settings.targetVersions, { opencode: '2.4.4', dsh: '0.3.0-rc.2' }, 'targetVersions wins over the old key');
+  const dir3 = tmp();
+  fs.writeFileSync(path.join(dir3, 'settings.json'), JSON.stringify({ agentKind: 'claude', targetVersions: { opencode: 5, dsh: ' ' } }));
+  const s3 = new Store(dir3, crypto);
+  assert.strictEqual(s3.settings.agentKind, 'dsh');
+  assert.deepStrictEqual(s3.settings.targetVersions, { opencode: null, dsh: null });
+  assert.strictEqual(s3.publicSettings().agentKind, 'dsh');
+});
+
 test('HWiNFO settings: files must still exist with the recorded size; dest is re-validated', () => {
   const dir = tmp();
   fs.mkdirSync(path.join(dir, 'hwinfo'));

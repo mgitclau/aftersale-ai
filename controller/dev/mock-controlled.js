@@ -1,14 +1,20 @@
 #!/usr/bin/env node
 'use strict';
 // Mock of the controlled program's service B (docs/contract.md §2–§3) for developing the controller
-// without RustDesk. Two agent modes:
+// without RustDesk. Agent modes:
 //   - fake (default): simulates download → install → start, and serves a tiny fake OpenCode page
 //     (with /api/session/active, /permission, /form, /interrupt so the tab states can be exercised);
+//   - fake DSH (3.5.0, when the controller sends agent "dsh"): a tiny fake DSH page with DSH's auth (startup token →
+//     dsh-auth-<sha256(Host)> cookie) and RPC envelope (POST /api/session/list | state | cancel | create | prompt);
 //   - real: MOCK_OPENCODE_BIN=/path/to/opencode runs a real `opencode serve` with the received config
 //     and reverse-proxies to it (Host unchanged, streaming, WebSocket upgrade) exactly like contract §2.
 //
-// Usage: node dev/mock-controlled.js [--port 47321] [--id 123456789] [--slow] [--old] [--no-admin] [--arch arm64]
-//   --old       behave like a 3.3.x controlled program: no Status.tools, no PUT /tools/hwinfo (404)
+// Usage: node dev/mock-controlled.js [--port 47321] [--id 123456789] [--slow] [--old] [--v340] [--no-admin] [--arch arm64]
+//   --old       behave like a 3.3.x controlled program: no Status.tools, no PUT /tools/hwinfo (404), no Info.agents
+//   --v340      behave like a 3.4.0 controlled program: no Info.agents (OpenCode only), no DSH
+//   --pair-token  DSH pair answers the fallback {"path":"/?token=…"} instead of {"path":"/","cookie":{…}}
+//   --pair-bad-cookie  DSH pair answers a cookie the fake DSH does not accept (the view must fail, not stay on a 401)
+//   --capture-disabled  Status.system.captureService = "disabled";  --win10  Windows 10 build (19045)
 //   --no-admin  admin=false (HWiNFO strip → 需管理員權限)
 //   MOCK_HW_RATE=<bytes/s> throttles the HWiNFO upload (default 3 MB/s); MOCK_HW_FAIL=<error code> answers that error
 //   (MOCK_HW_FAIL_FROM=2: only from the second upload on, e.g. in_use after a first good one).
@@ -27,6 +33,11 @@ const PORT = Number(arg('port', process.env.MOCK_PORT || 47321));
 const RID = arg('id', process.env.MOCK_ID || '123456789');
 const SLOW = process.argv.includes('--slow');
 const OLD = process.argv.includes('--old');
+const V340 = OLD || process.argv.includes('--v340');
+const PAIR_TOKEN = process.argv.includes('--pair-token');
+const PAIR_BAD = process.argv.includes('--pair-bad-cookie'); // DSH pair answers a cookie DSH never issued (→ 401)
+const CAPTURE_OFF = process.argv.includes('--capture-disabled');
+const WIN10 = process.argv.includes('--win10');
 const ADMIN = !process.argv.includes('--no-admin');
 const ARCH = arg('arch', 'x64');
 const HW_RATE = Number(process.env.MOCK_HW_RATE || 3 * 1024 * 1024);
@@ -36,15 +47,18 @@ const HW_FAIL_FROM = Number(process.env.MOCK_HW_FAIL_FROM || 1); // MOCK_HW_FAIL
 let hwUploads = 0;
 const { zipEntryNames } = require('../src/main/hwinfo');
 const OC_BIN = process.env.MOCK_OPENCODE_BIN || '';
-const MANIFEST = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'components', 'manifest.json'), 'utf8')); } catch (_) { return { opencode: { versions: { '2.4.3': {} } } }; } })();
+const MANIFEST = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'components', 'manifest.json'), 'utf8')); } catch (_) { return { opencode: { default: '2.4.3', versions: { '2.4.3': {} } }, dsh: { default: '0.3.0-rc.2', versions: { '0.3.0-rc.2': {} } } }; } })();
+const KIND_NAME = { opencode: 'OpenCode', dsh: 'DSH' };
 
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 // ---------- state ----------
 let session = null; // { token, staffName, controllerId, since, last }
 let config = null; // AgentConfig (memory only)
-let installed = process.env.MOCK_INSTALLED || null; // OpenCode version "installed"
-const agent = { state: 'waiting_config', detail: null, progress: null, version: installed, error: null };
+const inst = { opencode: process.env.MOCK_INSTALLED || null, dsh: process.env.MOCK_INSTALLED_DSH || null }; // "installed" versions
+let kind = 'opencode'; // agent of the stored config, else of the session/open prefetch (contract 3.5.0 §1.4)
+const agent = { state: 'waiting_config', detail: null, progress: null, version: inst.opencode, error: null };
+const last = { open: null, config: null, update: null, pair: 0 }; // GET /__as/v1/_mock (tests)
 let oc = null; // real OpenCode: { proc, port, password }
 let timers = [];
 const fake = { active: {}, pending: {}, sessions: [] }; // fake OpenCode state
@@ -60,21 +74,30 @@ function later(ms, fn) { timers.push(setTimeout(fn, SLOW ? ms * 3 : ms)); }
 function startAgent(version) {
   clearTimers();
   stopRealOc();
-  const v = version || (config && config.targetVersion) || '2.4.3';
+  const k = kind;
+  const name = KIND_NAME[k];
+  const v = version || (config && config.targetVersion) || (MANIFEST[k] && MANIFEST[k].default) || '2.4.3';
   const run = () => {
-    setAgent({ state: 'starting', detail: '啟動 Agent', progress: null, error: null });
-    if (OC_BIN) startRealOc().then(() => setAgent({ state: 'running', detail: null, version: installed })).catch(e => setAgent({ state: 'error', error: '啟動失敗：' + e.message, detail: null }));
-    else later(1200, () => setAgent({ state: 'running', detail: null, version: installed }));
+    setAgent({ state: 'starting', detail: k === 'dsh' ? '啟動 DSH…' : '啟動 Agent', progress: null, error: null, version: inst[k] });
+    if (OC_BIN && k === 'opencode') startRealOc().then(() => setAgent({ state: 'running', detail: null, version: inst[k] })).catch(e => setAgent({ state: 'error', error: '啟動失敗：' + e.message, detail: null }));
+    else later(1200, () => setAgent({ state: 'running', detail: null, version: inst[k] }));
   };
-  if (installed === v) return run();
+  if (inst[k] === v) return run();
   let p = 0;
-  setAgent({ state: 'downloading', detail: `下載 OpenCode ${v}（0%）`, progress: 0, error: null });
+  setAgent({ state: 'downloading', detail: `下載 ${name} ${v}（0%）`, progress: 0, error: null });
   const step = () => {
     p = Math.min(1, p + 0.17);
-    setAgent({ detail: `下載 OpenCode ${v}（${Math.round(p * 100)}%）`, progress: p });
+    setAgent({ detail: `下載 ${name} ${v}（${Math.round(p * 100)}%）`, progress: p });
     if (p < 1) return later(400, step);
+    if (k === 'dsh') {
+      // ~43k files: the real program shows unpack progress (spec 3.5.0 §3.1)
+      let u = 0;
+      setAgent({ state: 'installing', detail: '解壓 DSH（0%）', progress: 0 });
+      const unpack = () => { u = Math.min(1, u + 0.25); setAgent({ detail: `解壓 DSH（${Math.round(u * 100)}%）`, progress: u }); if (u < 1) return later(300, unpack); inst.dsh = v; run(); };
+      return later(300, unpack);
+    }
     setAgent({ state: 'installing', detail: `核對與安裝 OpenCode ${v}`, progress: null });
-    later(900, () => { installed = v; run(); });
+    later(900, () => { inst.opencode = v; run(); });
   };
   later(400, step);
 }
@@ -83,6 +106,7 @@ function stopAgent(reason) {
   clearTimers();
   stopRealOc();
   fake.active = {}; fake.pending = {};
+  for (const x of dshFake.sessions) { x.running = false; x.pending = []; }
   setAgent({ state: reason === 'close' ? 'waiting_config' : 'stopped', detail: null, progress: null });
 }
 
@@ -184,13 +208,14 @@ function statusJson() {
   const total = Math.round(os.totalmem() / 1048576), free = Math.round(os.freemem() / 1048576);
   return {
     session: { active: !!session, staffName: session ? session.staffName : null, since: session ? new Date(session.since).toISOString() : null },
-    agent: { ...agent },
-    components: { opencode: installed, windowsMcp: installed ? '0.9.1' : null },
+    agent: V340 ? { ...agent } : { ...agent, kind: config || session ? kind : null },
+    components: V340 ? { opencode: inst.opencode, windowsMcp: inst.opencode ? '0.9.1' : null } : { opencode: inst.opencode, windowsMcp: inst.opencode ? '0.9.1' : null, dsh: inst.dsh },
     restorePoint: session ? { state: Date.now() - session.since > 3000 ? 'created' : 'creating', at: new Date(session.since + 3000).toISOString(), message: null } : { state: 'pending', at: null, message: null },
     admin: ADMIN,
     ...(OLD ? {} : { tools: { hwinfo: { ...hwinfo }, stress: { ...stress } } }),
     system: {
-      os: { caption: 'Microsoft Windows 11 家用版（模擬）', version: '10.0.26100', build: '26100', arch: 'x64' },
+      os: WIN10 ? { caption: 'Microsoft Windows 10 家用版（模擬）', version: '22H2', build: '19045.6456', arch: ARCH } : { caption: 'Microsoft Windows 11 家用版（模擬）', version: '24H2', build: '26100.4061', arch: ARCH },
+      ...(V340 ? {} : { captureService: CAPTURE_OFF ? 'disabled' : 'ok' }),
       machineName: 'MOCK-PC-' + RID.slice(-3), user: 'mock',
       cpu: { name: (os.cpus()[0] || {}).model || 'CPU', loadPct: cpuLoad(), tempC: 50 + Math.round(Math.random() * 20) },
       gpus: [{ name: 'Mock GPU', loadPct: Math.round(Math.random() * 30), tempC: null }],
@@ -214,7 +239,8 @@ function authed(req) {
 }
 
 async function api(req, res, p) {
-  if (req.method === 'GET' && p === '/info') return sendJson(res, 200, { product: 'aftersale-controlled', version: OLD ? '3.3.1-mock' : '3.4.0-mock', arch: ARCH, rustdeskId: RID, admin: ADMIN, machineName: 'MOCK-PC-' + RID.slice(-3), sessionActive: !!session });
+  if (req.method === 'GET' && p === '/info') return sendJson(res, 200, { product: 'aftersale-controlled', version: OLD ? '3.3.1-mock' : V340 ? '3.4.0-mock' : '3.5.0-mock', arch: ARCH, rustdeskId: RID, admin: ADMIN, machineName: 'MOCK-PC-' + RID.slice(-3), sessionActive: !!session, ...(V340 ? {} : { agents: ['opencode', 'dsh'] }) });
+  if (req.method === 'GET' && p === '/_mock') return sendJson(res, 200, last); // mock only: what the controller sent
   if (req.method === 'POST' && p === '/session/open') {
     const b = await readBody(req) || {};
     const cid = typeof b.controllerId === 'string' && /^[0-9A-Za-z_-]{8,64}$/.test(b.controllerId) ? b.controllerId : '';
@@ -223,6 +249,8 @@ async function api(req, res, p) {
     if (session && Date.now() - session.last < 20000 && !resumed) return sendJson(res, 409, { error: 'busy' });
     if (session) closeSession(resumed ? 'replaced by the same controller' : 'replaced after timeout');
     session = { token: crypto.randomBytes(24).toString('hex'), staffName: b.staffName || '客服', controllerId: cid, since: Date.now(), last: Date.now() };
+    last.open = { ...b };
+    if (!V340) kind = b.agent === 'dsh' ? 'dsh' : 'opencode'; // contract 3.5.0 §1.2 (absent/unknown → opencode)
     if (!OLD) setTimeout(() => { if (session) Object.assign(stress, { state: 'ready', version: '1', dir: `C:\\Users\\mock\\AppData\\Local\\AfterSale\\components\\stress\\1-${ARCH}` }); }, 3000);
     log('session open by', session.staffName, 'controller', b.controllerVersion, resumed ? '(resumed)' : '');
     return sendJson(res, 200, { token: session.token, heartbeatMs: 5000, timeoutMs: 20000, resumed });
@@ -232,13 +260,25 @@ async function api(req, res, p) {
   if (req.method === 'PUT' && p === '/agent/config') {
     const b = await readBody(req);
     if (!b || !b.model || !Array.isArray(b.danger)) return sendJson(res, 400, { error: 'bad config' });
-    config = b;
-    log(`config: ${b.model.format} ${b.model.baseUrl} ${b.model.model} vision=${b.model.vision} context=${b.model.context} maxOutput=${b.model.maxOutput} reasoningField=${b.model.reasoningField} hwinfoDir=${b.tools && b.tools.hwinfoDir} danger=${b.danger.length} default=${b.defaultAction} target=${b.targetVersion} key=${b.model.apiKey ? '(set)' : '(none)'}`);
+    const k = !V340 && b.agent === 'dsh' ? 'dsh' : 'opencode';
+    if (b.targetVersion && !(MANIFEST[k] && MANIFEST[k].versions && MANIFEST[k].versions[b.targetVersion])) return sendJson(res, 400, { error: 'unknown_version' });
+    if (b.model.thinkingFormat != null && !/^[A-Za-z0-9_-]+$/.test(String(b.model.thinkingFormat))) return sendJson(res, 400, { error: 'invalid_config' });
+    config = b; kind = k;
+    last.config = { agent: b.agent, targetVersion: b.targetVersion, model: { ...b.model, apiKey: b.model.apiKey ? '(set)' : '' }, defaultAction: b.defaultAction, danger: b.danger.length };
+    log(`config: agent=${kind} ${b.model.format} ${b.model.baseUrl} ${b.model.model} vision=${b.model.vision} context=${b.model.context} maxOutput=${b.model.maxOutput} reasoningField=${b.model.reasoningField} thinkingFormat=${b.model.thinkingFormat} hwinfoDir=${b.tools && b.tools.hwinfoDir} danger=${b.danger.length} default=${b.defaultAction} target=${b.targetVersion} key=${b.model.apiKey ? '(set)' : '(none)'}`);
     startAgent();
     return sendJson(res, 200, { ok: true });
   }
   if (req.method === 'POST' && p === '/agent/pair') {
     if (agent.state !== 'running') return sendJson(res, 409, { error: 'agent_not_running', state: agent.state });
+    last.pair++;
+    if (kind === 'dsh') {
+      // contract 3.5.0 §1.5: B exchanges the startup token itself with Host = this request's Host (127.0.0.1:P)
+      const host = String(req.headers.host || '');
+      if (!/^127\.0\.0\.1:\d+$/.test(host)) return sendJson(res, 400, { error: 'bad_request' });
+      if (PAIR_TOKEN) return sendJson(res, 200, { path: '/?token=' + DSH_TOKEN });
+      return sendJson(res, 200, { path: '/', cookie: { name: dshCookieName(host), value: PAIR_BAD ? 'v1.not-issued.sig' : dshIssue(), maxAge: 2592000 } });
+    }
     if (oc) {
       const r = await ocFetch('POST', '/api/pair');
       if (r.status !== 200 || !r.json || !r.json.code) return sendJson(res, 502, { error: 'pair_failed' });
@@ -250,8 +290,10 @@ async function api(req, res, p) {
   if (req.method === 'POST' && p === '/agent/start') { if (!config) return sendJson(res, 409, { error: 'no_config' }); startAgent(); return sendJson(res, 200, { ok: true }); }
   if (req.method === 'POST' && p === '/agent/update') {
     const b = await readBody(req) || {};
-    if (!MANIFEST.opencode.versions[b.version]) return sendJson(res, 400, { error: 'unknown_version' });
-    installed = null; startAgent(b.version);
+    const k = !V340 && (b.agent === 'dsh' || b.agent === 'opencode') ? b.agent : config && config.agent === 'dsh' && !V340 ? 'dsh' : 'opencode';
+    if (!(MANIFEST[k] && MANIFEST[k].versions && MANIFEST[k].versions[b.version])) return sendJson(res, 400, { error: 'unknown_version' });
+    last.update = { version: b.version, agent: b.agent };
+    kind = k; inst[k] = null; startAgent(b.version);
     return sendJson(res, 200, { ok: true });
   }
   if (req.method === 'POST' && p === '/session/close') { closeSession('staff disconnect'); return sendJson(res, 200, { ok: true }); }
@@ -368,6 +410,72 @@ function fakeOc(req, res, p) {
   res.end(FAKE_PAGE);
 }
 
+// ---------- fake DSH (research dsh.md Q1 / Q8; contract 3.5.0 §1.5) ----------
+const DSH_TOKEN = crypto.randomBytes(32).toString('base64url'); // the real one is printed by `dsh web` on stdout
+const dshCookies = new Set();
+const dshFake = { sessions: [] }; // { sessionId, updatedAt, running, blank, pending: [] }
+function dshCookieName(host) { return 'dsh-auth-' + crypto.createHash('sha256').update(host).digest('base64url'); }
+function dshIssue() { const v = 'v1.mock' + crypto.randomBytes(12).toString('base64url') + '.sig'; dshCookies.add(v); return v; }
+function dshAuthed(req) {
+  const want = dshCookieName(String(req.headers.host || '')) + '=';
+  return String(req.headers.cookie || '').split(/;\s*/).some(c => c.startsWith(want) && dshCookies.has(c.slice(want.length)));
+}
+function dshSession(id) { return dshFake.sessions.find(x => x.sessionId === id) || null; }
+function dshNew() { const x = { sessionId: 'session-' + crypto.randomUUID(), updatedAt: Date.now(), running: false, blank: true, pending: [] }; dshFake.sessions.push(x); return x; }
+const DSH_RPC = {
+  'session/list': () => ({ items: dshFake.sessions.slice().sort((a, b) => b.updatedAt - a.updatedAt).map(x => ({ sessionId: x.sessionId, updatedAt: x.updatedAt, agentAvailable: true, running: x.running, blank: x.blank, projections: { kind: 'sequenced', values: { userQuestions: { active: [], settled: [] }, title: x.blank ? null : 'MOCK' } } })) }),
+  'session/state': a => { const x = dshSession(a.request && a.request.sessionId); if (!x) throw new Error('session/not-found'); return { cursor: 1, active: true, running: x.running, queue: [], pendingInput: x.pending.slice() }; },
+  'session/cancel': a => { const x = dshSession(a.request && a.request.sessionId); if (!x) throw new Error('session/not-found'); x.running = false; x.pending = []; return { accepted: true }; },
+  'session/create': () => ({ sessionId: dshNew().sessionId, agentPreset: 'aftersale' }),
+  'session/prompt': a => { const x = dshSession(a.request && a.request.sessionId); if (!x) throw new Error('session/not-found'); x.blank = false; x.running = true; x.updatedAt = Date.now(); setTimeout(() => { if (!x.pending.length) x.running = false; }, 4000); return { accepted: true }; },
+  // mock controls for the fake page
+  'mock/approval': a => { const x = dshSession(a.request && a.request.sessionId); x.blank = false; x.running = true; x.pending = ['approval']; x.updatedAt = Date.now(); return { ok: true }; },
+  'mock/question': a => { const x = dshSession(a.request && a.request.sessionId); x.blank = false; x.running = true; x.pending = ['question']; x.updatedAt = Date.now(); return { ok: true }; }
+};
+const DSH_PAGE = `<!doctype html><html lang="zh-Hans"><meta charset="utf-8"><title>DSH (mock)</title>
+<style>body{margin:0;font:14px system-ui;background:#fff;color:#1d2433;display:flex;flex-direction:column;height:100vh}header{padding:10px 14px;border-bottom:1px solid #e3e7ee;display:flex;gap:8px;align-items:center;flex-wrap:wrap}main{flex:1;padding:14px;overflow:auto}footer{border-top:1px solid #e3e7ee;padding:10px;display:flex;gap:8px}textarea{flex:1;height:54px;border:1px solid #cfd6e2;border-radius:8px;padding:8px}button{background:#eef2f8;border:1px solid #cfd6e2;border-radius:7px;padding:6px 10px;cursor:pointer}small{color:#7a8699}</style>
+<header><b>模拟 DSH 界面</b><small>（开发用，非真实 Agent）</small><span style="margin-left:auto"></span><button id="ap">模拟等待审批</button><button id="qu">模拟提问</button><button id="nw">新会话</button><a href="https://docs.deepseek.com" target="_blank">外部链接测试</a></header>
+<main id="log"></main>
+<footer><textarea id="t" placeholder="发消息（Ctrl+V 贴上模板）"></textarea><button id="send">发送</button></footer>
+<script>
+const K='dsh.sessions.current';const L=document.getElementById('log');
+const rpc=async(m,args)=>{const r=await fetch('/api/'+m,{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({type:'client-request',rpcId:'p'+Date.now(),method:m,payload:{args}})});const j=await r.json();return j.result&&j.result.ok?j.result.value:null};
+const cur=()=>{try{return JSON.parse(localStorage.getItem(K)||'null').sessionId}catch(e){return null}};
+async function boot(){if(!cur()){const l=await rpc('session/list',{_request:{}});const b=l.items.find(x=>x.blank);const id=b?b.sessionId:(await rpc('session/create',{request:{}})).sessionId;localStorage.setItem(K,JSON.stringify({sessionId:id}))}paint()}
+async function paint(){const l=await rpc('session/list',{_request:{}});L.innerHTML='<p>目前会话：<b>'+cur()+'</b></p>'+l.items.map(x=>'<div><small>'+x.sessionId+(x.blank?'（空白）':'')+(x.running?' · 运行中':'')+'</small></div>').join('')}
+document.getElementById('send').onclick=async()=>{const v=document.getElementById('t').value.trim();if(!v)return;await rpc('session/prompt',{request:{requestId:'r'+Date.now(),sessionId:cur(),mode:'queue',content:[{type:'text',text:v}]}});document.getElementById('t').value='';paint()};
+document.getElementById('ap').onclick=async()=>{await rpc('mock/approval',{request:{sessionId:cur()}});paint()};
+document.getElementById('qu').onclick=async()=>{await rpc('mock/question',{request:{sessionId:cur()}});paint()};
+document.getElementById('nw').onclick=async()=>{const c=await rpc('session/create',{request:{}});localStorage.setItem(K,JSON.stringify({sessionId:c.sessionId}));paint()};
+boot();setInterval(paint,3000);
+</script></html>`;
+async function fakeDsh(req, res, p) {
+  const host = String(req.headers.host || '');
+  const origin = req.headers.origin;
+  if (!/^127\.0\.0\.1:\d+$/.test(host) || (origin && origin !== 'http://' + host)) return sendJson(res, 403, { error: 'forbidden' });
+  if (p === '/' && req.method === 'GET') {
+    const t = new URL(req.url, 'http://x').searchParams.get('token');
+    if (t != null) {
+      if (t !== DSH_TOKEN) return sendJson(res, 401, { error: 'unauthorized' });
+      res.writeHead(303, { Location: './', 'Set-Cookie': `${dshCookieName(host)}=${dshIssue()}; Max-Age=2592000; Path=/; HttpOnly; SameSite=Strict` });
+      return res.end();
+    }
+    if (!dshAuthed(req)) return sendJson(res, 401, { error: 'unauthorized' });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(DSH_PAGE);
+  }
+  if (!p.startsWith('/api/')) return sendJson(res, 404, { error: 'not_found' });
+  if (!dshAuthed(req)) return sendJson(res, 401, { error: 'unauthorized' });
+  const b = await readBody(req);
+  const method = p.slice('/api/'.length);
+  const fn = DSH_RPC[method];
+  if (req.method !== 'POST' || !b || b.type !== 'client-request' || b.method !== method || !b.payload || typeof b.payload.args !== 'object') return sendJson(res, 400, { type: 'server-response', rpcId: b && b.rpcId, result: { ok: false, error: { code: 'gateway/request-invalid' } } });
+  if (!fn) return sendJson(res, 404, { type: 'server-response', rpcId: b.rpcId, result: { ok: false, error: { code: 'gateway/method-not-found' } } });
+  const want = { 'session/list': ['_request'], 'session/state': ['request'], 'session/cancel': ['request'], 'session/create': ['request'], 'session/prompt': ['request'] }[method];
+  if (want && JSON.stringify(Object.keys(b.payload.args).sort()) !== JSON.stringify(want)) return sendJson(res, 200, { type: 'server-response', rpcId: b.rpcId, result: { ok: false, error: { code: 'gateway/arguments-invalid' } } });
+  try { return sendJson(res, 200, { type: 'server-response', rpcId: b.rpcId, result: { ok: true, value: fn(b.payload.args) } }); } catch (e) { return sendJson(res, 200, { type: 'server-response', rpcId: b.rpcId, result: { ok: false, error: { code: e.message } } }); }
+}
+
 // ---------- reverse proxy to the real OpenCode (contract §2) ----------
 function proxy(req, res) {
   const up = http.request({ host: '127.0.0.1', port: oc.port, method: req.method, path: req.url, headers: req.headers }, r => {
@@ -384,6 +492,7 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/__as/v1/')) return await api(req, res, p.slice('/__as/v1'.length));
     if (p.startsWith('/__as/')) return sendJson(res, 404, { error: 'not_found' });
     if (agent.state !== 'running') return sendJson(res, 503, { error: 'agent_not_running', state: agent.state });
+    if (kind === 'dsh') return await fakeDsh(req, res, p);
     if (oc) return proxy(req, res);
     return fakeOc(req, res, p);
   } catch (e) {
@@ -403,7 +512,7 @@ server.on('upgrade', (req, sock, head) => {
 });
 
 setInterval(() => { if (session && Date.now() - session.last > 20000) closeSession('heartbeat timeout'); }, 1000);
-server.listen(PORT, '127.0.0.1', () => log(`mock controlled program on http://127.0.0.1:${PORT} (RustDesk ID ${RID}, agent ${OC_BIN ? 'REAL ' + OC_BIN : 'fake'}${OLD ? ', 3.3.x behaviour (no tools)' : ''}${ADMIN ? '' : ', not admin'}, ${ARCH})`));
+server.listen(PORT, '127.0.0.1', () => log(`mock controlled program on http://127.0.0.1:${PORT} (RustDesk ID ${RID}, agent ${OC_BIN ? 'REAL ' + OC_BIN : 'fake'}${OLD ? ', 3.3.x behaviour (no tools, no DSH)' : V340 ? ', 3.4.0 behaviour (no DSH)' : ', OpenCode + DSH'}${PAIR_TOKEN ? ', DSH pair = token path' : ''}${ADMIN ? '' : ', not admin'}, ${ARCH}${WIN10 ? ', Windows 10' : ''}${CAPTURE_OFF ? ', CaptureService disabled' : ''})`));
 process.on('SIGINT', () => { stopRealOc(); process.exit(0); });
 process.on('SIGTERM', () => { stopRealOc(); process.exit(0); });
 void startedAt;

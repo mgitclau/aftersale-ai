@@ -41,7 +41,7 @@ test('connect → status → config → agent view → probe → disconnect agai
     store: { logConnectionStart: () => 'c1', logConnectionEnd: () => {} },
     rustdesk: null, direct: () => port, log: m => logs.push(m), controllerVersion: '3.2.1',
     win: { contentView: { addChildView: v => views.push(v), removeChildView: () => {} } },
-    staffName: () => '小陳', serverConfig: () => ({}), targetVersion: () => '2.4.3', embedMode: () => 'child',
+    staffName: () => '小陳', serverConfig: () => ({}), targetVersion: () => '2.4.3', embedMode: () => 'child', agentKind: () => 'opencode',
     agentConfig: () => ({ model: { format: 'openai', baseUrl: 'https://x/v1', apiKey: 'k', model: 'm', vision: false }, rules: 'r', danger: [{ pattern: 'rm *', action: 'deny' }], defaultAction: 'allow', targetVersion: '2.4.3' }),
     usedPorts: () => [], otherTunnels: () => [], hwndInUse: () => false, contextMenu: () => {}, relayout: () => {},
     onStatus: () => {}, onPending: () => {}, toPhysical: r => r, parentHwnd: () => 0
@@ -93,7 +93,7 @@ function ctxFor(port, extra) {
     store: { logConnectionStart: () => 'c1', logConnectionEnd: () => {} },
     rustdesk: null, direct: () => port, log: () => {}, controllerVersion: '3.2.1',
     win: { contentView: { addChildView: () => {}, removeChildView: () => {} } },
-    staffName: () => '小陳', serverConfig: () => ({}), targetVersion: () => '2.4.3', embedMode: () => 'child',
+    staffName: () => '小陳', serverConfig: () => ({}), targetVersion: () => '2.4.3', embedMode: () => 'child', agentKind: () => 'opencode',
     agentConfig: () => null, // no model API → agent never starts, just the tunnel + session
     usedPorts: () => [], otherTunnels: () => [], hwndInUse: () => false, contextMenu: () => {}, relayout: () => {},
     onStatus: () => {}, onPending: () => {}, toPhysical: r => r, parentHwnd: () => 0, ...extra

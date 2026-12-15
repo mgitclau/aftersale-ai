@@ -144,6 +144,14 @@ function resolveModel(settings, apiKey) {
   };
 }
 
+// DSH (spec 3.5.0 §5.1): pi-ai compat.thinkingFormat of the chosen preset (DeepSeek "deepseek", GLM "zai"), else null.
+// Only letters, digits, "-" and "_" are passed on (the controlled side refuses anything else with 400 invalid_config).
+function thinkingFormatOf(settings) {
+  const p = providerOf(settings && settings.provider);
+  const f = isPreset(p) && typeof p.thinkingFormat === 'string' ? p.thinkingFormat.trim() : '';
+  return /^[A-Za-z0-9_-]{1,64}$/.test(f) ? f : null;
+}
+
 // ---------- 取得模型清單: parsers and merge (spec §2.1) ----------
 const PARSERS = {
   // DeepSeek: data[].id, context_window, max_output_tokens, input_modalities
@@ -236,5 +244,5 @@ module.exports = {
   DATA, PROVIDERS, FORMATS, CUSTOM, DEFAULT_PROVIDER, KEY_REJECTED,
   providerOf, isPreset, defaultRegion, regionOf, listKey, normBase,
   defaultModelSettings, migrateLegacy, isLegacy, normalizeSettings,
-  modelInfo, modelsFor, resolveModel, PARSERS, parseList, mergeList, listNote, builtinNote, cleanDraft, publicProviders
+  modelInfo, modelsFor, resolveModel, thinkingFormatOf, PARSERS, parseList, mergeList, listNote, builtinNote, cleanDraft, publicProviders
 };

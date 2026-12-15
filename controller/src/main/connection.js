@@ -1,6 +1,7 @@
 'use strict';
 // One customer tab = one Connection (contract §4). Owns: the tunnel port, the /__as/v1 session,
-// 5 s status polling, the embedded RustDesk remote window and the OpenCode WebContentsView.
+// 5 s status polling, the embedded RustDesk remote window and the agent's WebContentsView (OpenCode or, 3.5.0, DSH).
+// The agent kind is chosen once per connect (spec 3.5.0 §5.2) and stays until the next connect.
 
 const { EventEmitter } = require('events');
 const netSock = require('net');
@@ -9,8 +10,12 @@ const { call, findFreePort } = require('./net');
 const rdConfig = require('./rustdesk/config');
 const { apiError, hwinfoError } = require('./errors');
 const { uploadHwinfo } = require('./hwinfo');
+const A = require('../shared/agents');
+const DSH = require('./dsh');
 
 const STEPS = ['建立 Agent 通道（RustDesk 隧道）', '開始遠端協助', '開啟遠端畫面', '送出模型 API 與設定'];
+// 3.5.0: a fifth step names what the customer PC does next (download / unpack / start the agent, spec §5.2).
+function stepsFor(kind, installed) { return STEPS.concat(A.agentStep(kind, installed)); }
 const PORT_BASE = 47400;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let partitionSeq = 0;
@@ -50,6 +55,10 @@ function ocZoom(widthDip, pageZoom) {
   if (f >= OC_MIN_ZOOM) return Math.round(f * 100) / 100;
   return Math.max(0.5, Math.min(1, Number(pageZoom) || 1));
 }
+// DSH is responsive down to 390 px (research dsh.md Q11): only the app's own page zoom, no phone-layout workaround.
+function viewZoom(kind, widthDip, pageZoom) {
+  return kind === 'dsh' ? Math.max(0.5, Math.min(1, Number(pageZoom) || 1)) : ocZoom(widthDip, pageZoom);
+}
 // OpenCode web route of a session: /server/<base64url(server key)>/session/<id>; the server key of a same-origin
 // web build is location.origin (+ base path) — packages/app/src/shell/routes/session.ts, runtime/platform/web.ts @ v2.4.3.
 function sessionRoute(origin, id) {
@@ -66,6 +75,7 @@ class Connection extends EventEmitter {
     this.rid = rid;
     this.password = password; // memory only (contract §4)
     this.name = name || '';
+    this.kind = null; // 'dsh' | 'opencode' — fixed at connect from settings + Info.agents (spec 3.5.0 §5.2)
     this.state = 'connecting'; // connecting | connected | lost | closed | failed
     this.step = 0;
     this.error = null;
@@ -103,7 +113,8 @@ class Connection extends EventEmitter {
   snapshot() {
     const st = this.status;
     return {
-      rid: this.rid, name: this.name, state: this.state, step: this.step, steps: STEPS, error: this.error, hasPassword: !!this.password,
+      rid: this.rid, name: this.name, state: this.state, step: this.step, steps: this.steps(), error: this.error, hasPassword: !!this.password,
+      kind: this.kind || this.wantedKind(), wanted: this.wantedKind(),
       port: this.port, info: this.info, status: st, statusAt: this.statusAt,
       noApi: this.noApi, configPushed: this.configPushed, configError: this.configError,
       remote: { state: this.remote.state, error: this.remote.error },
@@ -112,6 +123,13 @@ class Connection extends EventEmitter {
       updating: this.updating,
       hw: this.hwSnapshot()
     };
+  }
+
+  wantedKind() { const k = this.ctx.agentKind ? this.ctx.agentKind() : A.DEFAULT_KIND; return A.isKind(k) ? k : A.DEFAULT_KIND; }
+  agentName() { return A.nameOf(this.kind || this.wantedKind()); }
+  steps() {
+    const kind = this.kind || this.wantedKind();
+    return stepsFor(kind, this.status ? A.installedVersion(this.status, kind) : undefined);
   }
 
   async api(method, p, body, timeout) {
@@ -180,14 +198,18 @@ class Connection extends EventEmitter {
         await sleep(1000);
       }
       if (this.info.machineName && !this.name) this.name = this.info.machineName;
+      // 3.5.0: the staff's default agent if this controlled program offers it, else OpenCode (older programs).
+      this.kind = A.pickKind(this.wantedKind(), this.info.agents);
+      this.log(`agent ${this.kind}${Array.isArray(this.info.agents) ? '' : ' (controlled program without Info.agents)'}`);
 
       // 5: session
       this.step = 1; this.changed();
       // controllerId (3.2.2): the controlled side lets the same controller replace its own live session at once
       // (reconnect after a crash or a lost tunnel, PRD 2.3) instead of answering 409 busy for up to 20 s.
-      const r = await call(this.port, 'POST', '/session/open', { body: { staffName: this.ctx.staffName(), controllerVersion: this.ctx.controllerVersion, controllerId: this.ctx.controllerId ? this.ctx.controllerId() : undefined }, timeout: 10000 });
+      // agent + agentVersion (3.5.0, §1.2): the prefetch downloads only that agent's components.
+      const r = await call(this.port, 'POST', '/session/open', { body: { staffName: this.ctx.staffName(), controllerVersion: this.ctx.controllerVersion, controllerId: this.ctx.controllerId ? this.ctx.controllerId() : undefined, agent: this.kind, agentVersion: this.ctx.targetVersion ? this.ctx.targetVersion(this.kind) : undefined }, timeout: 10000 });
       if (r.json && r.json.resumed) this.log('session: replaced our own previous session');
-      if (r.status !== 200 || !r.json || !r.json.token) throw new Error(apiError(r, '開始遠端協助'));
+      if (r.status !== 200 || !r.json || !r.json.token) throw new Error(apiError(r, '開始遠端協助', this.agentName()));
       this.token = r.json.token;
       this.heartbeatMs = Math.min(Math.max(Number(r.json.heartbeatMs) || 5000, 2000), 10000);
       this.state = 'connected';
@@ -257,12 +279,12 @@ class Connection extends EventEmitter {
   // ---------- agent config (PRD 2.3) ----------
   async pushConfig() {
     if (this.state !== 'connected') return;
-    const cfg = this.ctx.agentConfig();
+    const cfg = this.ctx.agentConfig(this.kind);
     if (!cfg) { this.noApi = true; this.changed(); return; }
     this.noApi = false;
     try {
       const r = await this.api('PUT', '/agent/config', cfg, 15000);
-      if (r.status !== 200) throw new Error(apiError(r, '送出設定'));
+      if (r.status !== 200) throw new Error(apiError(r, '送出設定', this.agentName()));
       this.configPushed = true; this.configError = null;
       this.destroyView(); // the agent restarts with the new config
     } catch (e) {
@@ -276,8 +298,9 @@ class Connection extends EventEmitter {
     try {
       let r;
       if (kind === 'update') {
-        const version = this.ctx.targetVersion();
-        r = await this.api('POST', '/agent/update', { version }, 15000);
+        // the target version of this tab's own agent (spec 3.5.0 §1.6 / §5.2)
+        const version = this.ctx.targetVersion(this.kind);
+        r = await this.api('POST', '/agent/update', { version, agent: this.kind }, 15000);
         if (r.status === 200) { this.updating = version; this.destroyView(); }
       } else if (kind === 'start') {
         r = await this.api('POST', '/agent/start', {}, 15000);
@@ -290,7 +313,7 @@ class Connection extends EventEmitter {
       }
       this.changed();
       if (r && r.status === 200) return { ok: true };
-      return { ok: false, message: apiError(r) };
+      return { ok: false, message: apiError(r, null, this.agentName()) };
     } catch (e) {
       return { ok: false, message: e.message };
     }
@@ -585,19 +608,35 @@ class Connection extends EventEmitter {
     this.changed();
   }
 
-  // ---------- OpenCode web UI (research/opencode.md "在 Electron 裡嵌入") ----------
+  // ---------- agent web UI (OpenCode: research/opencode.md "在 Electron 裡嵌入"; DSH: research/dsh.md Q1, Q11) ----------
   async openView() {
     if (this.viewState === 'pairing' || this.viewState === 'loading') return;
     this.viewState = 'pairing'; this.viewError = null; this.changed();
+    let view = null;
     try {
       const r = await this.api('POST', '/agent/pair', {}, 15000);
       if (r.status !== 200 || !r.json || !r.json.path) throw new Error(apiError(r, 'Agent 介面配對'));
       if (this.state !== 'connected') return;
-      this.createView();
-      try { await electronSession.fromPartition(this.partition).cookies.set({ url: this.origin(), name: 'oc_locale', value: 'zht', expirationDate: Math.floor(Date.now() / 1000) + 86400 }); } catch (_) {}
-      this.viewState = 'loading'; this.changed();
-      await this.view.webContents.loadURL(`http://127.0.0.1:${this.port}${r.json.path}`);
-      await this.openSession(); // BUG-9: land in a session with the input box, not on OpenCode's home page
+      if (this.kind === 'dsh') {
+        // §1.5: {path:"/", cookie} — the controlled side exchanged DSH's startup token itself (the token never leaves
+        // the customer PC) — or the fallback {path:"/?token=…"} (DSH answers 303 + Set-Cookie for this port).
+        const plan = DSH.pairPlan(r.json);
+        view = this.createView();
+        if (plan.cookie) await electronSession.fromPartition(this.partition).cookies.set(DSH.cookieDetails(this.origin(), plan.cookie));
+        this.viewState = 'loading'; this.changed();
+        this.navCode = null;
+        await this.view.webContents.loadURL(this.origin() + plan.path);
+        // DSH answers a missing / wrong cookie with 401 (403: Host/Origin fence) — a page that can never work
+        if (this.navCode === 401 || this.navCode === 403) throw new Error(`Agent 介面配對失敗：客戶電腦上的 DSH 不接受這次登入（${this.navCode}），請按 ↻ 重試`);
+        await this.resumeDsh(); // PRD 2.3: continue in the last conversation after a reconnect
+      } else {
+        view = this.createView();
+        try { await electronSession.fromPartition(this.partition).cookies.set({ url: this.origin(), name: 'oc_locale', value: 'zht', expirationDate: Math.floor(Date.now() / 1000) + 86400 }); } catch (_) {}
+        this.viewState = 'loading'; this.changed();
+        await this.view.webContents.loadURL(`http://127.0.0.1:${this.port}${r.json.path}`);
+        await this.openSession(); // BUG-9: land in a session with the input box, not on OpenCode's home page
+      }
+      if (!this.view || this.view !== view) return; // destroyed meanwhile (config pushed again, lost, 斷開)
       this.viewState = 'ready'; this.changed();
       this.ctx.relayout();
       this.startProbe();
@@ -634,6 +673,27 @@ class Connection extends EventEmitter {
     }
   }
 
+  // DSH keeps no URL route; the session it opens is localStorage['dsh.sessions.current'] (research dsh.md Q1). A fresh
+  // partition has an empty localStorage, so DSH opens a new (or its reused blank) session: pick the newest session
+  // with content and reload once. Any failure leaves DSH's own new session.
+  async resumeDsh() {
+    const wc = this.view && this.view.webContents;
+    if (!wc) return false;
+    try {
+      const res = await Promise.race([wc.executeJavaScript(DSH.resumeScript(this.ctx.dshSettleMs != null ? this.ctx.dshSettleMs : 3000), true), sleep(9000).then(() => null)]);
+      const id = DSH.pickResume(res);
+      if (!id || !this.view || this.view.webContents !== wc) { if (res && !res.ok) this.log('dsh resume: session list failed'); return false; }
+      const set = await wc.executeJavaScript(DSH.setCurrentScript(id), true);
+      if (!set) return false;
+      await wc.loadURL(this.origin() + '/');
+      this.log('dsh: reopened session ' + id);
+      return true;
+    } catch (e) {
+      this.log('dsh resume: ' + e.message);
+      return false;
+    }
+  }
+
   origin() { return `http://127.0.0.1:${this.port}`; }
 
   createView() {
@@ -644,11 +704,14 @@ class Connection extends EventEmitter {
     ses.setPermissionCheckHandler((wc, perm) => perm === 'clipboard-sanitized-write');
     // OpenCode's workbox service worker breaks later top-level navigations in the same partition
     // (pop-out window, reload → net::ERR_FAILED). It only adds offline caching, so never let it register.
-    ses.webRequest.onBeforeRequest((details, cb) => {
-      let block = false;
-      try { block = new URL(details.url).pathname === '/sw.js'; } catch (_) {}
-      cb(block ? { cancel: true } : {});
-    });
+    // DSH has no service worker (research dsh.md Q1).
+    if (this.kind !== 'dsh') {
+      ses.webRequest.onBeforeRequest((details, cb) => {
+        let block = false;
+        try { block = new URL(details.url).pathname === '/sw.js'; } catch (_) {}
+        cb(block ? { cancel: true } : {});
+      });
+    }
     const view = new WebContentsView({
       webPreferences: { partition: this.partition, contextIsolation: true, sandbox: true, nodeIntegration: false, spellcheck: false }
     });
@@ -664,10 +727,12 @@ class Connection extends EventEmitter {
       if (!url.startsWith(origin + '/') && url !== origin) { e.preventDefault(); if (/^https?:\/\//i.test(url)) shell.openExternal(url); }
     });
     wc.on('render-process-gone', () => { this.viewState = 'failed'; this.viewError = 'Agent 介面意外關閉'; this.changed(); });
+    wc.on('did-navigate', (e, url, code) => { if (this.view && this.view.webContents === wc) this.navCode = code; });
     wc.on('context-menu', (e, params) => this.ctx.contextMenu(wc, params));
     view.setVisible(false);
     this.ctx.win.contentView.addChildView(view);
     this.view = view;
+    return view;
   }
 
   destroyView() {
@@ -707,11 +772,13 @@ class Connection extends EventEmitter {
     w.loadURL(url || origin + '/');
   }
 
-  // Agent 執行中 / 待你確認: asked from inside the OpenCode page (same origin, its own cookie).
+  // Agent 執行中 / 待你確認: asked from inside the agent page (same origin, its own cookie). DSH: session/list →
+  // running sessions, session/state → pendingInput approval | question (spec 3.5.0 §5.2); same this.oc shape.
   startProbe() {
     this.stopProbe();
     const run = async () => {
       if (!this.view || this.viewState !== 'ready') return;
+      if (this.kind === 'dsh') return this.probeResult(await this.inPage(DSH.PROBE, 5000).then(DSH.parseProbe, () => null));
       const js = `(async () => {
         const j = async u => { try { const r = await fetch(u, { credentials: 'same-origin', cache: 'no-store' }); return r.ok ? await r.json() : null; } catch (e) { return null; } };
         const a = await j('/api/session/active');
@@ -727,18 +794,28 @@ class Connection extends EventEmitter {
       })()`;
       try {
         const res = await Promise.race([this.view.webContents.executeJavaScript(js, true), sleep(5000).then(() => null)]);
-        if (res && res.ok) {
-          const before = JSON.stringify([this.oc.active, this.oc.pending]);
-          this.oc = { active: res.ids, pending: res.pending, probedAt: Date.now() };
-          if (before !== JSON.stringify([this.oc.active, this.oc.pending])) {
-            this.changed();
-            if (res.pending > 0) this.ctx.onPending(this);
-          }
-        }
+        this.probeResult(res && res.ok ? { active: res.ids, pending: res.pending } : null);
       } catch (_) {}
     };
-    this.probeTimer = setInterval(run, 2500);
+    this.probeTimer = setInterval(run, this.ctx.probeMs || 2500);
     run();
+  }
+
+  probeResult(p) {
+    if (!p || !this.view) return;
+    const before = JSON.stringify([this.oc.active, this.oc.pending]);
+    this.oc = { active: p.active, pending: p.pending, probedAt: Date.now() };
+    if (before !== JSON.stringify([this.oc.active, this.oc.pending])) {
+      this.changed();
+      if (p.pending > 0) this.ctx.onPending(this);
+    }
+  }
+
+  // Runs a script in the agent page; resolves null on timeout.
+  inPage(js, ms) {
+    const wc = this.view && this.view.webContents;
+    if (!wc) return Promise.resolve(null);
+    return Promise.race([wc.executeJavaScript(js, true), sleep(ms).then(() => null)]);
   }
 
   stopProbe() {
@@ -748,6 +825,15 @@ class Connection extends EventEmitter {
 
   async interruptAgent() {
     if (!this.view || this.viewState !== 'ready') return { ok: false };
+    if (this.kind === 'dsh') {
+      try {
+        const n = await this.inPage(DSH.CANCEL, 6000); // session/cancel for every running session
+        const ok = typeof n === 'number' && n >= 0;
+        if (ok) { this.oc.active = []; this.oc.pending = 0; }
+        this.changed();
+        return { ok, count: ok ? n : -1 };
+      } catch (e) { return { ok: false, message: e.message }; }
+    }
     const js = `(async () => {
       const r = await fetch('/api/session/active', { credentials: 'same-origin' }); const a = r.ok ? await r.json() : null;
       const ids = a && a.data ? Object.keys(a.data) : [];
@@ -771,7 +857,7 @@ class Connection extends EventEmitter {
       const r = active && !l.popover && !l.big && l.agentRect && this.viewState === 'ready' ? l.agentRect : null;
       if (r) {
         this.view.setBounds(r); this.view.setVisible(true);
-        this.zoomView(ocZoom(r.width, l.zoom));
+        this.zoomView(viewZoom(this.kind, r.width, l.zoom));
       } else this.view.setVisible(false);
     }
     // RustDesk window
@@ -844,4 +930,4 @@ class Connection extends EventEmitter {
   }
 }
 
-module.exports = { Connection, STEPS, errKind, MSG, ocZoom, sessionRoute };
+module.exports = { Connection, STEPS, stepsFor, errKind, MSG, ocZoom, viewZoom, sessionRoute };

@@ -46,7 +46,7 @@ function ctxFor(port, files) {
     store: { logConnectionStart: () => 'c1', logConnectionEnd: () => {} },
     rustdesk: null, direct: () => port, log: () => {}, controllerVersion: '3.4.0',
     win: { contentView: { addChildView: () => {}, removeChildView: () => {} } },
-    staffName: () => '小陳', serverConfig: () => ({}), targetVersion: () => '2.4.3', embedMode: () => 'child',
+    staffName: () => '小陳', serverConfig: () => ({}), targetVersion: () => '2.4.3', embedMode: () => 'child', agentKind: () => 'opencode',
     agentConfig: () => null, hwinfoFiles: () => files,
     usedPorts: () => [], otherTunnels: () => [], hwndInUse: () => false, contextMenu: () => {}, relayout: () => {},
     onStatus: () => {}, onPending: () => {}, toPhysical: r => r, parentHwnd: () => 0

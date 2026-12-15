@@ -8,6 +8,7 @@ const path = require('path');
 const { DEFAULT_TEMPLATES, DEFAULT_RULES, cleanTemplates, migrateTemplates, TEMPLATE_MIGRATIONS, MAX_TPL } = require('../shared/templates');
 const { ACTIONS } = require('../shared/danger');
 const P = require('../shared/providers');
+const A = require('../shared/agents');
 const HW = require('./hwinfo');
 
 const DEFAULT_HWINFO = () => ({ zip: null, key: null, dest: HW.DEST_DEFAULT, cleanup: true });
@@ -19,7 +20,10 @@ const DEFAULT_SETTINGS = () => ({
   rules: DEFAULT_RULES,
   danger: { overrides: {}, custom: [], unknownAsk: true },
   defaultAction: 'allow',
-  targetVersion: null,
+  // 3.5.0: default agent software for new connections (spec §5.1) and the target version per agent (null = manifest
+  // default; checked against the manifest in main.js). 3.4.0 had one OpenCode `targetVersion`.
+  agentKind: A.DEFAULT_KIND,
+  targetVersions: { opencode: null, dsh: null },
   rustdesk: { mode: 'builtin', custom: { host: '', relay: '', key: '' }, fileTransfer: true },
   uiLanguage: 'zh-Hant',
   embedMode: 'owned'
@@ -93,6 +97,13 @@ class Store {
     out.rustdesk.custom = { ...d.rustdesk.custom, ...((s.rustdesk && s.rustdesk.custom) || {}) };
     if (!['allow', 'ask'].includes(out.defaultAction)) out.defaultAction = 'allow';
     if (typeof out.rules !== 'string') out.rules = DEFAULT_RULES;
+    // 3.4.0 → 3.5.0: no agentKind stored = DSH (the new default, also for upgrading users); the old OpenCode
+    // targetVersion becomes targetVersions.opencode.
+    if (!A.isKind(out.agentKind)) out.agentKind = A.DEFAULT_KIND;
+    const tv = s.targetVersions && typeof s.targetVersions === 'object' ? s.targetVersions : {};
+    const ver = v => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 64) : null);
+    out.targetVersions = { opencode: ver(tv.opencode) || ver(s.targetVersion), dsh: ver(tv.dsh) };
+    delete out.targetVersion;
     return out;
   }
 

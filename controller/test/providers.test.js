@@ -52,6 +52,12 @@ test('providers.json: complete, zh-Hant, no prices, no Taiwan wording', () => {
   assert.strictEqual(P.providerOf('minimax').format, 'anthropic');
   assert.strictEqual(P.providerOf('glm').regions.every(r => r.listModels === null), true);
   assert.strictEqual(P.providerOf('minimax').opencode.compatibility, null);
+  // 3.5.0: DSH / pi-ai thinkingFormat (spec §5.1)
+  assert.strictEqual(P.thinkingFormatOf({ provider: 'deepseek' }), 'deepseek');
+  assert.strictEqual(P.thinkingFormatOf({ provider: 'glm' }), 'zai');
+  for (const id of ['kimi', 'minimax', 'custom', 'nope']) assert.strictEqual(P.thinkingFormatOf({ provider: id }), null, id);
+  assert.strictEqual(P.thinkingFormatOf(null), null);
+  for (const p of DATA.providers) if ('thinkingFormat' in p) assert.match(p.thinkingFormat, /^[A-Za-z0-9_-]+$/, p.id);
   for (const id of ['deepseek', 'kimi', 'glm']) assert.strictEqual(P.providerOf(id).opencode.compatibility.reasoningField, 'reasoning_content');
   assert.deepStrictEqual(P.providerOf('custom').regions, []);
 });

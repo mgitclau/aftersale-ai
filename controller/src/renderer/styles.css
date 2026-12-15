@@ -438,3 +438,13 @@ body{overflow:hidden}
 .hw-strip .prog i{display:block;height:100%;background:var(--blue);transition:width .25s}
 .hw-strip .path{flex-basis:100%;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hw-strip.ok{border-color:#23694e}.hw-strip.warn{border-color:#7a5a26}
+/* 3.5.0 (Demo v8): Agent 軟體 (DSH | OpenCode) and the 畫面操作 row */
+.agent-opts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.agent-opt{text-align:left;border:1px solid #33465f;background:#0f1724;color:#c9d6e5;border-radius:9px;padding:9px 12px;cursor:pointer;font:inherit}
+.agent-opt:hover{background:#18263a}
+.agent-opt b{display:block;font-size:13px;margin-bottom:4px}
+.agent-opt small{display:block;color:var(--muted);font-size:11.5px;line-height:1.55}
+.agent-opt.on{background:#1d3150;border-color:#4b8fe0;color:#fff;box-shadow:inset 0 -2px var(--blue)}
+.agent-opt.on small{color:#b9c8d9}
+.kv .warnv{color:#ffd99f;text-align:right}
+@media(max-width:760px){.agent-opts{grid-template-columns:1fr}}

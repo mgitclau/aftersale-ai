@@ -8,7 +8,9 @@ UI = the product owner's Demo v5 (`v3.2/Windows售后AI控制中心_远程连接
 | Path | What |
 |---|---|
 | `src/main/main.js` | App lifecycle, window, IPC, settings/customers/templates handlers, native layout |
-| `src/main/connection.js` | One customer tab: contract §4 connect sequence, 5 s `/status` heartbeat, OpenCode `WebContentsView` (pair code, non-persistent partition, external links → browser), Agent 執行中 / 待你確認 probe, disconnect / lost |
+| `src/main/connection.js` | One customer tab: contract §4 connect sequence, 5 s `/status` heartbeat, agent `WebContentsView` (OpenCode: pair code; DSH: pair cookie, 3.5.0) in a non-persistent partition, external links → browser, Agent 執行中 / 待你確認 probe, disconnect / lost |
+| `src/main/dsh.js` | 3.5.0 DSH view helpers: pair answer → `cookies.set` details, in-page RPC scripts (`session/list` / `state` / `cancel`, resume via `localStorage['dsh.sessions.current']`), result parsing |
+| `src/shared/agents.js` | 3.5.0 agent kinds (DSH default, OpenCode): kind at connect from `Info.agents`, version compare, connect step text, Computer Use warnings (main + renderer) |
 | `src/main/rustdesk/manager.js` | Runs the bundled RustDesk (`--port-forward/--connect/--file-transfer --password`), finds its windows, hides the port-forward window, embeds the remote-desktop window |
 | `src/main/rustdesk/win32.js` | koffi bindings (user32/gdi32) |
 | `src/main/rustdesk/config.js`, `toml.js` | Merge-only edits of `RustDesk2.toml`, `RustDesk_local.toml`, `peers/<ID>.toml` (contract §6) |
@@ -17,12 +19,12 @@ UI = the product owner's Demo v5 (`v3.2/Windows售后AI控制中心_远程连接
 | `src/shared/providers.json`, `providers.js` | 3.4.0 model provider presets (DeepSeek / Kimi / MiniMax / GLM / 自訂; research `model-providers.md` §8): regions, models, list parsers, merge, migration, resolved `AgentConfig.model` |
 | `src/main/http.js` | Outbound HTTPS of the main process (取得模型清單, 測試連線): IPv4 first, IPv6 only as fallback, happy eyeballs — a PC with broken IPv6 no longer times out (VM 3.4.0 O-4) |
 | `src/main/models.js` | 取得模型清單 (`GET <listModels.url>`, Bearer, 10 s) — main process only, the key never reaches the renderer |
-| `src/main/agentconfig.js` | Builds the `AgentConfig` (contract §3; 3.4.0: `model.context / maxOutput / reasoningField`, `tools.hwinfoDir`) |
+| `src/main/agentconfig.js` | Builds the `AgentConfig` (contract §3; 3.4.0: `model.context / maxOutput / reasoningField`, `tools.hwinfoDir`; 3.5.0: `agent`, `targetVersion` of the tab's agent, `model.thinkingFormat` for DSH) |
 | `src/main/hwinfo.js` | 傳送 HWiNFO: 位置 check, zip central-directory check, local copy + SHA256, streamed `PUT /tools/hwinfo` (`Expect: 100-continue`, progress, abort) |
 | `src/shared/danger.js` | Danger list: demo rows (`danger-source.json`) → OpenCode wildcard patterns incl. aliases / `cmd /c` / full paths |
 | `src/shared/ids.js`, `templates.js`, `ops.js` | ID rules, default templates/rules, 運營管理 numbers |
 | `src/renderer/` | The UI (Demo v5 CSS + event-delegated JS, strict CSP) |
-| `dev/mock-controlled.js` | Mock of the controlled program (contract §2–§3) with a fake OpenCode page, or a real `opencode serve` behind the same reverse proxy |
+| `dev/mock-controlled.js` | Mock of the controlled program (contract §2–§3) with a fake OpenCode page, a fake DSH page (DSH's cookie auth + RPC envelope, 3.5.0), or a real `opencode serve` behind the same reverse proxy |
 | `scripts/prepare-resources.js` | CI: copies `components/manifest.json`, downloads + SHA256-checks RustDesk for the target arch, writes notices |
 
 ## Development (macOS or Windows without RustDesk)
@@ -36,6 +38,8 @@ npm test
 `AS_DEV_PEERS=111111111=47321,222222222=47322` maps IDs to several mocks; `AS_USER_DATA=<dir>` uses a throw-away profile.
 Mock flags (3.4.0): `--old` (a 3.3.x controlled program: no `Status.tools`, no HWiNFO route), `--no-admin`, `--arch arm64`;
 `MOCK_HW_RATE=<bytes/s>` slows the HWiNFO upload, `MOCK_HW_FAIL=<error code>` answers that error.
+Mock flags (3.5.0): `--v340` (no `Info.agents` → OpenCode only), `--pair-token` (DSH pair answers `{"path":"/?token=…"}`),
+`--pair-bad-cookie`, `--capture-disabled`, `--win10`; `MOCK_INSTALLED_DSH=0.3.0-rc.2` skips the fake DSH download.
 
 ## How the RustDesk remote window is attached (VM-verified, Windows 11 ARM64)
 
@@ -92,3 +96,27 @@ connected. Screens smaller than ~1240×760 get a page zoom so the Demo v5 layout
 - **Failed tabs (N-3):** a tab that only existed for a failed or cancelled connect is closed again; the reason stays in the connect dialog.
 - **測試連線 (N-4):** fetch rejects "bad ports" (1, 9, 25, …) before connecting, with no error code — it now says so in Chinese, and unknown
   network errors never show the bare `fetch failed`.
+
+## Agent software: DSH or OpenCode (3.5.0)
+
+- **Choice:** 系統設定 → Agent 與模型 → Agent 軟體 (`settings.agentKind`, default `dsh`, also for settings from 3.4.0) and a target
+  version per agent (`settings.targetVersions`, the old `targetVersion` became `targetVersions.opencode`; a version not in the
+  manifest falls back to the manifest default). A tab gets its agent **at connect**: the default if `Info.agents` lists it, else
+  OpenCode (older controlled programs have no `Info.agents`). The tab keeps it until it reconnects; `/session/open`, every
+  `PUT /agent/config` and `/agent/update` carry that agent and its target version.
+- **DSH view:** `POST /agent/pair` → `{path:"/", cookie}` (the controlled side exchanged DSH's startup token itself) is set with
+  `session.cookies.set` (HttpOnly, SameSite=Strict) in the tab's non-persistent partition, then `origin + "/"` is loaded; the fallback
+  `{path:"/?token=…"}` is loaded as is (DSH answers 303 + Set-Cookie). A main document answered 401/403 fails the view (↻ retries).
+  No `oc_locale`, no `sw.js` block, no OpenCode zoom (DSH is responsive down to 390 px; only the page zoom applies).
+- **Resume (PRD 2.3):** DSH has no URL routes; after the first load the controller lists the sessions in the page (`session/list`),
+  takes the newest one with content (`blank: false`) and, if DSH does not show it already, writes
+  `localStorage['dsh.sessions.current'] = {"sessionId": …}` and reloads once (it first waits ≤ 3 s for DSH's front end to settle on
+  its own new / reused blank session).
+- **Agent 執行中 / 待你確認 / 停止 Agent:** in-page `POST /api/session/list` (running sessions) and `session/state`
+  (`pendingInput` with `approval` or `question` — Computer Use consent cards are questions) every 2.5 s; 停止 = `session/cancel` for every
+  running session. RPC envelope: `{"type":"client-request","rpcId","method","payload":{"args":{…}}}` → `result.ok/value`.
+  Verified against DSH 0.3.0-rc.2 on macOS (cookie for a different Host port through a TCP forwarder, resume, approval / question
+  pending, cancel, 401 without / with a wrong cookie).
+- **電腦狀態:** `AI 組件` = agent + version (update button only for the default agent's target version), `畫面操作` = DSH's Computer
+  Use with warnings from real data (Windows 10, `system.captureService = disabled`, ARM = emulated helper) or Windows-MCP; a note when
+  the tab runs another agent than the default, or when the customer's program is too old for DSH.

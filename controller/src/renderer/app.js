@@ -6,6 +6,7 @@
 const el = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const { normId, fmtId, fmtIdInput, isValidId, isValidPassword, MSG } = window.AsIds;
+const AG = window.AsAgents; // 3.5.0: agent kinds (DSH | OpenCode), versions, Computer Use warnings
 const clock = (t) => new Date(t || Date.now()).toLocaleTimeString('zh-TW', { hour12: false, hour: '2-digit', minute: '2-digit' });
 const pad = n => String(n).padStart(2, '0');
 const ymd = t => { const d = new Date(t || Date.now()); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -32,7 +33,7 @@ const local = {
 
 /* ---------- state ---------- */
 const S = {
-  settings: null, targetVersion: null, manifest: null, version: '', devDirect: false, rustdeskOk: false,
+  settings: null, targetVersions: {}, manifest: null, version: '', devDirect: false, rustdeskOk: false,
   customers: new Map(), conns: new Map(), templates: [], usage: {}, cats: [], maxTpl: 20, danger: { entries: [], unknown: null },
   openTabs: local.get('openTabs', []), activeId: local.get('activeId', null), page: 'work',
   tplOpen: false, tplQuery: '', big: false, modal: null, connecting: null,
@@ -48,7 +49,7 @@ function deviceOf(rid) { const c = cust(rid); const k = conn(rid); return c.devi
 function staff() { return (S.settings && S.settings.staffName) || '客服'; }
 function saveTabs() { local.set('openTabs', S.openTabs); local.set('activeId', S.activeId); }
 
-function cmpVer(a, b) { const x = String(a || '0').split('.').map(Number), y = String(b || '0').split('.').map(Number); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); } return 0; }
+function defaultKind() { return S.settings && S.settings.agentKind === 'opencode' ? 'opencode' : 'dsh'; }
 
 /* ---------- delegated events ---------- */
 const ACT = {};
@@ -238,7 +239,7 @@ function frameHTML(rid) {
   if (a.state === 'running') {
     if (k.view && k.view.state === 'ready') return `<div class="frame-msg" style="opacity:.6"><div>Agent 介面${S.modal || S.tplOpen ? '暫時隱藏（對話框開啟中）' : ''}</div></div>`;
     if (k.view && k.view.state === 'failed') return `<div class="frame-msg"><div><b>Agent 介面載入失敗</b><span class="err">${esc(k.view.error || '')}</span><br><button class="btn primary" data-act="viewReload" data-arg="${esc(rid)}">重新載入</button></div></div>`;
-    return `<div class="frame-msg"><div><b>正在開啟 Agent 介面…</b>經 RustDesk 隧道載入客戶電腦上的 OpenCode。</div></div>`;
+    return `<div class="frame-msg"><div><b>正在開啟 Agent 介面…</b>經 RustDesk 隧道載入客戶電腦上的 ${esc(AG.nameOf(k.kind))}。</div></div>`;
   }
   const detail = a.detail || AGENT_TXT[a.state] || a.state;
   const prog = a.progress != null ? `<div class="bar prog"><i style="width:${Math.round(a.progress * 100)}%"></i></div>` : '';
@@ -376,28 +377,54 @@ function statusHTML(rid) {
   const rpTxt = !rp ? '—' : rp.state === 'created' ? `${when(rp.at)} 已建立` : rp.state === 'creating' || rp.state === 'pending' ? '建立中…' : rp.state === 'skipped' ? `沒有建立${rp.message ? '（' + rp.message + '）' : ''}` : `建立失敗${rp.message ? '（' + rp.message + '）' : ''}`;
   const a = st ? st.agent : null;
   const agentTxt = !on ? '未執行' : k.noApi ? '未啟動（缺模型 API）' : !a ? '—' : a.state === 'running' ? (k.oc.pending ? '待你確認' : k.oc.running ? '執行中' : '就緒') : (a.detail || AGENT_TXT[a.state] || a.state);
-  const ocVer = st ? ((st.components && st.components.opencode) || (a && a.version)) : last.opencode;
-  const mcpVer = st && st.components ? st.components.windowsMcp : null;
+  // 3.5.0: the tab's own agent (fixed at connect); offline: what the last connection used
+  const kind = on ? (k.kind || 'opencode') : (last.agent && last.agent.kind) || (last.opencode ? 'opencode' : null);
+  const ver = on ? AG.installedVersion(st, kind) : (last.agent ? last.agent.version : last.opencode);
   const admin = st ? (st.admin ? '管理員' : '一般權限（無法建立還原點）') : null;
   return `<div class="card-head"><strong>電腦狀態</strong><span class="src">${on ? '被控端程式回報 · 每 5 秒' : c.lastSeen ? '最後一次回報 · ' + esc(when(c.lastSeen)) : '還沒有回報'}</span></div>${stats}${hwStripHTML(rid)}${disks}
-  <div class="kv"><div><span>記憶體</span>${mem}</div><div><span>系統</span><span class="wrap" style="color:#b9c8d9">${esc(os)}</span></div><div><span>系統還原點</span><span class="wrap" style="color:#b9c8d9">${esc(rpTxt)}</span></div>${admin ? `<div><span>權限</span>${esc(admin)}</div>` : ''}<div><span>Agent</span><span class="wrap" style="color:#b9c8d9">${esc(agentTxt)}</span></div><div><span>AI 組件</span><b class="vr">${ocVer ? 'OpenCode ' + esc(ocVer) : '未安裝'}${verAction(rid, ocVer)}</b></div>${mcpVer ? `<div><span>畫面操作組件</span>Windows-MCP ${esc(mcpVer)}</div>` : ''}</div>`;
+  <div class="kv"><div><span>記憶體</span>${mem}</div><div><span>系統</span><span class="wrap" style="color:#b9c8d9">${esc(os)}</span></div><div><span>系統還原點</span><span class="wrap" style="color:#b9c8d9">${esc(rpTxt)}</span></div>${admin ? `<div><span>權限</span>${esc(admin)}</div>` : ''}<div><span>Agent</span><span class="wrap" style="color:#b9c8d9">${esc(agentTxt)}</span></div><div><span>AI 組件</span><b class="vr">${ver && kind ? esc(AG.nameOf(kind)) + ' ' + esc(ver) : '未安裝'}${verAction(rid, kind, ver)}</b></div>${screenRows(rid, kind, st)}${kindNoteHTML(rid)}</div>`;
 }
-function verAction(rid, ver) {
+// 畫面操作 (spec 3.5.0 §5.3, Demo v8 screenTxt / cuProblem): DSH's own Computer Use with warnings from real data
+// (Windows 10, CaptureService disabled, ARM), or Windows-MCP for OpenCode tabs.
+function screenRows(rid, kind, st) {
   const k = conn(rid);
-  const target = S.targetVersion;
+  if (kind === 'dsh') {
+    const probs = st ? AG.cuProblems(st, k && k.info) : [];
+    if (!probs.length) return `<div><span>畫面操作</span>${esc(AG.AGENTS.dsh.screen)}</div>`;
+    return `<div><span>畫面操作</span><span class="warnv">${esc(probs[0])}</span></div>` + probs.slice(1).map(p => `<div><span></span><span class="warnv">${esc(p)}</span></div>`).join('');
+  }
+  const mcp = st && st.components ? st.components.windowsMcp : null;
+  return mcp ? `<div><span>畫面操作</span>Windows-MCP ${esc(mcp)}</div>` : '';
+}
+// The tab keeps its agent until it reconnects (Demo v8 kindNote); an older controlled program stays on OpenCode.
+function kindNoteHTML(rid) {
+  const k = conn(rid);
+  if (!k || k.state !== 'connected' || !k.kind) return '';
+  const want = defaultKind();
+  const fb = k.kind === 'opencode' ? AG.fallbackReason(want, k.info && k.info.agents) : null;
+  if (fb) return `<div><span></span><span class="warnv">${esc(AG.FALLBACK_TEXT[fb])}</span></div>`;
+  if (k.kind !== want) return `<div><span></span><span class="warnv">預設已改為 ${esc(AG.nameOf(want))}，這台斷開重連後才換</span></div>`;
+  return '';
+}
+// Update offered for the tab's own agent when its version differs from that agent's target version, and only when
+// the tab runs the default agent (Demo v8 verAction: a tab on the other agent switches at its next connect anyway).
+function verAction(rid, kind, ver) {
+  const k = conn(rid);
   if (k && k.updating) return `<span class="upd">更新中…</span>`;
   const a = agentOf(rid);
   if (a && (a.state === 'downloading' || a.state === 'installing')) return `<span class="upd">${esc(a.detail || '下載中')}</span>`;
-  if (!ver) return '';
-  const old = cmpVer(ver, target) < 0;
-  if (!k || k.state !== 'connected') return old ? '<span class="upd old">舊版</span>' : '';
-  return old ? `<button class="btn small primary" data-act="updateAgent" data-arg="${esc(rid)}">更新到 ${esc(target)}</button>` : '<span class="upd ok">最新</span>';
+  if (!ver || !kind || kind !== defaultKind()) return '';
+  const target = S.targetVersions[kind];
+  if (!target) return '';
+  if (!k || k.state !== 'connected') return AG.cmpVer(ver, target) < 0 ? '<span class="upd old">舊版</span>' : '';
+  return ver !== target ? `<button class="btn small primary" data-act="updateAgent" data-arg="${esc(rid)}">更新到 ${esc(target)}</button>` : '<span class="upd ok">最新</span>';
 }
 ACT.updateAgent = async rid => {
   const k = conn(rid);
   if (k && k.oc && k.oc.running) { toast('Agent 執行中，完成或停止後再更新'); return; }
+  const kind = (k && k.kind) || 'opencode';
   const r = await window.as.invoke('conn:agent', { rid, kind: 'update' });
-  toast(r.ok ? `${nameOf(rid)} 的電腦正在背景下載 OpenCode ${S.targetVersion}，完成後 Agent 會重新啟動` : '更新失敗：' + (r.message || ''));
+  toast(r.ok ? `${nameOf(rid)} 的電腦正在背景下載 ${AG.nameOf(kind)} ${S.targetVersions[kind] || ''}，完成後 Agent 會重新啟動` : '更新失敗：' + (r.message || ''));
 };
 
 /* HWiNFO strip (spec 3.4.0 §3.1): truth = Status.tools.hwinfo; while sending, our own byte progress */
@@ -565,7 +592,8 @@ ACT.doConnect = async () => {
     closeModal();
     S.activeId = rid; S.page = 'work'; saveTabs(); renderNav(); renderPage();
     const k = conn(rid);
-    toast(k && k.noApi ? `已連上 ${nameOf(rid)}，但尚未設定模型 API，Agent 沒有啟動` : `已連上 ${nameOf(rid)}`);
+    const fb = k && k.kind === 'opencode' ? AG.fallbackReason(defaultKind(), k.info && k.info.agents) : null;
+    toast(k && k.noApi ? `已連上 ${nameOf(rid)}，但尚未設定模型 API，Agent 沒有啟動` : fb ? `已連上 ${nameOf(rid)}。${AG.FALLBACK_TEXT[fb]}` : `已連上 ${nameOf(rid)}（Agent：${AG.nameOf(k && k.kind)}）`);
     return;
   }
   // N-3: failed or cancelled — a tab that only existed for this attempt goes away again. The reason stays in the
@@ -587,7 +615,7 @@ function dropTab(rid) {
 function paintSteps(failed) {
   const box = el('cSteps'); if (!box) return;
   const k = S.connecting ? conn(S.connecting) : null;
-  const steps = (k && k.steps) || ['建立 Agent 通道（RustDesk 隧道）', '開始遠端協助', '開啟遠端畫面', '送出模型 API 與設定'];
+  const steps = (k && k.steps) || ['建立 Agent 通道（RustDesk 隧道）', '開始遠端協助', '開啟遠端畫面', '送出模型 API 與設定', AG.agentStep(defaultKind())];
   const cur = k ? k.step : 0;
   box.innerHTML = steps.map((s, i) => `<div class="${i < cur ? 'done' : i === cur ? (failed ? 'fail' : 'now') : ''}"><i>${i < cur ? '✓' : i === cur ? (failed ? '✕' : '<span class="spin"></span>') : '·'}</i>${esc(s)}</div>`).join('');
 }
@@ -720,7 +748,7 @@ function modelBoxHTML() {
     const c = d.custom || {};
     return tabs + `<div class="row2"><div class="field"><label>API 格式</label><select id="cFormat" data-change="mField">${Object.keys(FMT_NAME).map(x => `<option value="${x}" ${c.format === x ? 'selected' : ''}>${FMT_NAME[x]}</option>`).join('')}</select></div><div class="field"><label>模型名稱</label><input id="cModel" class="mono" value="${esc(c.model)}" placeholder="例如 my-model-1" data-input="mField"></div></div>
   <div class="field"><label>API 地址</label><input id="cBase" class="mono" value="${esc(c.baseUrl)}" placeholder="https://…/v1" data-input="mField"></div>${keyField}
-  <div class="row2"><div class="field"><label>上下文長度（選填，token）</label><input id="cCtx" class="mono" value="${esc(c.context)}" placeholder="不填則用 200K" data-input="mField"></div><div class="field" style="display:flex;align-items:flex-end"><label style="display:flex;gap:6px;align-items:center;margin:0 0 9px;color:#c9d6e5;font-size:13px" title="能看圖時 Agent 才會用截圖分析畫面"><input type="checkbox" id="cVision" style="width:auto" ${c.vision ? 'checked' : ''} data-change="mField"> 模型能看圖</label></div></div>`;
+  <div class="row2"><div class="field"><label>上下文長度（選填，token）</label><input id="cCtx" class="mono" value="${esc(c.context)}" placeholder="不填則用 200K" data-input="mField"></div><div class="field" style="display:flex;align-items:flex-end"><label style="display:flex;gap:6px;align-items:center;margin:0 0 9px;color:#c9d6e5;font-size:13px" title="能看圖時 Agent 才會用截圖分析畫面"><input type="checkbox" id="cVision" style="width:auto" ${c.vision ? 'checked' : ''} data-change="mField"> 模型能看圖</label></div></div><div id="cuHint">${cuHint(p, d, null)}</div>`;
   }
   const ms = modelsOf(p, reg);
   const m = curModel(d);
@@ -735,8 +763,41 @@ function modelBoxHTML() {
   const facts = m ? `<div class="mfacts"><span>${m.vision ? '<b class="ok">✓ 能看圖</b>' : '<b class="warn">只讀文字</b>（看不到截圖，畫面改讀介面文字）'}</span><span>上下文 <b>${fmtTok(m.context)}</b></span><span>最大輸出 <b>${fmtTok(m.maxOutput)}</b></span><span>格式 <b>${FMT_NAME[p.format]}</b></span>${m.known === false ? '<span>內建資料沒有這個模型，能力依廠商回報</span>' : ''}<span class="mono" style="flex-basis:100%;color:#8ea2ba">${esc(reg.baseUrl[p.format])}</span></div>` : '';
   return tabs + `<div class="row2">${region}${keyField}</div>
   <div class="field"><label>模型</label><div style="display:flex;gap:8px"><select id="mModel" data-change="pickModel">${options}</select><button class="btn small" style="white-space:nowrap" data-act="fetchModels" title="用金鑰向廠商取得目前可用的模型">⟳ 取得模型清單</button></div>
-  <small class="hint" id="mListState" style="display:block;margin-top:5px">${state}</small></div>${facts}`;
+  <small class="hint" id="mListState" style="display:block;margin-top:5px">${state}</small></div>${facts}<div id="cuHint">${cuHint(p, d, m)}</div>`;
 }
+// Demo v8 cuHint (spec 3.5.0 §5.1): DSH's Computer Use is trained on DeepSeek V4.1 Flash; other models work less well,
+// text-only models cannot see screenshots. OpenCode mode: no hint.
+function cuHint(p, d, m) {
+  if (defaultKind() !== 'dsh') return '';
+  const st = 'margin:8px 0 0;font-size:12px';
+  if (p.id === 'deepseek' && d.model === 'deepseek-flash') return `<p class="hint" style="${st}">✓ DeepSeek V4.1 Flash（1214 版以後）專門訓練過 Computer Use，操作畫面用這個模型最好</p>`;
+  const tx = m ? !m.vision : !(d.custom && d.custom.vision);
+  return `<p class="hint" style="${st};color:#ffd99f">Computer Use 是 DeepSeek V4.1 Flash（1214 版以後）專門訓練的；這個模型也能用，但操作畫面可能比較差${tx ? '。它只讀文字，看不到截圖，只能讀視窗裡的文字和按鈕' : ''}</p>`;
+}
+// 「Agent 軟體」 (spec 3.5.0 §5.1, Demo v8 agentBoxHTML): the default for new connections + per-agent facts.
+function agentBoxHTML() {
+  const kind = defaultKind(), dsh = kind === 'dsh', A = AG.AGENTS[kind];
+  const opt = (k, t, d) => `<button class="agent-opt ${kind === k ? 'on' : ''}" data-act="pickAgent" data-arg="${k}"><b>${t}</b><small>${d}</small></button>`;
+  const info = (S.manifest.agents && S.manifest.agents[kind]) || { versions: [] };
+  const tv = S.targetVersions[kind];
+  const vers = info.versions.length ? info.versions : (tv ? [tv] : []);
+  const stress = `<div><small>壓力測試工具</small><b>7-Zip · MemoryChecker · fio · smartctl · memtest_vulkan</b><br><span class="hint">開源，缺少時自動下載${S.stressTools && S.stressTools.version ? '（第 ' + esc(S.stressTools.version) + ' 版）' : ''}；顯示卡項目未實測</span></div>`;
+  const source = dsh ? `<div><small>組件來源</small><b>官方 npm 套件，公司打包</b><br><span class="hint">含 Node.js；缺少時自動下載，核對 SHA256</span></div>` : `<div><small>組件來源</small><b>官方發佈檔</b><br><span class="hint">缺少時自動下載，核對 SHA256</span></div>`;
+  return `<div class="field"><label>Agent 軟體<span class="hint" style="float:right">之後新連上的客戶用這一套；客戶電腦沒有就自動下載</span></label>
+  <div class="agent-opts">${opt('dsh', 'DSH（DeepSeek Harness）· 預設', '畫面操作用 DSH 內建的 Computer Use<br>第一次下載約 180 MB、解壓約 40 秒<br>介面只有簡體中文')}${opt('opencode', 'OpenCode', '畫面操作用 Windows-MCP<br>第一次下載約 130 MB<br>介面有繁體中文')}</div></div>
+  <div class="ver ver2"><div><small>Agent 目標版本</small><select data-change="setTargetVer">${vers.map(v => `<option value="${esc(v)}" ${v === tv ? 'selected' : ''}>${esc(A.name)} ${esc(v)}</option>`).join('')}</select><br><span class="hint">只列公司測試過的${dsh ? '；DSH 還是預覽版，每次升級都要重新測試' : ''}</span></div><div><small>畫面操作組件</small><b>${dsh ? esc(A.screen) : 'Windows-MCP ' + esc(S.manifest.windowsMcp || '')}</b><br><span class="hint">${dsh ? '官方只支援 Windows 11 x64。每個應用第一次被操作時，你在 Agent 介面按「允许」' : '只開放畫面工具'}</span></div>${stress}${source}</div>`;
+}
+ACT.pickAgent = async k => {
+  if (!AG.isKind(k) || k === defaultKind()) return;
+  if (el('modelBox')) readModelForm(); // keep what was typed in the model box (it is repainted for cuHint)
+  const r = await window.as.invoke('settings:save', { agentKind: k });
+  if (!r || !r.ok) { toast('儲存失敗', true); return; }
+  S.settings = r.settings; S.targetVersions = r.targetVersions || S.targetVersions;
+  const b = el('agentBox'); if (b) b.innerHTML = agentBoxHTML();
+  if (el('modelBox')) paintModel();
+  const n = Array.from(S.conns.values()).filter(c => c.state === 'connected' && c.kind && c.kind !== k).length;
+  toast(`之後新連上的客戶改用 ${AG.nameOf(k)}` + (n ? `；已連線的 ${n} 台維持原本的 Agent，斷開重連後才換` : ''));
+};
 function paintModel() { const n = el('modelBox'); if (n) n.innerHTML = modelBoxHTML(); paintDirty(); }
 ACT.pickProvider = id => {
   const d = readModelForm(); if (d.provider === id) return;
@@ -753,7 +814,10 @@ ACT.pickRegion = v => {
   paintModel();
 };
 ACT.pickModel = v => { readModelForm().model = v; paintModel(); };
-ACT.mField = () => { readModelForm(); paintDirty(); };
+ACT.mField = () => {
+  const d = readModelForm(); paintDirty();
+  const h = el('cuHint'); if (h && d.provider === 'custom') h.innerHTML = cuHint(provOf(d.provider), d, null); // 模型能看圖 changes the hint
+};
 ACT.fetchModels = async () => {
   const d = readModelForm(); const p = provOf(d.provider); const r = regOf(p, d.region); const k = `${p.id}:${r.id}`;
   const st = el('mListState');
@@ -858,11 +922,11 @@ function settingsHTML() {
   const plainKey = Object.values(m.keys || {}).some(k => k.encrypted === false);
   return `<div class="section-intro"><h2>系統設定</h2><p>模型 API、Agent 規則、危險命令清單會在連線時寫進客戶電腦，斷開時刪除。</p></div>
  <div class="set-grid">
-  <div class="card"><div class="card-head"><strong>Agent 與模型</strong><span class="sub">選廠商、貼金鑰、選模型，其他自動帶入</span></div><div class="set-body">
+  <div class="card"><div class="card-head"><strong>Agent 與模型</strong><span class="sub">選 Agent 軟體，再選廠商、貼金鑰、選模型</span></div><div class="set-body">
+   <div id="agentBox">${agentBoxHTML()}</div>
    <div id="modelBox">${modelBoxHTML()}</div>
    <p class="hint" style="margin:10px 0 12px">金鑰連線時經 RustDesk 隧道交給客戶電腦上的 Agent，斷開時被控端程式會刪除；建議用專用金鑰並在廠商後台設定消費上限。對話長度不另設上限，依模型最大長度：同一個會話聊得越久，每一輪越貴。${plainKey ? '<br><span style="color:var(--amber)">這台電腦無法加密儲存金鑰。</span>' : ''}</p>
    <div style="display:flex;gap:8px;margin-bottom:16px;align-items:center;flex-wrap:wrap"><button class="btn primary" data-act="saveModel">儲存模型 API</button><button class="btn" data-act="testModel">測試連線</button><span class="hint" id="mState"></span></div>
-   <div class="ver ver2"><div><small>Agent 目標版本</small><select data-change="setTargetVer">${S.manifest.versions.map(v => `<option value="${v}" ${v === S.targetVersion ? 'selected' : ''}>OpenCode ${v}</option>`).join('')}</select><br><span class="hint">只列公司測試過的</span></div><div><small>畫面操作組件</small><b>Windows-MCP ${esc(S.manifest.windowsMcp || '')}</b><br><span class="hint">只開放畫面工具</span></div><div><small>壓力測試工具</small><b>7-Zip · MemoryChecker · fio · smartctl · memtest_vulkan</b><br><span class="hint">開源，缺少時自動下載${S.stressTools && S.stressTools.version ? '（第 ' + esc(S.stressTools.version) + ' 版）' : ''}；顯示卡項目未實測</span></div><div><small>組件來源</small><b>官方發佈檔</b><br><span class="hint">缺少時自動下載，核對 SHA256</span></div></div>
    <div class="field"><label>Agent 規則（每次自動帶上，不用放進模板）</label><textarea id="rules" class="mono" style="min-height:150px">${esc(s.rules)}</textarea></div>
    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn primary" data-act="saveRules">儲存規則</button>${live ? `<button class="btn" data-act="applyAll">套用到已連線的 ${live} 台</button>` : ''}<span class="hint" id="rulesState"></span></div></div></div>
   <div class="card"><div class="card-head"><strong>遠端連線（RustDesk）</strong><span class="sub">公司自建伺服器</span></div><div class="set-body">
@@ -890,9 +954,10 @@ function settingsHTML() {
  </div>`;
 }
 ACT.setTargetVer = async v => {
-  const r = await window.as.invoke('settings:save', { targetVersion: v });
-  S.settings = r.settings; S.targetVersion = r.targetVersion;
-  toast('目標版本改為 OpenCode ' + v + '；版本較舊的客戶電腦，會在「電腦狀態」出現「更新」按鈕');
+  const kind = defaultKind();
+  const r = await window.as.invoke('settings:save', { targetVersions: { [kind]: v } });
+  S.settings = r.settings; S.targetVersions = r.targetVersions || S.targetVersions;
+  toast('目標版本改為 ' + AG.nameOf(kind) + ' ' + v + '；版本較舊的客戶電腦，會在「電腦狀態」出現「更新」按鈕');
 };
 ACT.saveRules = async () => {
   const r = await window.as.invoke('settings:save', { rules: el('rules').value });
@@ -1024,13 +1089,13 @@ window.as.on('conn', snap => {
 });
 window.as.on('customer', c => { S.customers.set(c.rid, c); renderTabs(); });
 window.as.on('toast', t => toast(t.text, true));
-window.as.on('settings', s => { S.settings = s.settings; S.targetVersion = s.targetVersion; });
+window.as.on('settings', s => { S.settings = s.settings; if (s.targetVersions) S.targetVersions = s.targetVersions; });
 setInterval(() => { renderTabs(); }, 30000);
 
 /* ---------- boot ---------- */
 (async function boot() {
   const st = await window.as.invoke('init');
-  S.settings = st.settings; S.targetVersion = st.targetVersion; S.manifest = st.manifest; S.version = st.version;
+  S.settings = st.settings; S.targetVersions = st.targetVersions || {}; S.manifest = st.manifest; S.version = st.version;
   S.devDirect = st.devDirect; S.rustdeskOk = st.rustdeskOk;
   st.customers.forEach(c => S.customers.set(c.rid, c));
   st.conns.forEach(c => S.conns.set(c.rid, c));

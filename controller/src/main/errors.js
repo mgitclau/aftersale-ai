@@ -2,13 +2,14 @@
 const AGENT_STATE_TXT = { waiting_config: '等待設定', downloading: '下載中', installing: '安裝中', starting: '啟動中', running: '執行中', stopping: '停止中', stopped: '已停止', error: '錯誤' };
 
 // contract §3 "Implementation notes": {"error":"<code>","message":"…"?} → Traditional Chinese for the UI.
-function apiError(r, what) {
+// agentName (3.5.0): the tab's agent (OpenCode | DSH) for messages that name it.
+function apiError(r, what, agentName) {
   const j = (r && r.json) || {};
   const code = j.error;
   const base = {
     invalid_json: '被控端無法讀取送出的資料',
     invalid_config: '被控端拒絕這份設定（格式不正確）',
-    unknown_version: '被控端程式不認得這個 OpenCode 版本，請更新客戶的被控端程式',
+    unknown_version: `被控端程式不認得這個 ${agentName || 'OpenCode'} 版本，請更新客戶的被控端程式`,
     unauthorized: '這次協助已結束（客戶按了斷開，或連線逾時）',
     forbidden: '被控端拒絕：只接受經過 RustDesk 隧道的連線',
     not_found: '客戶的被控端程式版本不相符',

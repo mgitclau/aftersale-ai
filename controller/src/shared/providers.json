@@ -1,7 +1,7 @@
 {
- "_comment": "Model provider presets for 系統設定 → Agent 與模型 (spec 3.4.0 §2.1). Source: docs/research/model-providers.md §8.2 (2026-12-10), user-facing text in zh-Hant, prices dropped. region.baseUrl.anthropic always ends in /v1 (testModel and the controlled side use it as is). listModels: OpenAI-style GET with Bearer key; parser deepseek | kimi | ids; null = no list endpoint, built-in list only.",
+ "_comment": "Model provider presets for 系統設定 → Agent 與模型 (spec 3.4.0 §2.1). Source: docs/research/model-providers.md §8.2 (2026-12-10), user-facing text in zh-Hant, prices dropped. region.baseUrl.anthropic always ends in /v1 (testModel and the controlled side use it as is). listModels: OpenAI-style GET with Bearer key; parser deepseek | kimi | ids; null = no list endpoint, built-in list only. thinkingFormat (3.5.0, optional): DSH / pi-ai compat.thinkingFormat → AgentConfig.model.thinkingFormat of DSH tabs.",
  "schema": 1,
- "updated": "2026-12-10",
+ "updated": "2026-12-15",
  "providers": [
   {
    "id": "deepseek",
@@ -21,6 +21,7 @@
    "modelFilter": "^deepseek-",
    "hideIds": ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"],
    "opencode": { "compatibility": { "reasoningField": "reasoning_content" } },
+   "thinkingFormat": "deepseek",
    "defaultModel": "deepseek-flash",
    "models": [
     { "id": "deepseek-flash", "name": "DeepSeek V4.1 Flash", "vision": true, "context": 1048576, "maxOutput": 393216, "notes": "預設開啟思考；工具呼叫時必須回傳 reasoning_content（OpenCode 自動處理）。併發上限 2500。" },
@@ -119,6 +120,7 @@
    "modelFilter": "^glm-",
    "hideIds": [],
    "opencode": { "compatibility": { "reasoningField": "reasoning_content" } },
+   "thinkingFormat": "zai",
    "defaultModel": "glm-5.4",
    "models": [
     { "id": "glm-5.4", "name": "GLM-5.4", "vision": true, "context": 1000000, "maxOutput": 131072, "notes": "強制思考；官方說容易想太久。tool_choice 只支援 auto，最多 128 個工具。請用標準 API 金鑰，不要用 Coding Plan 金鑰。" },
