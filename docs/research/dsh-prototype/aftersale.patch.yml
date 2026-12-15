@@ -1,0 +1,206 @@
+# AfterSale overlay for `dsh web` (DSH 0.3.0-rc.2) — prototype, verified in the VM with the mock model (docs/research/dsh.md).
+# The controlled program would generate this file per connection and pass it as `--patch <file>`.
+# A patch row replaces the whole `config` of the row it names; rows pinned here cannot be changed from the web UI.
+# <…> = filled in by the controlled program. Paths may use / or \ (quote them).
+
+# ── model (one of the provider forms; the key itself only comes from the env var named in apiKeyEnv) ──
+- id: llm-pi-ai
+  config:
+    providers:
+      support:
+        displayName: Support Model
+        apiKeyEnv: AS_MODEL_API_KEY            # env var set by the controlled program; scrubbed from tool processes (name contains KEY)
+        api: openai-completions                # anthropic-messages for MiniMax etc. (baseURL WITHOUT /v1: pi-ai appends /v1/messages)
+        baseURL: <https://api.deepseek.com>    # openai-completions appends /chat/completions
+        compat:
+          thinkingFormat: deepseek             # DeepSeek: thinking on/off + reasoning_content round-trip; zai for GLM; omit otherwise
+        models:
+          - id: <deepseek-v4-pro>
+            contextWindow: <1048576>
+            maxTokens: <65536>
+            input: [text]                      # [text, image] for vision models (needed for CU screenshots)
+- id: agent-default-model
+  config:
+    provider: support
+    model: <deepseek-v4-pro>
+# DeepSeek's own adapter is not used (it speaks Anthropic Messages to api.deepseek.com/anthropic); keep it from reading DEEPSEEK_API_KEY:
+- id: llm-deepseek
+  config:
+    apiKeyEnv: AS_UNUSED_KEY
+    baseURL: https://api.deepseek.com/anthropic
+- id: llm-deepseek-account
+  disabled: true
+- id: deepseek-account
+  disabled: true
+- id: session-log-deepseek                  # default true: uploads the session log to *.deepseek.com
+  config:
+    enabled: false
+- id: plugin-package-inventory-deepseek     # default true: sends the plugin list to *.deepseek.com
+  config:
+    enabled: false
+
+# ── shell, permissions, workspace ──
+- id: pwsh-sandbox
+  config:
+    pwshPath: 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+- id: sandbox-policy
+  config:
+    mode: danger-full-access                 # no Low-integrity token, no permanent ACL edits; our guard plugin decides ask/deny
+    workspaceRoot: '<%LOCALAPPDATA%\AfterSale\dsh\work>'
+- id: approval
+  config:
+    policy: ask
+- id: permission
+  config:
+    presets:
+      support: { sandbox: danger-full-access, approval: ask, name: AfterSale, description: 'Full access; the danger list asks or denies.' }
+    defaultPreset: support
+- id: workspace-controller                   # default workspace = <documentsDirectory>\deepseek-harness\default-workspace
+  config:
+    documentsDirectory: '<%LOCALAPPDATA%\AfterSale\dsh\docs>'
+
+# ── one locked-down agent preset (replaces standard/chat/ptc/minimal/cordis) ──
+- insert:
+    - id: preset-aftersale
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: aftersale
+        order: 0
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                <系統規則（每次連線產生；內容與 3.4.0 的 AGENTS.md 系統規則相同，去掉 UTF-8 前綴那一條——DSH 自己會加）>
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+              instructionFileCandidates: []        # no AGENTS.md / CLAUDE.md from the workspace
+              localInstructionFileCandidates: []
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              readImage: false                     # true only for vision models
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs                          # background commands (stress test) + job_output/job_kill
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+- id: agent-preset-registry
+  config:
+    default: aftersale
+- id: preset-standard
+  disabled: true
+- id: preset-chat
+  disabled: true
+- id: preset-ptc
+  disabled: true
+- id: preset-minimal
+  disabled: true
+- id: preset-cordis
+  disabled: true
+
+# ── danger list + HWiNFO key protection (our plugin; DSH has no such rules) ──
+- insert:
+    - id: aftersale-guard
+      name: '<C:/…/components/dsh/<ver>/aftersale-guard.mjs>'   # absolute path
+      config:
+        defaultAction: allow                 # AgentConfig.defaultAction
+        rules:                               # AgentConfig.danger, generator keeps the 3.4.0 order: allow… ask… deny… (last match wins)
+          - { pattern: 'Remove-Item *', action: deny }
+        # HWiNFO key + DSH's own home (.credentials.yaml holds the login-cookie signing secret; the shell sees $env:DSH_HOME)
+        protectNames: [HWiNFO64_KEY, .credentials.yaml, DSH_HOME, DSH_PROFILE_DIR]
+        protectDirs: ['<C:/Users/x/AppData/Local/AfterSale/tools/HWiNFO>', '<%LOCALAPPDATA%/AfterSale/dsh/conn-<id>/home>']
+
+# ── Computer Use (DSH mode) ──
+- id: ui-cua
+  config:
+    enabled: true
+    blockSystemInput: true                   # "allow system mouse/keyboard" stays off
+- id: cua-windows
+  config:
+    agentPreset: ptc                         # restate the bundle value (a patch replaces the whole config)
+    # helperPath: '<abs path to dsh-cua-windows.exe>'   # required on ARM64-native Node (npm ships only win-x64)
+
+# ── UI / features we do not want, and things that would reach the network or the host desktop ──
+- id: ui-settings-general
+  config:
+    welcomeNoticeVersion: '2026-09-28.1'     # skip the "预览版说明" dialog
+- id: hmr                                    # no config hot-reload
+  disabled: true
+- id: plugin-manager                         # no plugin install/enable from the UI or by the model
+  disabled: true
+- id: harness-dev-context                    # do not put the DSH checkout / GUI URL into the prompt
+  disabled: true
+- id: remote-connection                      # QR / login-link remote access
+  disabled: true
+- id: ui-settings-account
+  disabled: true
+- id: ui-account-notifications
+  disabled: true
+- id: deepseek-chat-import
+  disabled: true
+- id: schedule
+  disabled: true
+- id: ui-schedule
+  disabled: true
+- id: terminal-controller                    # staff terminal runs unguarded with the program's rights
+  disabled: true
+- id: ui-sidebar-terminal
+  disabled: true
+- id: open-in-app                            # would launch editors on the customer's desktop
+  disabled: true
+- id: ui-open-in-app
+  disabled: true
+- id: web-fetch-http
+  disabled: true
+- id: web-deepseek-api
+  disabled: true
+- id: web-search-deepseek
+  disabled: true
+- id: mcp-manager
+  config:
+    servers: {}
+- id: ui-plugin-manager                      # Plugins page stays (CU settings live there) but does not probe npm registries
+  config:
+    registryProbeEnabled: false
+- id: ui-settings-models                     # no "sign in / add key" onboarding
+  config:
+    credentialOnboarding: false
+- id: creation-recommendations               # these four wait for pluginManager (startup warning otherwise)
+  disabled: true
+- id: client-ui-creation-recommendations
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: client-ui-plugin-recommendations
+  disabled: true
