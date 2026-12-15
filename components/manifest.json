@@ -50,8 +50,8 @@
       "0.3.0-rc.2": {
         "bundle": "as1",
         "node": "24.24.0",
-        "x64": { "url": "https://github.com/mgitclau/aftersale-ai/releases/download/dsh-v0.3.0-rc.2-as1/aftersale-dsh-0.3.0-rc.2-as1-x64.zip", "sha256": "TBD", "size": 0 },
-        "arm64": { "url": "https://github.com/mgitclau/aftersale-ai/releases/download/dsh-v0.3.0-rc.2-as1/aftersale-dsh-0.3.0-rc.2-as1-arm64.zip", "sha256": "TBD", "size": 0 }
+        "x64": { "url": "https://github.com/mgitclau/aftersale-ai/releases/download/dsh-v0.3.0-rc.2-as1/aftersale-dsh-0.3.0-rc.2-as1-x64.zip", "sha256": "e90f6540b479af19236069db7beee010a101de02644bfa4120ede9f66789518d", "size": 176079975 },
+        "arm64": { "url": "https://github.com/mgitclau/aftersale-ai/releases/download/dsh-v0.3.0-rc.2-as1/aftersale-dsh-0.3.0-rc.2-as1-arm64.zip", "sha256": "e1d53a866e292660d2ce867080c4bae553d58bc75675620ef3b67f0b986ee583", "size": 171069095 }
       }
     }
   },
