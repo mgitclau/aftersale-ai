@@ -2,24 +2,24 @@
 
 Customer-support remote assistance for Windows: staff connect to a customer PC with RustDesk ID + password, and an AI agent (OpenCode) running on the customer PC diagnoses and fixes problems under the staff's supervision.
 
-## Download 3.4.0
+## Download 3.5.0
 
 | | Windows x64 (most PCs) | Windows ARM64 |
 |---|---|---|
-| **控制端 Controller** (staff, installer) | [AfterSaleController-3.4.0-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.4.0/AfterSaleController-3.4.0-x64-setup.exe) | [AfterSaleController-3.4.0-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.4.0/AfterSaleController-3.4.0-arm64-setup.exe) |
-| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.4.0/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.4.0/AfterSaleAssistant-arm64.exe) |
+| **控制端 Controller** (staff, installer) | [AfterSaleController-3.5.0-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.5.0/AfterSaleController-3.5.0-x64-setup.exe) | [AfterSaleController-3.5.0-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.5.0/AfterSaleController-3.5.0-arm64-setup.exe) |
+| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.5.0/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.5.0/AfterSaleAssistant-arm64.exe) |
 
-SHA256 files and release notes: [controller-v3.4.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.4.0) · [controlled-v3.4.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.4.0). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
+SHA256 files and release notes: [controller-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.5.0) · [controlled-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.5.0). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
 
 | Folder | What |
 |---|---|
 | `controller/` | 控制端 — Electron app for support staff (Windows x64 / ARM64) |
 | `controlled/` | 被控端 — small Tauri app the customer runs (Windows x64 / ARM64) |
-| `components/manifest.json` | Pinned third-party components (RustDesk, AfterSaleRD, OpenCode, Windows-MCP, stress-test tools) with SHA256 |
+| `components/manifest.json` | Pinned third-party components (RustDesk, AfterSaleRD, DSH, OpenCode, Windows-MCP, stress-test tools) with SHA256 |
 | `tools/stress/` | Stress-test bundle: `stress-run.ps1`, `stress-cleanup.ps1`, build script, sources and licences (release `stress-v2`) |
 | `scripts/` | Build scripts (Windows-MCP bundle) |
 | `docs/contract.md` | How the two programs talk to each other |
-| `docs/research/` | Source-verified notes on RustDesk 1.5.3, OpenCode 2.4.3, Windows-MCP 0.9.1 |
+| `docs/research/` | Source-verified notes on RustDesk 1.5.3, OpenCode 2.4.3, Windows-MCP 0.9.1, DeepSeek Harness 0.3.0-rc.2 |
 
 Builds run on GitHub Actions (`windows-2025` for x64, `windows-11-arm` for ARM64).
 
@@ -27,6 +27,7 @@ Builds run on GitHub Actions (`windows-2025` for x64, `windows-11-arm` for ARM64
 Used unmodified and downloaded from their official releases (or rebuilt from official wheels):
 - [RustDesk](https://github.com/rustdesk/rustdesk) 1.5.3 — AGPL-3.0, bundled with the controller (控制端). Source: https://github.com/rustdesk/rustdesk/tree/1.5.3
 - [OpenCode](https://github.com/anomalyco/opencode) 2.4.3 — MIT
+- [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 0.3.0-rc.2 — MIT; since 3.5.0 the default agent. Offline bundle with the official Node.js 24.24.0 runtime (MIT), release [`dsh-v0.3.0-rc.2-as1`](https://github.com/mgitclau/aftersale-ai/releases/tag/dsh-v0.3.0-rc.2-as1), downloaded by the controlled program; upstream files unmodified, LibreOffice and sherpa-onnx removed. Sources and licences: `SOURCES.md` and `licenses/` in each zip.
 - [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 0.9.1 — MIT; bundled with python.org embeddable CPython 3.14.10 (PSF License)
 - Stress-test tools (since 3.4.0, release [`stress-v2`](https://github.com/mgitclau/aftersale-ai/releases/tag/stress-v2), downloaded by the controlled program when staff connect): 7-Zip 26.06 `7zr` (LZMA SDK, public domain), MemoryChecker 1.2.3 (CC0), memtest_vulkan 0.5.0 (zlib), fio 3.43 (GPL-2.0), smartctl 7.5 (GPL-2.0). Sources and SHA256: `tools/stress/SOURCES.md`; the GPL source archives are attached to the release.
 - HWiNFO is **not** distributed: staff pick their own licensed copy (official zip + licence key) in the controller's settings and send it to the customer PC for the session.
@@ -34,7 +35,25 @@ Used unmodified and downloaded from their official releases (or rebuilt from off
 Modified (since 3.2.4):
 - AfterSaleRD 1.5.3-as2 — a modified build of RustDesk 1.5.3, embedded in the controlled program (被控端): renamed (own name, config folder and device ID, so it runs next to a RustDesk the customer already has without touching it) and, since 3.3.0, a headless engine without any window, controlled through a local pipe. AGPL-3.0. Source: https://github.com/mgitclau/rustdesk/tree/1.5.3-as2 (3.2.4 used 1.5.3-as1). Not affiliated with or endorsed by RustDesk.
 
-## Release 3.4.0 — tested
+## Release 3.5.0 — tested
+Tested in the Windows 11 ARM64 VM (x64 controlled program under emulation), first round plus a retest of the fixes. Report: `docs/test-report-2026-12-15-v3.5.0.md`. Both programs changed; a 3.5.0 controller still works with a 3.4.0 controlled program (it then uses OpenCode and says the customer program is old).
+
+New in 3.5.0:
+- **DSH is the default agent**: the controlled program now runs [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 0.3.0-rc.2 with its built-in Computer Use. OpenCode + Windows-MCP stays available under 設定 → Agent 軟體; the two pairs are never mixed. Customers connected after the change use the new default; connected tabs keep theirs until they reconnect.
+- **DSH offline bundle**: official Node.js 24 + DSH, about 171 / 176 MB (ARM64 / x64), SHA256 pinned. First connection downloads and unpacks it (50–86 s unpack in the VM); later reconnects are ready in about 15–26 s. The DSH interface is Simplified Chinese only.
+- **Same safety rules in DSH**: a guard plugin applies the danger list (deny / ask) and protects the HWiNFO licence key (wildcards, 8.3 short names and environment-variable paths are blocked); with 沒列出的命令 = 詢問, file writes and edits ask too.
+- **DSH in the agent column**: the DSH interface opens in the tab and reopens the last conversation after a reconnect; the controller shows Agent 執行中 / 待你確認, and 停止 Agent interrupts it. The status card shows the AI component version and the screen-control line; a disabled Windows capture service only shows a warning (never enabled automatically).
+- **Per-agent target versions**; a version the customer program doesn't know falls back to its own default instead of failing.
+- Fixed during testing: reconnecting sometimes opened a blank conversation instead of the last one (2 of 7) — the controller now picks the conversation before DSH loads, so DSH loads once (reconnect to usable 22–26 s instead of 49–57 s) and no blank conversation is added per connect; the stress-test cleanup now runs before the temp folder is emptied; the connect step no longer always says "download"; the log no longer names the pairing cookie.
+
+Known issues in 3.5.0:
+- DSH 0.3.0-rc.2 is a pre-release. Computer Use itself was not tested by us (the VM's capture service is disabled); it officially supports Windows 11 x64 only.
+- Not tested: anything that needs a real model key (whether the AI follows the rules, including the rules DSH re-sends to a resumed conversation after they changed), Windows 10, the x64 controller installer, real networks and real x64 hardware.
+- Conversation history keeps growing on the customer PC (same as OpenCode). As administrator, reconnecting takes about 42 s.
+- A freshly installed controller still triggers the Windows Firewall prompt on its first connection; installers are not code-signed.
+
+<details><summary>Release 3.4.0</summary>
+
 Tested in the Windows 11 ARM64 VM (x64 controlled program under emulation), first round plus a retest of the fixes. Report: `docs/test-report-2026-12-10-v3.4.0.md`. Both programs changed; a 3.4.0 controller still works with a 3.3.1 controlled program (the HWiNFO card then shows 不支援).
 
 New in 3.4.0:
@@ -52,6 +71,8 @@ Known issues in 3.4.0:
 - Without administrator rights, Windows still asks about the firewall on the first connection, naming the engine "RustDesk Remote Desktop", publisher unknown.
 - Messages and voice calls that staff send from their RustDesk are not shown to the customer (no RustDesk window).
 - Installers and the embedded AfterSaleRD are not code-signed (SmartScreen or antivirus may warn).
+
+</details>
 
 <details><summary>Release 3.3.1</summary>
 
