@@ -297,7 +297,7 @@ impl Sampler {
 
 /// (3.5.0) `Start` of `HKLM\SYSTEM\CurrentControlSet\Services\CaptureService` and of every per-user
 /// `CaptureService_*` instance (spec 3.5.0 §1.4). Refreshed every minute with the GPU list.
-fn capture_service() -> &'static str {
+pub(crate) fn capture_service() -> &'static str {
     const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
     let template = win::reg_dword(&format!(r"{SERVICES}\CaptureService"), "Start");
     let instances: Option<Vec<Option<u32>>> = win::reg_subkeys(SERVICES).map(|keys| {
@@ -351,6 +351,12 @@ fn disks() -> Vec<DiskInfo> {
         }
     }
     out
+}
+
+/// (3.5.1) Windows build number (0 = unreadable), for 就緒檢查 → DSH 權限.
+pub(crate) fn os_build() -> u32 {
+    let k = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    win::reg_string(k, "CurrentBuildNumber").or_else(|| win::reg_string(k, "CurrentBuild")).and_then(|b| b.trim().parse().ok()).unwrap_or(0)
 }
 
 fn os_info() -> OsInfo {

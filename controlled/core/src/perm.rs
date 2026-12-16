@@ -1,5 +1,6 @@
-//! 權限檢查 (3.3.1): the customer presses 開始檢查 in 設定 and sees, item by item, whether the PC is ready for
-//! remote support: administrator rights, Windows Firewall, System Restore, connection to the RustDesk server.
+//! 權限檢查 (3.3.1), since 3.5.1 就緒檢查: the customer presses 開始檢查 in 設定 and sees, item by item, whether
+//! the PC is ready for remote support: administrator rights, Windows Firewall, System Restore, connection to the
+//! RustDesk server and (3.5.1) DSH: the bundle itself and what its screen operation (Computer Use) needs.
 //!
 //! The Windows side runs one PowerShell script ([`script`]) that prints language-independent facts only
 //! (`FW:…` and `SR:…` lines, 0/1 flags); this module parses them and turns them into what the customer reads
@@ -30,6 +31,12 @@ pub enum Action {
     Sysprot,
     /// Reconnect to the RustDesk server.
     Retry,
+    /// (3.5.1) Unpack the DSH carried inside the exe again.
+    Unpack,
+    /// (3.5.1) Download DSH again.
+    Download,
+    /// (3.5.1) Turn the Windows screen capture service (CaptureService) back on (as administrator).
+    Capture,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -360,6 +367,205 @@ pub fn server_item(phase: &str, message: Option<&str>, http_error: Option<&str>,
     }
 }
 
+// ------------------------------------------------------------------ (3.5.1) DSH
+
+/// What the program knows about its DSH bundle when the customer presses 開始檢查.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DshState {
+    /// Unpacking (the DSH carried inside the exe) or downloading right now; `detail` e.g. `解壓 DSH（45%）`.
+    Preparing { detail: String },
+    /// Installed and `node.exe` runs. `in_use`: a session is open (nothing was run, the agent may be using it).
+    Ready { version: String, in_use: bool },
+    /// The last unpack/download failed.
+    Failed { error: String, embedded: bool },
+    /// A DSH folder is there but incomplete or does not run (e.g. an antivirus removed files).
+    Broken { why: String, embedded: bool },
+    /// Normal exe, nothing downloaded yet: it comes when staff connect with DSH.
+    NotDownloaded,
+    /// DSH edition, but its DSH is not unpacked (the unpack after start was cancelled for an OpenCode session, or the
+    /// folder was deleted afterwards). Unpacked when staff connect with DSH, or now with 重新解壓.
+    NotUnpacked,
+    /// This build has no usable DSH release (manifest placeholder).
+    NotReleased,
+}
+
+pub fn dsh_item(s: &DshState) -> CheckItem {
+    let item = |level, state, desc: String, action, note| CheckItem { key: "dsh", name: "DSH", level, state, desc, action, note };
+    let redo = |embedded: bool| if embedded { Action::Unpack } else { Action::Download };
+    match s {
+        DshState::Preparing { detail } => item(Level::Na, "準備中", format!("{detail}，完成後這裡會自動更新。"), None, None),
+        DshState::Ready { version, in_use: true } => item(Level::Ok, "已就緒", format!("DSH {version} 正在使用中。"), None, None),
+        DshState::Ready { version, .. } => {
+            item(Level::Ok, "已就緒", format!("DSH {version} 已準備好，客服連上後 AI 可以直接使用。"), None, None)
+        }
+        DshState::Failed { error, embedded } => item(
+            Level::Bad,
+            "準備失敗",
+            format!("{error}。客服連上後 AI 無法使用 DSH。"),
+            Some(redo(*embedded)),
+            (!embedded).then_some("下載約 170 MB。"),
+        ),
+        DshState::Broken { why, embedded } => item(
+            Level::Bad,
+            "不完整",
+            format!("DSH 的檔案不完整或無法執行（{why}），可能被防毒軟體刪掉了部分檔案。"),
+            Some(redo(*embedded)),
+            (!embedded).then_some("下載約 170 MB。"),
+        ),
+        DshState::NotDownloaded => {
+            item(Level::Na, "未下載", "客服連上並使用 DSH 時會自動下載（約 170 MB，第一次約需 1～2 分鐘）。".into(), None, None)
+        }
+        DshState::NotUnpacked => item(
+            Level::Warn,
+            "未解壓",
+            "程式裡的 DSH 還沒有解壓。客服用 DSH 連上時會自動解壓（約 1 分鐘），也可以現在解壓。".into(),
+            Some(Action::Unpack),
+            None,
+        ),
+        DshState::NotReleased => item(Level::Na, "無法使用", "這個版本的程式沒有 DSH。".into(), None, None),
+    }
+}
+
+/// `HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full` `Release` of .NET Framework 4.8 (the DSH screen
+/// operation helper `dsh-cua-windows.exe` targets net48).
+pub const NETFX48_RELEASE: u32 = 528040;
+
+/// What DSH's screen operation (Computer Use) needs from Windows (spec 3.5.0 §1.4, research/dsh.md Q7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DshPermFacts {
+    /// `ok` | `disabled` | `unknown` (`dshrun::capture_service_state`); `relogin` = turned on by 開啟畫面擷取服務 in this
+    /// run of the program, but Windows applies it at the next sign-in.
+    pub capture: &'static str,
+    /// Windows build number (0 = unknown).
+    pub build: u32,
+    pub arm64: bool,
+    /// .NET Framework 4.x `Release` (None = not installed / unreadable).
+    pub netfx: Option<u32>,
+    pub admin: bool,
+}
+
+pub fn dsh_perm_item(f: &DshPermFacts) -> CheckItem {
+    let mut level = Level::Ok;
+    let mut worst = |l: Level| {
+        let rank = |l: Level| match l {
+            Level::Ok => 0,
+            Level::Na => 1,
+            Level::Warn => 2,
+            Level::Bad => 3,
+        };
+        if rank(l) > rank(level) {
+            level = l;
+        }
+    };
+    let mut desc = String::new();
+    let (mut action, mut note) = (None, None);
+    match f.capture {
+        "disabled" => {
+            worst(Level::Bad);
+            desc.push_str("Windows 的「畫面擷取服務」（CaptureService）被停用，AI 看不到畫面，也無法操作。");
+            if f.admin {
+                action = Some(Action::Capture);
+            } else {
+                action = Some(Action::Elevate);
+                note = Some("以管理員身分重新啟動後，可以在這裡開啟。");
+            }
+        }
+        "ok" => {}
+        "relogin" => {
+            worst(Level::Warn);
+            desc.push_str("「畫面擷取服務」已開啟，要登出再登入 Windows（或重新開機）後才生效。");
+        }
+        _ => {
+            worst(Level::Na);
+            desc.push_str("無法確認「畫面擷取服務」的狀態。");
+        }
+    }
+    if f.netfx.is_none_or(|r| r < NETFX48_RELEASE) {
+        worst(Level::Bad);
+        desc.push_str("這台電腦缺少 .NET Framework 4.8，畫面操作無法啟動，請到微軟網站安裝後再檢查。");
+    }
+    if f.build > 0 && f.build < 19041 {
+        worst(Level::Bad);
+        desc.push_str("Windows 版本太舊，畫面操作需要 Windows 10 2004 以上。");
+    } else if f.build > 0 && f.build < 22000 {
+        worst(Level::Warn);
+        desc.push_str("DSH 的畫面操作官方只支援 Windows 11，這台是 Windows 10，可能無法操作畫面。");
+    }
+    if f.arm64 {
+        worst(Level::Warn);
+        desc.push_str("ARM 電腦上畫面操作用 x64 模擬執行（未實測），可能較慢或無法使用。");
+    }
+    let state = match level {
+        Level::Ok => {
+            desc.push_str("AI 可以看畫面並操作；每個應用第一次被操作時，客服會先在 AI 介面確認。");
+            "已就緒"
+        }
+        Level::Na => "無法確認",
+        Level::Warn => "可能受限",
+        Level::Bad => "未就緒",
+    };
+    if !f.admin && f.capture != "disabled" {
+        desc.push_str("目前是一般權限，AI 操作不了以管理員身分執行的視窗。");
+    }
+    CheckItem { key: "dshperm", name: "DSH 權限", level, state, desc, action, note }
+}
+
+/// (3.5.1) Turns CaptureService back on (as administrator): `Start` 4 (disabled) → 3 (manual, the Windows default)
+/// on the per-user service template (takes effect for the next sign-in) and on every per-user instance
+/// `CaptureService_<luid>`, the live ones through the service control manager (`sc.exe config`, which also
+/// rewrites the registry). Prints `CS:<registry failures>|<1 = no live instance is still disabled>|<live instances>`
+/// (none = the instance for this sign-in does not exist yet: it comes with the next sign-in).
+pub fn capture_enable_script() -> String {
+    String::from(
+        r#"$ErrorActionPreference = 'Continue'
+$base = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+$names = @('CaptureService') + @(Get-ChildItem $base -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'CaptureService_*' } | ForEach-Object { $_.PSChildName })
+$fail = 0
+foreach ($n in $names) {
+  $k = Join-Path $base $n
+  $start = (Get-ItemProperty -LiteralPath $k -Name Start -ErrorAction SilentlyContinue).Start
+  if ($start -ne 4) { continue }
+  if ($n -ne 'CaptureService') { & sc.exe config $n start= demand | Out-Null }
+  try { Set-ItemProperty -LiteralPath $k -Name Start -Value 3 -Type DWord -ErrorAction Stop } catch { $fail++ }
+}
+$live = 1
+$count = 0
+Get-Service -Name 'CaptureService_*' -ErrorAction SilentlyContinue | ForEach-Object { $count++; if ([string]$_.StartType -eq 'Disabled') { $live = 0 } }
+"CS:$fail|$live|$count"
+"#,
+    )
+}
+
+/// Result of [`capture_enable_script`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureEnable {
+    /// Registry values that could not be written (policy, rights).
+    pub failures: u32,
+    /// No live per-user instance is still disabled in the service control manager.
+    pub live_ok: bool,
+    pub instances: u32,
+}
+
+impl CaptureEnable {
+    /// On for this sign-in already (else: at the next one).
+    pub fn effective_now(&self) -> bool {
+        self.failures == 0 && self.live_ok && self.instances > 0
+    }
+}
+
+pub fn parse_capture_enable(output: &str) -> Option<CaptureEnable> {
+    let rest = output.lines().map(str::trim).find_map(|l| l.strip_prefix("CS:"))?;
+    let mut it = rest.split('|').map(str::trim);
+    let failures = it.next()?.parse().ok()?;
+    let live_ok = match it.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let instances = it.next()?.parse().ok()?;
+    Some(CaptureEnable { failures, live_ok, instances })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +685,93 @@ mod tests {
         assert_eq!(v["level"], "bad");
         assert_eq!(v["action"], "elevate");
         assert_eq!(v["key"], "admin");
+    }
+
+    #[test]
+    fn dsh_cases() {
+        let ready = dsh_item(&DshState::Ready { version: "0.3.0-rc.2".into(), in_use: false });
+        assert_eq!((ready.key, ready.level, ready.state, ready.action), ("dsh", Level::Ok, "已就緒", None));
+        assert!(ready.desc.contains("DSH 0.3.0-rc.2"));
+        assert!(dsh_item(&DshState::Ready { version: "v".into(), in_use: true }).desc.contains("使用中"));
+        let prep = dsh_item(&DshState::Preparing { detail: "解壓 DSH（45%）".into() });
+        assert_eq!((prep.level, prep.state), (Level::Na, "準備中"));
+        assert!(prep.desc.starts_with("解壓 DSH（45%）"));
+        // embedded → unpack again; normal exe → download again
+        let f = dsh_item(&DshState::Failed { error: "解壓 DSH 失敗：磁碟已滿".into(), embedded: true });
+        assert_eq!((f.level, f.action, f.note), (Level::Bad, Some(Action::Unpack), None));
+        let b = dsh_item(&DshState::Broken { why: "找不到 node.exe".into(), embedded: false });
+        assert_eq!((b.level, b.state, b.action), (Level::Bad, "不完整", Some(Action::Download)));
+        assert!(b.desc.contains("找不到 node.exe") && b.note.is_some());
+        // nothing downloaded is not a problem
+        let nd = dsh_item(&DshState::NotDownloaded);
+        assert_eq!((nd.level, nd.state, nd.action), (Level::Na, "未下載", None));
+        assert_eq!(dsh_item(&DshState::NotReleased).level, Level::Na);
+        let nu = dsh_item(&DshState::NotUnpacked);
+        assert_eq!((nu.level, nu.state, nu.action), (Level::Warn, "未解壓", Some(Action::Unpack)));
+    }
+
+    #[test]
+    fn dsh_perm_cases() {
+        let good = DshPermFacts { capture: "ok", build: 26300, arm64: false, netfx: Some(533320), admin: true };
+        let ok = dsh_perm_item(&good);
+        assert_eq!((ok.key, ok.level, ok.state, ok.action), ("dshperm", Level::Ok, "已就緒", None));
+        assert!(!ok.desc.contains("一般權限"));
+        // not admin: still ready, but said
+        let user = dsh_perm_item(&DshPermFacts { admin: false, ..good.clone() });
+        assert_eq!(user.level, Level::Ok);
+        assert!(user.desc.contains("一般權限"));
+        // capture service off: button as admin, restart as admin otherwise
+        let off = dsh_perm_item(&DshPermFacts { capture: "disabled", ..good.clone() });
+        assert_eq!((off.level, off.state, off.action), (Level::Bad, "未就緒", Some(Action::Capture)));
+        assert!(off.desc.contains("CaptureService"));
+        let off_user = dsh_perm_item(&DshPermFacts { capture: "disabled", admin: false, ..good.clone() });
+        assert_eq!(off_user.action, Some(Action::Elevate));
+        assert!(off_user.note.is_some() && !off_user.desc.contains("一般權限"));
+        assert_eq!(dsh_perm_item(&DshPermFacts { capture: "unknown", ..good.clone() }).level, Level::Na);
+        let relogin = dsh_perm_item(&DshPermFacts { capture: "relogin", ..good.clone() });
+        assert_eq!((relogin.level, relogin.action), (Level::Warn, None));
+        assert!(relogin.desc.contains("登出再登入"));
+        // Windows 10 / ARM: warnings; too old or no .NET 4.8: not ready
+        let w10 = dsh_perm_item(&DshPermFacts { build: 19045, ..good.clone() });
+        assert_eq!((w10.level, w10.state), (Level::Warn, "可能受限"));
+        assert!(w10.desc.contains("Windows 10"));
+        assert_eq!(dsh_perm_item(&DshPermFacts { arm64: true, ..good.clone() }).level, Level::Warn);
+        assert_eq!(dsh_perm_item(&DshPermFacts { build: 18363, ..good.clone() }).level, Level::Bad);
+        assert_eq!(dsh_perm_item(&DshPermFacts { build: 0, ..good.clone() }).level, Level::Ok);
+        assert_eq!(dsh_perm_item(&DshPermFacts { netfx: None, ..good.clone() }).level, Level::Bad);
+        assert_eq!(dsh_perm_item(&DshPermFacts { netfx: Some(461814), ..good.clone() }).level, Level::Bad);
+        // the worst one wins, every reason is listed
+        let many = dsh_perm_item(&DshPermFacts { capture: "disabled", build: 19045, arm64: true, ..good });
+        assert_eq!(many.level, Level::Bad);
+        assert!(many.desc.contains("CaptureService") && many.desc.contains("Windows 10") && many.desc.contains("ARM"));
+    }
+
+    #[test]
+    fn capture_enable_script_and_output() {
+        let s = capture_enable_script();
+        assert!(s.contains("$_.PSChildName -like 'CaptureService_*'"));
+        // only disabled ones are touched, set to manual (3); live instances through the SCM
+        assert!(s.contains("if ($start -ne 4) { continue }"));
+        assert!(s.contains("& sc.exe config $n start= demand"));
+        assert!(s.contains("-Name Start -Value 3 -Type DWord"));
+        assert!(s.contains("\"CS:$fail|$live|$count\""));
+        let now = parse_capture_enable("x\r\nCS:0|1|1\r\n").unwrap();
+        assert_eq!(now, CaptureEnable { failures: 0, live_ok: true, instances: 1 });
+        assert!(now.effective_now());
+        // no instance for this sign-in yet / still disabled live / a value could not be written: not now
+        assert!(!parse_capture_enable("CS:0|1|0").unwrap().effective_now());
+        assert!(!parse_capture_enable("CS:0|0|2").unwrap().effective_now());
+        assert!(!parse_capture_enable("CS:1|1|1").unwrap().effective_now());
+        assert_eq!(parse_capture_enable("CS:x|1|1"), None);
+        assert_eq!(parse_capture_enable("CS:0|2|1"), None);
+        assert_eq!(parse_capture_enable("CS:0|1"), None);
+        assert_eq!(parse_capture_enable(""), None);
+    }
+
+    #[test]
+    fn serializes_new_actions() {
+        assert_eq!(serde_json::to_value(Action::Unpack).unwrap(), "unpack");
+        assert_eq!(serde_json::to_value(Action::Download).unwrap(), "download");
+        assert_eq!(serde_json::to_value(Action::Capture).unwrap(), "capture");
     }
 }

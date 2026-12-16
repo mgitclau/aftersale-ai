@@ -5,6 +5,7 @@ mod agent;
 mod api;
 mod app;
 mod components;
+mod embedded;
 mod logging;
 mod paths;
 mod perm;
@@ -36,6 +37,11 @@ fn handoff_event(pid: u32) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // (3.5.1) CI check of the DSH edition; nothing else runs
+    if let Some(i) = args.iter().position(|a| a == "--selftest-dsh") {
+        let dest = args.get(i + 1).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("aftersale-selftest-dsh"));
+        std::process::exit(components::selftest_embedded(&dest));
+    }
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
     let elevated_from: Option<(u32, String)> = args
         .iter()
@@ -154,6 +160,8 @@ fn run(paths: Paths, admin: bool) {
     // (3.5.0) DSH: stress cleanup of its WorkRoot, then conn-*, home secrets, TEMP, CU log (spec 3.5.0 §3.6)
     agent::startup_cleanup(&app);
     tools::startup(&app);
+    // (3.5.1) the DSH edition unpacks the DSH it carries (a few seconds after start, in the background)
+    components::prepare_embedded_dsh(&app);
     sysinfo::spawn(app.sys.clone());
     *app.rd_tx.lock().unwrap() = Some(rustdesk::spawn(app.clone()));
     app.rd_send(RdCmd::Restart);
@@ -189,7 +197,9 @@ fn run(paths: Paths, admin: bool) {
             refresh_password,
             check_permissions,
             elevate_restart,
-            open_system_protection
+            open_system_protection,
+            prepare_dsh,
+            enable_capture_service
         ])
         .setup(move |tapp| {
             tauri::WebviewWindowBuilder::new(tapp, "main", tauri::WebviewUrl::App("index.html".into()))
@@ -394,7 +404,7 @@ fn refresh_password(app: tauri::State<'_, Arc<App>>) -> Result<(), String> {
     Ok(())
 }
 
-/// 設定 → 權限檢查 (3.3.1).
+/// 設定 → 權限檢查 (3.3.1), since 3.5.1 就緒檢查.
 #[tauri::command]
 async fn check_permissions(app: tauri::State<'_, Arc<App>>) -> Result<perm::CheckResult, String> {
     Ok(perm::check(app.inner().clone()).await)
@@ -431,6 +441,21 @@ fn open_system_protection(app: tauri::State<'_, Arc<App>>) -> Result<(), String>
         return Err("需要管理員權限。".into());
     }
     perm::open_system_protection()
+}
+
+/// (3.5.1) 就緒檢查 → DSH → 重新解壓 / 重新下載 (runs in the background; `UiState.dshPrep` shows it).
+#[tauri::command]
+fn prepare_dsh(app: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    components::redo_dsh(app.inner().clone())
+}
+
+/// (3.5.1) 就緒檢查 → DSH 權限 → 開啟畫面擷取服務: `Ok("ok")` or `Ok("relogin")` (on at the next sign-in).
+#[tauri::command]
+async fn enable_capture_service(app: tauri::State<'_, Arc<App>>) -> Result<&'static str, String> {
+    if !app.admin {
+        return Err("需要管理員權限。".into());
+    }
+    perm::enable_capture_service().await
 }
 
 #[tauri::command]

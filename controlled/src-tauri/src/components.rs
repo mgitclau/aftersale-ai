@@ -12,21 +12,51 @@ use std::time::{Duration, Instant};
 use aftersale_core::dshcfg::{DSH_BIN_REL, NODE_REL};
 use aftersale_core::manifest::Asset;
 use aftersale_core::tools::{STRESS_CLEANUP, STRESS_RUN};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::app::App;
+use crate::embedded::{EmbeddedZip, Slice};
 use crate::paths::remove_dir_retry;
 
 pub struct Components {
     lock: tokio::sync::Mutex<()>,
+    /// (3.5.1) Last DSH unpack/download, for 設定 → 就緒檢查 (whoever started it: start of the DSH edition, a
+    /// session, or the customer's 重新解壓 / 重新下載).
+    dsh_prep: Mutex<DshPrep>,
+    /// (3.5.1) The DSH edition's unpack after start is scheduled or running.
+    pub startup_pending: AtomicBool,
 }
 
 /// Progress callback: (`downloading`|`installing`, human text, fraction).
 pub type Progress<'a> = &'a (dyn Fn(&'static str, String, Option<f64>) + Send + Sync);
 
+/// (3.5.1) `UiState.dshPrep`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DshPrep {
+    /// `idle` | `running` | `done` | `error`
+    pub state: &'static str,
+    pub detail: Option<String>,
+    pub progress: Option<f64>,
+    pub error: Option<String>,
+}
+
 impl Components {
     pub fn new() -> Self {
-        Components { lock: tokio::sync::Mutex::new(()) }
+        Components {
+            lock: tokio::sync::Mutex::new(()),
+            dsh_prep: Mutex::new(DshPrep { state: "idle", detail: None, progress: None, error: None }),
+            startup_pending: AtomicBool::new(false),
+        }
+    }
+
+    pub fn dsh_prep(&self) -> DshPrep {
+        self.dsh_prep.lock().unwrap().clone()
+    }
+
+    fn set_dsh_prep(&self, state: &'static str, detail: Option<String>, progress: Option<f64>, error: Option<String>) {
+        *self.dsh_prep.lock().unwrap() = DshPrep { state, detail, progress, error };
     }
 }
 
@@ -225,7 +255,8 @@ pub fn installed_dsh(app: &App) -> Option<(String, PathBuf)> {
 }
 
 /// Ensures a DSH version is installed; returns its folder (`node\node.exe`, `app\node_modules\…`).
-/// Status texts: `下載 DSH 0.3.0-rc.2（45%）`, `解壓 DSH（30%）` (spec 3.5.0 §3.1).
+/// Status texts: `下載 DSH 0.3.0-rc.2（45%）`, `解壓 DSH（30%）` (spec 3.5.0 §3.1). (3.5.1) The DSH edition unpacks
+/// the zip inside its own exe instead of downloading (`核對 DSH`, then `解壓 DSH`); download only if that fails.
 pub async fn ensure_dsh(app: &Arc<App>, version: &str, progress: Progress<'_>, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<PathBuf, String> {
     let _g = app.components.lock.lock().await;
     let d = app.manifest.dsh.as_ref().ok_or(DSH_NOT_RELEASED)?;
@@ -237,6 +268,32 @@ pub async fn ensure_dsh(app: &Arc<App>, version: &str, progress: Progress<'_>, c
     if marker_ok(&dir, &asset) && dsh_complete(&dir) {
         return Ok(dir);
     }
+    let track = |state: &'static str, detail: String, frac: Option<f64>| {
+        app.components.set_dsh_prep("running", Some(detail.clone()), frac, None);
+        progress(state, detail, frac);
+    };
+    app.components.set_dsh_prep("running", Some(format!("準備 DSH {version}")), None, None);
+    let res = install_dsh(app, version, &asset, &dir, &track, cancelled).await;
+    match &res {
+        Ok(()) => app.components.set_dsh_prep("done", None, None, None),
+        Err(e) if e == "已取消" => app.components.set_dsh_prep("idle", None, None, None),
+        Err(e) => app.components.set_dsh_prep("error", None, None, Some(e.clone())),
+    }
+    res.map(|()| dir)
+}
+
+async fn install_dsh(app: &Arc<App>, version: &str, asset: &Asset, dir: &Path, progress: Progress<'_>, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+    let mut inside_err = None;
+    if let Some(e) = crate::embedded::dsh().filter(|e| e.footer.sha256.eq_ignore_ascii_case(&asset.sha256)) {
+        match unpack_dsh(app, ZipSrc::Embedded(e), dir, &asset.sha256, progress, cancelled).await {
+            Ok(()) => return Ok(()),
+            Err(err) if err == "已取消" => return Err(err),
+            Err(err) => {
+                log::warn!("unpacking the DSH inside the exe failed: {err}; downloading it instead");
+                inside_err = Some(err);
+            }
+        }
+    }
     std::fs::create_dir_all(&app.paths.downloads).map_err(|e| e.to_string())?;
     let file = app.paths.downloads.join(asset.file_name());
     let label = format!(" DSH {version}"); // → "下載 DSH 0.3.0-rc.2（45%）"
@@ -246,7 +303,7 @@ pub async fn ensure_dsh(app: &Arc<App>, version: &str, progress: Progress<'_>, c
         if cancelled() {
             return Err("已取消".into());
         }
-        match download(app, &asset, &file, &label, progress, cancelled).await {
+        match download(app, asset, &file, &label, progress, cancelled).await {
             Ok(()) => {
                 ok = true;
                 break;
@@ -263,28 +320,275 @@ pub async fn ensure_dsh(app: &Arc<App>, version: &str, progress: Progress<'_>, c
         }
     }
     if !ok {
-        return Err(format!("下載 DSH {version} 失敗：{last_err}"));
+        // (3.5.1) the DSH edition: the reason the inside one failed is the one that matters
+        return Err(match inside_err {
+            Some(e) => format!("{e}；改用下載也失敗：{last_err}"),
+            None => format!("下載 DSH {version} 失敗：{last_err}"),
+        });
     }
-    let res = unpack_dsh(app, &file, &dir, &asset.sha256, progress, cancelled).await;
+    let res = unpack_dsh(app, ZipSrc::File(file.clone()), dir, &asset.sha256, progress, cancelled).await;
     let _ = std::fs::remove_file(&file);
-    res?;
-    Ok(dir)
+    match (res, inside_err) {
+        (Err(e), Some(first)) if e != "已取消" => Err(format!("{first}；改用下載也失敗：{e}")),
+        (res, _) => res,
+    }
+}
+
+/// (3.5.1) Version of the DSH inside this exe: the manifest version whose asset for our arch has its SHA256.
+pub fn embedded_dsh_version(app: &App) -> Option<String> {
+    let e = crate::embedded::dsh()?;
+    let d = app.manifest.dsh.as_ref()?;
+    d.versions.iter().find(|(_, v)| v.get(app.arch).sha256.eq_ignore_ascii_case(&e.footer.sha256)).map(|(k, _)| k.clone())
+}
+
+/// (3.5.1) The DSH edition: unpack the DSH it carries right after start (in the background), so the agent is ready
+/// by the time staff connect. Nothing to do when a DSH is already installed (also a newer, downloaded one).
+pub fn prepare_embedded_dsh(app: &Arc<App>) {
+    if crate::embedded::dsh().is_none() {
+        return;
+    }
+    let Some(version) = embedded_dsh_version(app) else {
+        log::warn!("the DSH inside this exe matches no DSH version of the manifest; not used");
+        return;
+    };
+    if installed_dsh(app).is_some() {
+        return;
+    }
+    app.components.startup_pending.store(true, Ordering::SeqCst);
+    let app = app.clone();
+    app.rt.clone().spawn(async move {
+        // let the window and the engine come up first
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if installed_dsh(&app).is_none() {
+            log::info!("unpacking the DSH {version} inside this exe");
+            let started = Instant::now();
+            let a = app.clone();
+            let progress = move |state: &'static str, detail: String, frac: Option<f64>| crate::api::forward_dsh_progress(&a, state, detail, frac);
+            let b = app.clone();
+            // staff connected with OpenCode meanwhile: it needs the components lock now; DSH is unpacked when it is
+            // asked for (or 就緒檢查 → 重新解壓)
+            let cancelled = move || {
+                b.exiting.load(Ordering::SeqCst) || (b.session_active() && b.agent.kind() == Some(aftersale_core::agentcfg::AgentKind::Opencode))
+            };
+            match ensure_dsh(&app, &version, &progress, &cancelled).await {
+                Ok(_) => log::info!("DSH {version} ready in {} ms", started.elapsed().as_millis()),
+                Err(e) => log::warn!("preparing the DSH inside this exe: {e}"),
+            }
+        }
+        app.components.startup_pending.store(false, Ordering::SeqCst);
+    });
+}
+
+/// (3.5.1) 就緒檢查 → 重新解壓 / 重新下載: install DSH again in the background (the inside one, else the manifest
+/// default). Refused while a session is open or a preparation runs.
+pub fn redo_dsh(app: Arc<App>) -> Result<(), String> {
+    if app.session_active() {
+        return Err("連線中不能重新準備 DSH，請先斷開連線。".into());
+    }
+    if app.components.dsh_prep().state == "running" {
+        return Err("DSH 正在準備中。".into());
+    }
+    let version = embedded_dsh_version(&app).or_else(|| app.manifest.dsh_default().map(str::to_string)).ok_or(DSH_NOT_RELEASED)?;
+    app.components.set_dsh_prep("running", Some(format!("準備 DSH {version}")), None, None);
+    let rt = app.rt.clone();
+    rt.spawn(async move {
+        log::info!("customer asked to prepare DSH {version} again");
+        // the marker makes ensure_dsh redo the folder even when the quick test (node.exe and bin.js there) passes
+        let _ = std::fs::remove_file(dsh_dir(&app, &version).join(".installed"));
+        let a = app.clone();
+        let progress = move |state: &'static str, detail: String, frac: Option<f64>| crate::api::forward_dsh_progress(&a, state, detail, frac);
+        let b = app.clone();
+        let cancelled = move || b.exiting.load(Ordering::SeqCst);
+        // ensure_dsh records its own outcome; also when it returns before doing anything (the "running" set above)
+        match ensure_dsh(&app, &version, &progress, &cancelled).await {
+            Ok(_) => app.components.set_dsh_prep("done", None, None, None),
+            Err(e) if e == "已取消" => app.components.set_dsh_prep("idle", None, None, None),
+            Err(e) => {
+                log::warn!("preparing DSH again: {e}");
+                app.components.set_dsh_prep("error", None, None, Some(e));
+            }
+        }
+    });
+    Ok(())
+}
+
+/// (3.5.1) A DSH folder exists (`<version>-<arch>`, not the `_new` / `_old…` work folders), installed or not.
+pub fn dsh_folder_exists(app: &App) -> bool {
+    std::fs::read_dir(dsh_root(app))
+        .map(|rd| rd.flatten().any(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('_')))
+        .unwrap_or(false)
+}
+
+/// (3.5.1) Files the last unpack wrote into `dir` (`.files`; absent for 3.5.0 installs).
+pub fn dsh_expected_files(dir: &Path) -> Option<usize> {
+    std::fs::read_to_string(dir.join(DSH_FILES)).ok()?.trim().parse().ok()
+}
+
+/// (3.5.1) Number of files under `dir` (DSH: ~43k, a second or two).
+pub fn count_files(dir: &Path) -> usize {
+    let mut n = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(_) => n += 1,
+                Err(_) => {}
+            }
+        }
+    }
+    n
+}
+
+/// (3.5.1) CI check of the DSH edition: `AfterSaleAssistant-dsh.exe --selftest-dsh <empty folder>` finds the zip
+/// inside the exe, checks it against the manifest, unpacks it there and runs its `node.exe --version`; details in
+/// `<folder>\selftest.log`. Exit code 0 = fine, 2 = no DSH inside, 3 = not the manifest's, 4 = unpack failed,
+/// 5 = incomplete, 6 = node.exe does not run. Touches nothing of the program's own state.
+pub fn selftest_embedded(dest: &Path) -> i32 {
+    let _ = std::fs::create_dir_all(dest);
+    let log = |m: &str| {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dest.join("selftest.log")) {
+            let _ = writeln!(f, "{m}");
+        }
+    };
+    log(&format!("AfterSaleAssistant {} ({}) --selftest-dsh", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH));
+    let Some(e) = crate::embedded::dsh() else {
+        log("no DSH inside this exe");
+        return 2;
+    };
+    log(&format!("zip: {} bytes at {}, sha256 {}", e.footer.len, e.footer.offset, e.footer.sha256));
+    let manifest = aftersale_core::manifest::Manifest::builtin();
+    let arch = aftersale_core::manifest::Arch::current();
+    let version = manifest.dsh.as_ref().and_then(|d| {
+        d.versions.iter().find(|(_, v)| v.get(arch).sha256.eq_ignore_ascii_case(&e.footer.sha256)).map(|(k, _)| k.clone())
+    });
+    let Some(version) = version else {
+        log("the zip is no DSH version of the manifest");
+        return 3;
+    };
+    let src = ZipSrc::Embedded(e);
+    let (done, total, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+    let t = Instant::now();
+    match sha256_of(&src, &done, &stop) {
+        Ok(h) if h.eq_ignore_ascii_case(&e.footer.sha256) => log(&format!("DSH {version}: sha256 ok in {} ms", t.elapsed().as_millis())),
+        other => {
+            log(&format!("sha256 of the zip: {other:?}"));
+            return 3;
+        }
+    }
+    let out = dest.join("dsh");
+    let t = Instant::now();
+    done.store(0, Ordering::SeqCst);
+    let files = match extract_zip_parallel(&src, &out, &done, &total, &stop) {
+        Ok(n) => n,
+        Err(err) => {
+            log(&format!("unpack: {err}"));
+            return 4;
+        }
+    };
+    let counted = count_files(&out);
+    log(&format!("unpacked {files} files in {} ms, counted {counted}", t.elapsed().as_millis()));
+    if !dsh_complete(&out) || counted < files {
+        log("node.exe or DSH missing");
+        return 5;
+    }
+    match std::process::Command::new(out.join(NODE_REL)).arg("--version").creation_flags(0x0800_0000).output() {
+        Ok(o) if o.status.success() && o.stdout.starts_with(b"v") => {
+            log(&format!("node {}", String::from_utf8_lossy(&o.stdout).trim()));
+            0
+        }
+        other => {
+            log(&format!("node.exe --version: {other:?}"));
+            6
+        }
+    }
+}
+
+/// Marker with the number of files of the bundle (written next to `.installed`).
+const DSH_FILES: &str = ".files";
+
+/// Where a zip comes from: a downloaded file or (3.5.1) the DSH inside our own exe.
+#[derive(Clone)]
+enum ZipSrc {
+    File(PathBuf),
+    Embedded(&'static EmbeddedZip),
+}
+
+impl ZipSrc {
+    fn open(&self) -> std::io::Result<Slice> {
+        match self {
+            ZipSrc::File(p) => Slice::open(p, 0, None),
+            ZipSrc::Embedded(e) => e.open(),
+        }
+    }
+}
+
+/// SHA256 of a zip source; `done` counts bytes, `stop` aborts.
+fn sha256_of(src: &ZipSrc, done: &AtomicUsize, stop: &AtomicBool) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut r = src.open().map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
+        let n = r.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        done.fetch_add(n, Ordering::SeqCst);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Unpacks the verified zip into the short staging folder (with progress), writes the marker, renames it into
 /// place and removes every other DSH version.
-async fn unpack_dsh(app: &Arc<App>, zip: &Path, dir: &Path, sha: &str, progress: Progress<'_>, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+async fn unpack_dsh(app: &Arc<App>, src: ZipSrc, dir: &Path, sha: &str, progress: Progress<'_>, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+    // (3.5.1) the zip inside the exe was never checked: an exe damaged in download must not install a broken DSH
+    if let ZipSrc::Embedded(e) = &src {
+        progress("installing", "核對 DSH（0%）".into(), Some(0.0));
+        let total = e.footer.len.max(1);
+        let done = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (src2, done2, stop2) = (src.clone(), done.clone(), stop.clone());
+        let started = Instant::now();
+        let task = tokio::task::spawn_blocking(move || sha256_of(&src2, &done2, &stop2));
+        tokio::pin!(task);
+        let mut last_pct = u64::MAX;
+        let got = loop {
+            tokio::select! {
+                r = &mut task => break r.map_err(|e| e.to_string()).and_then(|r| r),
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    if cancelled() {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    let pct = (done.load(Ordering::SeqCst) as u64 * 100 / total).min(99);
+                    if pct != last_pct {
+                        last_pct = pct;
+                        progress("installing", format!("核對 DSH（{pct}%）"), Some(pct as f64 / 100.0));
+                    }
+                }
+            }
+        }?;
+        log::info!("dsh inside the exe: sha256 checked in {} ms", started.elapsed().as_millis());
+        if !got.eq_ignore_ascii_case(sha) {
+            return Err(format!("程式裡的 DSH 校驗失敗（SHA256 {got}），程式檔案可能下載不完整，請重新下載程式"));
+        }
+    }
     progress("installing", "解壓 DSH（0%）".into(), Some(0.0));
     let root = dsh_root(app);
     let staging = root.join(DSH_STAGING);
     let done = Arc::new(AtomicUsize::new(0));
     let total = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
-    let (zip2, staging2, done2, total2, stop2) = (zip.to_path_buf(), staging.clone(), done.clone(), total.clone(), stop.clone());
+    let (src2, staging2, done2, total2, stop2) = (src.clone(), staging.clone(), done.clone(), total.clone(), stop.clone());
     let started = Instant::now();
     let task = tokio::task::spawn_blocking(move || {
         remove_dir_retry(&staging2);
-        extract_zip_parallel(&zip2, &staging2, &done2, &total2, &stop2)
+        extract_zip_parallel(&src2, &staging2, &done2, &total2, &stop2)
     });
     tokio::pin!(task);
     let mut last_pct = u64::MAX;
@@ -309,8 +613,15 @@ async fn unpack_dsh(app: &Arc<App>, zip: &Path, dir: &Path, sha: &str, progress:
     let files = match res {
         Ok(n) => n,
         Err(e) => {
-            let s = staging.clone();
-            let _ = tokio::task::spawn_blocking(move || remove_dir_retry(&s)).await;
+            // (3.5.1) renamed away at once (a waiting OpenCode start must not wait for ~40k deletions); deleted in the
+            // background, leftovers go with the next install
+            let gone = root.join(format!("_old{}", aftersale_core::util::random_hex(3)));
+            if std::fs::rename(&staging, &gone).is_ok() {
+                std::thread::spawn(move || remove_dir_retry(&gone));
+            } else {
+                let s = staging.clone();
+                let _ = tokio::task::spawn_blocking(move || remove_dir_retry(&s)).await;
+            }
             return Err(if stop.load(Ordering::SeqCst) { "已取消".into() } else { format!("解壓 DSH 失敗：{e}") });
         }
     };
@@ -322,6 +633,7 @@ async fn unpack_dsh(app: &Arc<App>, zip: &Path, dir: &Path, sha: &str, progress:
             remove_dir_retry(&staging2);
             return Err("DSH 壓縮檔內容不正確（找不到 node.exe 或 DSH）".into());
         }
+        std::fs::write(staging2.join(DSH_FILES), files.to_string()).map_err(|e| e.to_string())?;
         std::fs::write(staging2.join(".installed"), &sha2).map_err(|e| e.to_string())?;
         remove_dir_retry(&dir2);
         std::fs::rename(&staging2, &dir2).map_err(|e| format!("安裝 DSH 失敗：{e}"))?;
@@ -355,9 +667,9 @@ async fn unpack_dsh(app: &Arc<App>, zip: &Path, dir: &Path, sha: &str, progress:
 
 /// Extracts a zip with several threads (the DSH bundle has ~42k small files; creating files is the slow part).
 /// `done` / `total` count files for the progress; `stop` aborts. Returns the number of files written.
-fn extract_zip_parallel(zip_path: &Path, dest: &Path, done: &AtomicUsize, total: &AtomicUsize, stop: &AtomicBool) -> Result<usize, String> {
-    let open = || -> Result<zip::ZipArchive<std::io::BufReader<std::fs::File>>, String> {
-        let f = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
+fn extract_zip_parallel(src: &ZipSrc, dest: &Path, done: &AtomicUsize, total: &AtomicUsize, stop: &AtomicBool) -> Result<usize, String> {
+    let open = || -> Result<zip::ZipArchive<std::io::BufReader<Slice>>, String> {
+        let f = src.open().map_err(|e| e.to_string())?;
         zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|e| format!("壓縮檔損壞：{e}"))
     };
     let mut ar = open()?;

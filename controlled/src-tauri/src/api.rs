@@ -217,6 +217,20 @@ async fn session_open(app: &Arc<App>, req: Request<Incoming>) -> Response<Body> 
     )
 }
 
+/// DSH download / unpack progress that is not the agent's own start (session prefetch; 3.5.1: the DSH edition's
+/// unpack after start, 重新解壓 / 重新下載) → the agent status the controller shows, while a DSH session waits for it.
+pub fn forward_dsh_progress(a: &App, state: &'static str, detail: String, frac: Option<f64>) {
+    let st = a.agent.status();
+    if !a.session_active() || st.kind != Some("dsh") {
+        return;
+    }
+    // A DSH config that arrived meanwhile waits for this (components lock): keep showing it.
+    let waiting = a.agent.config_kind() == Some(AgentKind::Dsh) && matches!(st.state, "downloading" | "installing" | "waiting_config" | "stopped");
+    if !a.agent.has_config() || waiting {
+        a.agent.set_external(state, Some(detail), frac);
+    }
+}
+
 /// Starts downloading missing components as soon as a session opens (before the model config arrives); (3.4.0) then
 /// the stress-test bundle, which never blocks the agent. (3.5.0) Only the components of the agent the controller
 /// asked for: DSH → the DSH bundle; OpenCode → OpenCode + Windows-MCP as before.
@@ -231,14 +245,7 @@ fn prefetch_components(app: &Arc<App>, kind: AgentKind, version: &str) {
         app.rt.spawn(async move {
             if let Some(v) = wanted.filter(|_| components::installed_dsh(&app2).is_none()) {
                 let a = app2.clone();
-                let progress = move |state: &'static str, detail: String, frac: Option<f64>| {
-                    // A DSH config that arrived meanwhile waits for this download (components lock): keep showing it.
-                    let waiting = a.agent.config_kind() == Some(AgentKind::Dsh)
-                        && matches!(a.agent.status().state, "downloading" | "installing" | "waiting_config" | "stopped");
-                    if (!a.agent.has_config() || waiting) && a.session_active() {
-                        a.agent.set_external(state, Some(detail), frac);
-                    }
-                };
+                let progress = move |state: &'static str, detail: String, frac: Option<f64>| forward_dsh_progress(&a, state, detail, frac);
                 let b = app2.clone();
                 // also stop when the controller configured OpenCode after all (it needs the components lock)
                 let cancelled = move || !b.session_active() || b.agent.config_kind() == Some(AgentKind::Opencode);
