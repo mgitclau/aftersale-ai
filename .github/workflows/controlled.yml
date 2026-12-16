@@ -11,6 +11,7 @@ on:
       - 'controlled/**'
       - 'components/**'
       - 'scripts/fetch-rustdesk.ps1'
+      - 'scripts/append-dsh.ps1'
       - 'controller/src/shared/danger.js'
       - 'controller/src/shared/danger-source.json'
       - '.github/workflows/controlled.yml'
@@ -19,6 +20,7 @@ on:
       - 'controlled/**'
       - 'components/**'
       - 'scripts/fetch-rustdesk.ps1'
+      - 'scripts/append-dsh.ps1'
       - 'controller/src/shared/danger.js'
       - 'controller/src/shared/danger-source.json'
       - '.github/workflows/controlled.yml'
@@ -112,6 +114,33 @@ jobs:
           name: AfterSaleAssistant-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
+      # (3.5.1) DSH edition, x64 only: the same exe + the pinned DSH bundle (scripts/append-dsh.ps1)
+      - name: Package DSH edition
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: ./scripts/append-dsh.ps1 -Exe dist/AfterSaleAssistant.exe -Out dist-dsh/AfterSaleAssistant-dsh.exe -Arch x64
+      # finds the zip inside, checks it, unpacks it completely and runs its node.exe (exit code, log in the folder);
+      # the normal exe must report "no DSH inside" (2)
+      - name: Self-test DSH edition
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $t = Join-Path $env:RUNNER_TEMP 'selftest-dsh'
+          $p = Start-Process dist-dsh/AfterSaleAssistant-dsh.exe -ArgumentList '--selftest-dsh', $t -Wait -PassThru
+          Get-Content (Join-Path $t 'selftest.log') -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "DSH edition self-test failed: exit code $($p.ExitCode)" }
+          $n = Join-Path $env:RUNNER_TEMP 'selftest-normal'
+          $p = Start-Process dist/AfterSaleAssistant.exe -ArgumentList '--selftest-dsh', $n -Wait -PassThru
+          Get-Content (Join-Path $n 'selftest.log') -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 2) { throw "normal exe self-test: expected 2 (no DSH inside), got $($p.ExitCode)" }
+          Get-Item dist-dsh/AfterSaleAssistant-dsh.exe | Format-List Name, Length
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'x64'
+        with:
+          name: AfterSaleAssistant-x64-dsh
+          path: dist-dsh/*
+          if-no-files-found: error
+          compression-level: 0
       - name: Upload Cargo.lock
         if: matrix.arch == 'x64'
         uses: actions/upload-artifact@v7
@@ -135,10 +164,13 @@ jobs:
             cp "artifacts/AfterSaleAssistant-$arch/AfterSaleAssistant.exe" "dist/AfterSaleAssistant-$arch.exe"
             (cd dist && sha256sum "AfterSaleAssistant-$arch.exe" > "AfterSaleAssistant-$arch.exe.sha256")
           done
+          cp artifacts/AfterSaleAssistant-x64-dsh/AfterSaleAssistant-dsh.exe dist/AfterSaleAssistant-x64-dsh.exe
+          (cd dist && sha256sum AfterSaleAssistant-x64-dsh.exe > AfterSaleAssistant-x64-dsh.exe.sha256)
           ls -la dist
       - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           body: |
             售後 AI 助手（被控端）— portable exe for Windows x64 / ARM64. Download, double-click, read the ID and 8-digit password to the support staff.
+            `AfterSaleAssistant-x64-dsh.exe` (since 3.5.1): the same program with the DeepSeek Harness bundle inside (DSH + official Node.js runtime, MIT; release dsh-v0.3.0-rc.2-as1, sources and licences in its `SOURCES.md` / `licenses\`). It unpacks DSH in the background right after start, so the AI is ready without downloading when staff connect.
             Embeds AfterSaleRD, a modified build of RustDesk 1.5.3: renamed (own name, config folder and device ID, so it runs next to any RustDesk already on the PC without touching it) and built as a headless engine without any window. AGPL-3.0; complete corresponding source: https://github.com/mgitclau/rustdesk/tree/1.5.3-as2 (upstream: https://github.com/rustdesk/rustdesk/tree/1.5.3). Not affiliated with or endorsed by RustDesk.

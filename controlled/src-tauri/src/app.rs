@@ -375,6 +375,7 @@ impl App {
             http_error,
             notice: self.current_notice(),
             sticky_notices: self.sticky.lock().unwrap().clone(),
+            dsh_prep: self.components.dsh_prep(),
         }
     }
 }
@@ -417,4 +418,6 @@ pub struct UiState {
     pub http_error: Option<String>,
     pub notice: Option<String>,
     pub sticky_notices: Vec<String>,
+    /// (3.5.1) DSH unpack / download, for 就緒檢查.
+    pub dsh_prep: crate::components::DshPrep,
 }

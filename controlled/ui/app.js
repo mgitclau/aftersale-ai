@@ -132,6 +132,10 @@
     lastNotice = st.notice;
     if (page === 'settings' && $('formView').classList.contains('hidden')) { renderServers(); renderChecks(); }
     $('restarting').classList.toggle('hidden', !restarting);
+    // (3.5.1) a DSH unpack / download finished while a result is shown: check again
+    const prep = st.dshPrep ? st.dshPrep.state : 'idle';
+    if (lastPrep === 'running' && prep !== 'running' && check && !checking) runCheck();
+    lastPrep = prep;
   }
 
   async function refresh() {
@@ -152,8 +156,9 @@
     if (p === 'settings') { showForm(false); renderServers(); renderChecks(); }
   }
 
-  // ------------------------------------------------ 設定 → 權限檢查 (3.3.1)
-  const CHECK_ITEMS = [['admin', '管理員權限'], ['firewall', 'Windows 防火牆'], ['restore', '系統還原'], ['server', '伺服器連線']];
+  // ------------------------------------------------ 設定 → 權限檢查 (3.3.1), since 3.5.1 就緒檢查
+  const CHECK_ITEMS = [['admin', '管理員權限'], ['firewall', 'Windows 防火牆'], ['restore', '系統還原'], ['server', '伺服器連線'],
+    ['dsh', 'DSH'], ['dshperm', 'DSH 權限']];
   const ICON = {
     ok: '<svg viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
     warn: '<svg viewBox="0 0 24 24"><path d="M12 6v8"/><path d="M12 18.5v.01"/></svg>',
@@ -168,19 +173,26 @@
   let shown = 0;         // results revealed so far (one by one)
   let elevating = false;
   let checksKey = '';
+  let lastPrep = 'idle';  // (3.5.1) st.dshPrep.state at the previous refresh
+  let capturing = false;
 
   function renderChecks() {
     if (!st) return;
     const busy = !!(st.remoteActive || st.sessionActive);
-    const key = JSON.stringify([check, checking, shown, busy, elevating, restarting]);
+    const prep = st.dshPrep && st.dshPrep.state === 'running' ? st.dshPrep : null;
+    const key = JSON.stringify([check, checking, shown, busy, elevating, restarting, prep, capturing]);
     if (key === checksKey) return;
     checksKey = key;
     const host = $('checks');
     host.replaceChildren();
     CHECK_ITEMS.forEach(([k, name], i) => {
       const found = check && check.items.find((x) => x.key === k);
-      const r = checking && (!found || i >= shown) ? { level: 'busy', state: '檢查中…', desc: '' }
+      let r = checking && (!found || i >= shown) ? { level: 'busy', state: '檢查中…', desc: '' }
         : found || { level: 'idle', state: '未檢查', desc: '' };
+      // (3.5.1) DSH being unpacked / downloaded right now: live progress instead of the last result
+      if (k === 'dsh' && prep && !(checking && i >= shown)) {
+        r = { level: 'busy', state: '準備中', desc: (prep.detail || '準備 DSH') + '，完成後這裡會自動更新。' };
+      }
       const row = document.createElement('div');
       row.className = 'chk ' + r.level;
       const ic = document.createElement('span');
@@ -239,6 +251,46 @@
       box.append(btn);
       if (busy) note('連線中不能重新啟動，請先斷開連線。', true);
       else if (r.note) note(r.note);
+      return box;
+    }
+    if (r.action === 'unpack' || r.action === 'download') {
+      const running = !!(st.dshPrep && st.dshPrep.state === 'running');
+      const btn = document.createElement('button');
+      btn.className = 'btn small primary';
+      btn.textContent = r.action === 'unpack' ? '重新解壓' : '重新下載';
+      btn.disabled = busy || running || checking;
+      btn.onclick = async () => {
+        try {
+          await invoke('prepare_dsh');
+          toast(r.action === 'unpack' ? '正在重新解壓 DSH…' : '正在重新下載 DSH…');
+          await refresh();
+        } catch (e) { toast(String(e)); }
+      };
+      box.append(btn);
+      if (busy) note('連線中不能重新準備，請先斷開連線。', true);
+      else if (r.note) note(r.note);
+      return box;
+    }
+    if (r.action === 'capture') {
+      const btn = document.createElement('button');
+      btn.className = 'btn small primary';
+      btn.textContent = capturing ? '開啟中…' : '開啟畫面擷取服務';
+      btn.disabled = capturing || checking;
+      btn.onclick = async () => {
+        if (capturing) return;
+        capturing = true;
+        renderChecks();
+        try {
+          const res = await invoke('enable_capture_service');
+          toast(res === 'ok' ? '已開啟畫面擷取服務' : '已開啟，登出再登入 Windows 後生效');
+        } catch (e) { toast(String(e)); }
+        finally {
+          capturing = false;
+          runCheck();
+        }
+      };
+      box.append(btn);
+      if (r.note) note(r.note);
       return box;
     }
     if (r.action === 'sysprot') {

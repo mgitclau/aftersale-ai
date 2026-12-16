@@ -6,6 +6,7 @@ pub mod agentcfg;
 pub mod conn;
 pub mod dshcfg;
 pub mod dshrun;
+pub mod embed;
 pub mod manifest;
 pub mod perm;
 pub mod rdapi;
