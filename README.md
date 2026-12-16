@@ -11,6 +11,8 @@ Customer-support remote assistance for Windows: staff connect to a customer PC w
 
 **国内推荐（CNB，zip，实测约 4 MB/s）：** [aftersale-ai v3.5.0](https://cnb.cool/markjinli-ai/aftersale-ai/-/releases/tag/v3.5.0)（CNB 附件规则不允许直接放 `.exe`，附件为 zip；解压后得到 exe 与 `.sha256`）。  
 **R2 下载页（exe 直下 / 多线程）：** [aftersale.markjinli.workers.dev](https://aftersale.markjinli.workers.dev/)（需桌面版 Chrome / Edge 才有多线程；也可直接用上表 exe 链接）。  
+**固定下载链接（始终指向最新版，点击直接下载）：** 主控端 x64 [zip](https://aftersale.markjinli.workers.dev/dl/controller) / [exe](https://aftersale.markjinli.workers.dev/dl/controller-exe) · 被控端 x64 [zip](https://aftersale.markjinli.workers.dev/dl/assistant) / [exe](https://aftersale.markjinli.workers.dev/dl/assistant-exe)  
+ARM64 用 `/dl/controller-arm64`、`/dl/assistant-arm64`，exe 直下在末尾加 `-exe`；`/dl` 跳转到下载页。
 **GitHub 备用：** [controller-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.5.0) · [controlled-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.5.0)（安装包同时镜像在 Cloudflare R2）。  
 Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
 
