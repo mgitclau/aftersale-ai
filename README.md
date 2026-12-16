@@ -2,18 +2,20 @@
 
 Customer-support remote assistance for Windows: staff connect to a customer PC with RustDesk ID + password, and an AI agent (OpenCode) running on the customer PC diagnoses and fixes problems under the staff's supervision.
 
-## Download 3.5.0
+## Download 3.5.1
 
 | | Windows x64 (most PCs) | Windows ARM64 |
 |---|---|---|
-| **控制端 Controller** (staff, installer) | [AfterSaleController-3.5.0-x64-setup.exe](https://aftersale.markjinli.workers.dev/3.5.0/AfterSaleController-3.5.0-x64-setup.exe) | [AfterSaleController-3.5.0-arm64-setup.exe](https://aftersale.markjinli.workers.dev/3.5.0/AfterSaleController-3.5.0-arm64-setup.exe) |
-| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://aftersale.markjinli.workers.dev/3.5.0/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://aftersale.markjinli.workers.dev/3.5.0/AfterSaleAssistant-arm64.exe) |
+| **控制端 Controller 3.5.0** (staff, installer; unchanged in 3.5.1) | [AfterSaleController-3.5.0-x64-setup.exe](https://aftersale.markjinli.workers.dev/3.5.0/AfterSaleController-3.5.0-x64-setup.exe) | [AfterSaleController-3.5.0-arm64-setup.exe](https://aftersale.markjinli.workers.dev/3.5.0/AfterSaleController-3.5.0-arm64-setup.exe) |
+| **被控端 Assistant 3.5.1** (customer, single exe, ~20 MB; AI downloaded when staff connect) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.5.1/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.5.1/AfterSaleAssistant-arm64.exe) |
+| **被控端 Assistant 3.5.1 + DSH** (customer, single exe, ~196 MB; AI inside, no download) | [AfterSaleAssistant-x64-dsh.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.5.1/AfterSaleAssistant-x64-dsh.exe) | — |
 
+**镜像（R2 / CNB / 固定 `/dl/*` 链接）目前仍是 3.5.0**，3.5.1 被控端请先用上表的 GitHub 链接。  
 **国内推荐（CNB，zip，实测约 4 MB/s）：** [aftersale-ai v3.5.0](https://cnb.cool/markjinli-ai/aftersale-ai/-/releases/tag/v3.5.0)（CNB 附件规则不允许直接放 `.exe`，附件为 zip；解压后得到 exe 与 `.sha256`）。  
 **R2 下载页（exe 直下 / 多线程）：** [aftersale.markjinli.workers.dev](https://aftersale.markjinli.workers.dev/)（需桌面版 Chrome / Edge 才有多线程；也可直接用上表 exe 链接）。  
-**固定下载链接（始终指向最新版，点击直接下载）：** 主控端 x64 [zip](https://aftersale.markjinli.workers.dev/dl/controller) / [exe](https://aftersale.markjinli.workers.dev/dl/controller-exe) · 被控端 x64 [zip](https://aftersale.markjinli.workers.dev/dl/assistant) / [exe](https://aftersale.markjinli.workers.dev/dl/assistant-exe)  
+**固定下载链接（始终指向镜像里的最新版）：** 主控端 x64 [zip](https://aftersale.markjinli.workers.dev/dl/controller) / [exe](https://aftersale.markjinli.workers.dev/dl/controller-exe) · 被控端 x64 [zip](https://aftersale.markjinli.workers.dev/dl/assistant) / [exe](https://aftersale.markjinli.workers.dev/dl/assistant-exe)  
 ARM64 用 `/dl/controller-arm64`、`/dl/assistant-arm64`，exe 直下在末尾加 `-exe`；`/dl` 跳转到下载页。
-**GitHub 备用：** [controller-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.5.0) · [controlled-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.5.0)（安装包同时镜像在 Cloudflare R2）。  
+**GitHub：** [controller-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.5.0) · [controlled-v3.5.1](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.5.1)。  
 Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
 
 | Folder | What |
@@ -32,7 +34,7 @@ Builds run on GitHub Actions (`windows-2025` for x64, `windows-11-arm` for ARM64
 Used unmodified and downloaded from their official releases (or rebuilt from official wheels):
 - [RustDesk](https://github.com/rustdesk/rustdesk) 1.5.3 — AGPL-3.0, bundled with the controller (控制端). Source: https://github.com/rustdesk/rustdesk/tree/1.5.3
 - [OpenCode](https://github.com/anomalyco/opencode) 2.4.3 — MIT
-- [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 0.3.0-rc.2 — MIT; since 3.5.0 the default agent. Offline bundle with the official Node.js 24.24.0 runtime (MIT), release [`dsh-v0.3.0-rc.2-as1`](https://github.com/mgitclau/aftersale-ai/releases/tag/dsh-v0.3.0-rc.2-as1), downloaded by the controlled program; upstream files unmodified, LibreOffice and sherpa-onnx removed. Sources and licences: `SOURCES.md` and `licenses/` in each zip.
+- [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 0.3.0-rc.2 — MIT; since 3.5.0 the default agent. Offline bundle with the official Node.js 24.24.0 runtime (MIT), release [`dsh-v0.3.0-rc.2-as1`](https://github.com/mgitclau/aftersale-ai/releases/tag/dsh-v0.3.0-rc.2-as1), downloaded by the controlled program (since 3.5.1 also carried inside `AfterSaleAssistant-x64-dsh.exe`, unpacked on the customer PC at start); upstream files unmodified, LibreOffice and sherpa-onnx removed. Sources and licences: `SOURCES.md` and `licenses/` in each zip.
 - [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 0.9.1 — MIT; bundled with python.org embeddable CPython 3.14.10 (PSF License)
 - Stress-test tools (since 3.4.0, release [`stress-v2`](https://github.com/mgitclau/aftersale-ai/releases/tag/stress-v2), downloaded by the controlled program when staff connect): 7-Zip 26.06 `7zr` (LZMA SDK, public domain), MemoryChecker 1.2.3 (CC0), memtest_vulkan 0.5.0 (zlib), fio 3.43 (GPL-2.0), smartctl 7.5 (GPL-2.0). Sources and SHA256: `tools/stress/SOURCES.md`; the GPL source archives are attached to the release.
 - HWiNFO is **not** distributed: staff pick their own licensed copy (official zip + licence key) in the controller's settings and send it to the customer PC for the session.
