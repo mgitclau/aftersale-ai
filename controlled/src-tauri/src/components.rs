@@ -24,6 +24,8 @@ pub struct Components {
     /// (3.5.1) Last DSH unpack/download, for 設定 → 就緒檢查 (whoever started it: start of the DSH edition, a
     /// session, or the customer's 重新解壓 / 重新下載).
     dsh_prep: Mutex<DshPrep>,
+    /// (3.5.1) The DSH edition's unpack after start is scheduled or running.
+    pub startup_pending: AtomicBool,
 }
 
 /// Progress callback: (`downloading`|`installing`, human text, fraction).
@@ -45,6 +47,7 @@ impl Components {
         Components {
             lock: tokio::sync::Mutex::new(()),
             dsh_prep: Mutex::new(DshPrep { state: "idle", detail: None, progress: None, error: None }),
+            startup_pending: AtomicBool::new(false),
         }
     }
 
@@ -280,11 +283,15 @@ pub async fn ensure_dsh(app: &Arc<App>, version: &str, progress: Progress<'_>, c
 }
 
 async fn install_dsh(app: &Arc<App>, version: &str, asset: &Asset, dir: &Path, progress: Progress<'_>, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+    let mut inside_err = None;
     if let Some(e) = crate::embedded::dsh().filter(|e| e.footer.sha256.eq_ignore_ascii_case(&asset.sha256)) {
         match unpack_dsh(app, ZipSrc::Embedded(e), dir, &asset.sha256, progress, cancelled).await {
             Ok(()) => return Ok(()),
             Err(err) if err == "已取消" => return Err(err),
-            Err(err) => log::warn!("unpacking the DSH inside the exe failed: {err}; downloading it instead"),
+            Err(err) => {
+                log::warn!("unpacking the DSH inside the exe failed: {err}; downloading it instead");
+                inside_err = Some(err);
+            }
         }
     }
     std::fs::create_dir_all(&app.paths.downloads).map_err(|e| e.to_string())?;
@@ -313,11 +320,18 @@ async fn install_dsh(app: &Arc<App>, version: &str, asset: &Asset, dir: &Path, p
         }
     }
     if !ok {
-        return Err(format!("下載 DSH {version} 失敗：{last_err}"));
+        // (3.5.1) the DSH edition: the reason the inside one failed is the one that matters
+        return Err(match inside_err {
+            Some(e) => format!("{e}；改用下載也失敗：{last_err}"),
+            None => format!("下載 DSH {version} 失敗：{last_err}"),
+        });
     }
     let res = unpack_dsh(app, ZipSrc::File(file.clone()), dir, &asset.sha256, progress, cancelled).await;
     let _ = std::fs::remove_file(&file);
-    res
+    match (res, inside_err) {
+        (Err(e), Some(first)) if e != "已取消" => Err(format!("{first}；改用下載也失敗：{e}")),
+        (res, _) => res,
+    }
 }
 
 /// (3.5.1) Version of the DSH inside this exe: the manifest version whose asset for our arch has its SHA256.
@@ -340,23 +354,28 @@ pub fn prepare_embedded_dsh(app: &Arc<App>) {
     if installed_dsh(app).is_some() {
         return;
     }
+    app.components.startup_pending.store(true, Ordering::SeqCst);
     let app = app.clone();
     app.rt.clone().spawn(async move {
         // let the window and the engine come up first
         tokio::time::sleep(Duration::from_secs(3)).await;
-        if installed_dsh(&app).is_some() {
-            return;
+        if installed_dsh(&app).is_none() {
+            log::info!("unpacking the DSH {version} inside this exe");
+            let started = Instant::now();
+            let a = app.clone();
+            let progress = move |state: &'static str, detail: String, frac: Option<f64>| crate::api::forward_dsh_progress(&a, state, detail, frac);
+            let b = app.clone();
+            // staff connected with OpenCode meanwhile: it needs the components lock now; DSH is unpacked when it is
+            // asked for (or 就緒檢查 → 重新解壓)
+            let cancelled = move || {
+                b.exiting.load(Ordering::SeqCst) || (b.session_active() && b.agent.kind() == Some(aftersale_core::agentcfg::AgentKind::Opencode))
+            };
+            match ensure_dsh(&app, &version, &progress, &cancelled).await {
+                Ok(_) => log::info!("DSH {version} ready in {} ms", started.elapsed().as_millis()),
+                Err(e) => log::warn!("preparing the DSH inside this exe: {e}"),
+            }
         }
-        log::info!("unpacking the DSH {version} inside this exe");
-        let started = Instant::now();
-        let a = app.clone();
-        let progress = move |state: &'static str, detail: String, frac: Option<f64>| crate::api::forward_dsh_progress(&a, state, detail, frac);
-        let b = app.clone();
-        let cancelled = move || b.exiting.load(Ordering::SeqCst);
-        match ensure_dsh(&app, &version, &progress, &cancelled).await {
-            Ok(_) => log::info!("DSH {version} ready in {} ms", started.elapsed().as_millis()),
-            Err(e) => log::warn!("preparing the DSH inside this exe: {e}"),
-        }
+        app.components.startup_pending.store(false, Ordering::SeqCst);
     });
 }
 
@@ -594,8 +613,15 @@ async fn unpack_dsh(app: &Arc<App>, src: ZipSrc, dir: &Path, sha: &str, progress
     let files = match res {
         Ok(n) => n,
         Err(e) => {
-            let s = staging.clone();
-            let _ = tokio::task::spawn_blocking(move || remove_dir_retry(&s)).await;
+            // (3.5.1) renamed away at once (a waiting OpenCode start must not wait for ~40k deletions); deleted in the
+            // background, leftovers go with the next install
+            let gone = root.join(format!("_old{}", aftersale_core::util::random_hex(3)));
+            if std::fs::rename(&staging, &gone).is_ok() {
+                std::thread::spawn(move || remove_dir_retry(&gone));
+            } else {
+                let s = staging.clone();
+                let _ = tokio::task::spawn_blocking(move || remove_dir_retry(&s)).await;
+            }
             return Err(if stop.load(Ordering::SeqCst) { "已取消".into() } else { format!("解壓 DSH 失敗：{e}") });
         }
     };

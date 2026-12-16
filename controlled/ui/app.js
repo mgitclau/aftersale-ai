@@ -134,7 +134,9 @@
     $('restarting').classList.toggle('hidden', !restarting);
     // (3.5.1) a DSH unpack / download finished while a result is shown: check again
     const prep = st.dshPrep ? st.dshPrep.state : 'idle';
-    if (lastPrep === 'running' && prep !== 'running' && check && !checking) runCheck();
+    if (lastPrep === 'running' && prep !== 'running' && check) {
+      if (checking) recheckAfter = true; else runCheck();
+    }
     lastPrep = prep;
   }
 
@@ -174,6 +176,7 @@
   let elevating = false;
   let checksKey = '';
   let lastPrep = 'idle';  // (3.5.1) st.dshPrep.state at the previous refresh
+  let recheckAfter = false;  // a DSH preparation ended during a check: check again after it
   let capturing = false;
 
   function renderChecks() {
@@ -262,6 +265,7 @@
       btn.onclick = async () => {
         try {
           await invoke('prepare_dsh');
+          lastPrep = 'running';  // re-check when it ends, even if it ends before the next refresh
           toast(r.action === 'unpack' ? '正在重新解壓 DSH…' : '正在重新下載 DSH…');
           await refresh();
         } catch (e) { toast(String(e)); }
@@ -336,6 +340,7 @@
     } finally {
       checking = false;
       renderChecks();
+      if (recheckAfter) { recheckAfter = false; runCheck(); }
     }
   }
 

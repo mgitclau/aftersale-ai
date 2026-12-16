@@ -382,6 +382,9 @@ pub enum DshState {
     Broken { why: String, embedded: bool },
     /// Normal exe, nothing downloaded yet: it comes when staff connect with DSH.
     NotDownloaded,
+    /// DSH edition, but its DSH is not unpacked (the unpack after start was cancelled for an OpenCode session, or the
+    /// folder was deleted afterwards). Unpacked when staff connect with DSH, or now with 重新解壓.
+    NotUnpacked,
     /// This build has no usable DSH release (manifest placeholder).
     NotReleased,
 }
@@ -412,6 +415,13 @@ pub fn dsh_item(s: &DshState) -> CheckItem {
         DshState::NotDownloaded => {
             item(Level::Na, "未下載", "客服連上並使用 DSH 時會自動下載（約 170 MB，第一次約需 1～2 分鐘）。".into(), None, None)
         }
+        DshState::NotUnpacked => item(
+            Level::Warn,
+            "未解壓",
+            "程式裡的 DSH 還沒有解壓。客服用 DSH 連上時會自動解壓（約 1 分鐘），也可以現在解壓。".into(),
+            Some(Action::Unpack),
+            None,
+        ),
         DshState::NotReleased => item(Level::Na, "無法使用", "這個版本的程式沒有 DSH。".into(), None, None),
     }
 }
@@ -696,6 +706,8 @@ mod tests {
         let nd = dsh_item(&DshState::NotDownloaded);
         assert_eq!((nd.level, nd.state, nd.action), (Level::Na, "未下載", None));
         assert_eq!(dsh_item(&DshState::NotReleased).level, Level::Na);
+        let nu = dsh_item(&DshState::NotUnpacked);
+        assert_eq!((nu.level, nu.state, nu.action), (Level::Warn, "未解壓", Some(Action::Unpack)));
     }
 
     #[test]

@@ -109,8 +109,12 @@ async fn dsh_state(app: &Arc<App>) -> DshState {
         return DshState::Broken { why: "找不到 node.exe 或 DSH".into(), embedded };
     }
     if embedded {
-        // the unpack starts a few seconds after the program
-        return DshState::Preparing { detail: "準備解壓程式裡的 DSH".into() };
+        // the unpack starts a few seconds after the program; otherwise it was cancelled (OpenCode session) or the
+        // folder was deleted afterwards
+        if app.components.startup_pending.load(std::sync::atomic::Ordering::SeqCst) {
+            return DshState::Preparing { detail: "準備解壓程式裡的 DSH".into() };
+        }
+        return DshState::NotUnpacked;
     }
     let released = app.manifest.dsh_default().and_then(|v| app.manifest.dsh_asset(v, app.arch)).is_some_and(|a| a.is_pinned());
     if released {
