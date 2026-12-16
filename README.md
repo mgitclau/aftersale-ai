@@ -6,10 +6,12 @@ Customer-support remote assistance for Windows: staff connect to a customer PC w
 
 | | Windows x64 (most PCs) | Windows ARM64 |
 |---|---|---|
-| **控制端 Controller** (staff, installer) | [AfterSaleController-3.5.0-x64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.5.0/AfterSaleController-3.5.0-x64-setup.exe) | [AfterSaleController-3.5.0-arm64-setup.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controller-v3.5.0/AfterSaleController-3.5.0-arm64-setup.exe) |
-| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.5.0/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://github.com/mgitclau/aftersale-ai/releases/download/controlled-v3.5.0/AfterSaleAssistant-arm64.exe) |
+| **控制端 Controller** (staff, installer) | [AfterSaleController-3.5.0-x64-setup.exe](https://aftersale.markjinli.workers.dev/3.5.0/AfterSaleController-3.5.0-x64-setup.exe) | [AfterSaleController-3.5.0-arm64-setup.exe](https://aftersale.markjinli.workers.dev/3.5.0/AfterSaleController-3.5.0-arm64-setup.exe) |
+| **被控端 Assistant** (customer, single exe) | [AfterSaleAssistant-x64.exe](https://aftersale.markjinli.workers.dev/3.5.0/AfterSaleAssistant-x64.exe) | [AfterSaleAssistant-arm64.exe](https://aftersale.markjinli.workers.dev/3.5.0/AfterSaleAssistant-arm64.exe) |
 
-SHA256 files and release notes: [controller-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.5.0) · [controlled-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.5.0). Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
+**国内加速下载页：** [aftersale.markjinli.workers.dev](https://aftersale.markjinli.workers.dev/)（推荐；多线程分段下载 + SHA256 校验，需桌面版 Chrome / Edge，其他浏览器会自动改用普通下载）  
+**GitHub 备用：** [controller-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controller-v3.5.0) · [controlled-v3.5.0](https://github.com/mgitclau/aftersale-ai/releases/tag/controlled-v3.5.0)（安装包同时镜像在 Cloudflare R2）。  
+Installers are not code-signed (SmartScreen: 其他資訊 → 仍要執行).
 
 | Folder | What |
 |---|---|
